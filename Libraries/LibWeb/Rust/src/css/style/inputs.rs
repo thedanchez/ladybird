@@ -1512,6 +1512,7 @@ impl RetainedState {
                         | ElementBoxKind::Legend
                         | ElementBoxKind::Audio
                         | ElementBoxKind::Video
+                        | ElementBoxKind::ExternalSurface
                         | ElementBoxKind::Canvas
                         | ElementBoxKind::NavigableContainerViewport
                         | ElementBoxKind::Frame

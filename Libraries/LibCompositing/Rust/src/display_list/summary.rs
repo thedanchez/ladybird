@@ -38,6 +38,8 @@ impl IndexedRecord {
 pub enum LiveContent {
     Canvas(CanvasId),
     VideoFrame(VideoSinkHandle),
+    /// The buffer that a producer process last committed to an external surface.
+    ExternalSurface(ExternalSurfaceHandle),
     ImageFrame(ImageFrameResourceId),
     CompositedContext(CompositorContextId),
     /// A caret, which blinks.
@@ -83,6 +85,7 @@ pub struct DisplayListSummary {
     pub font_ids: Vec<u64>,
     pub image_frame_ids: Vec<u64>,
     pub video_sink_handles: Vec<u64>,
+    pub external_surface_handles: Vec<u64>,
     pub vector_image_ids: Vec<u64>,
     pub canvas_ids: Vec<u64>,
     pub composited_context_ids: Vec<u64>,
@@ -97,6 +100,7 @@ struct ReferencedIds {
     fonts: HashSet<u64>,
     image_frames: HashSet<u64>,
     video_sinks: HashSet<u64>,
+    external_surfaces: HashSet<u64>,
     vector_images: HashSet<u64>,
     canvases: HashSet<u64>,
     composited_contexts: HashSet<u64>,
@@ -108,6 +112,9 @@ pub(crate) fn live_content_of(command_type: DisplayListCommandType, payload: &[u
         T::DrawCanvas => Some(LiveContent::Canvas(read_command::<DrawCanvas>(payload).canvas_id)),
         T::DrawVideoFrame => Some(LiveContent::VideoFrame(
             read_command::<DrawVideoFrame>(payload).video_sink_handle,
+        )),
+        T::DrawExternalSurface => Some(LiveContent::ExternalSurface(
+            read_command::<DrawExternalSurface>(payload).surface_handle,
         )),
         T::DrawScaledDecodedImageFrame => Some(LiveContent::ImageFrame(
             read_command::<DrawScaledDecodedImageFrame>(payload).frame_id,
@@ -157,6 +164,10 @@ fn note_referenced_ids(command_type: DisplayListCommandType, payload: &[u8], ids
         T::DrawVideoFrame => {
             ids.video_sinks
                 .insert(read_command::<DrawVideoFrame>(payload).video_sink_handle.0);
+        }
+        T::DrawExternalSurface => {
+            ids.external_surfaces
+                .insert(read_command::<DrawExternalSurface>(payload).surface_handle.0);
         }
         T::DrawCanvas => {
             ids.canvases.insert(read_command::<DrawCanvas>(payload).canvas_id.0);
@@ -272,6 +283,7 @@ pub fn summarize(tape: &[u8], command_runs: &[DisplayListCommandRun]) -> Display
     summary.font_ids = sorted(ids.fonts);
     summary.image_frame_ids = sorted(ids.image_frames);
     summary.video_sink_handles = sorted(ids.video_sinks);
+    summary.external_surface_handles = sorted(ids.external_surfaces);
     summary.vector_image_ids = sorted(ids.vector_images);
     summary.canvas_ids = sorted(ids.canvases);
     summary.composited_context_ids = sorted(ids.composited_contexts);
@@ -319,6 +331,9 @@ pub fn summary_of_pieces<'a>(
             .video_sink_handles
             .extend_from_slice(&chunk_summary.video_sink_handles);
         summary
+            .external_surface_handles
+            .extend_from_slice(&chunk_summary.external_surface_handles);
+        summary
             .vector_image_ids
             .extend_from_slice(&chunk_summary.vector_image_ids);
         summary.canvas_ids.extend_from_slice(&chunk_summary.canvas_ids);
@@ -332,6 +347,7 @@ pub fn summary_of_pieces<'a>(
         &mut summary.font_ids,
         &mut summary.image_frame_ids,
         &mut summary.video_sink_handles,
+        &mut summary.external_surface_handles,
         &mut summary.vector_image_ids,
         &mut summary.canvas_ids,
         &mut summary.composited_context_ids,
@@ -379,6 +395,7 @@ fn destination_blend(command_type: DisplayListCommandType, payload: &[u8]) -> Op
         | T::DrawCompositedContext
         | T::DrawCanvas
         | T::DrawVideoFrame
+        | T::DrawExternalSurface
         | T::PaintOuterBoxShadow
         | T::PaintInnerBoxShadow
         | T::PaintPathBoxShadow
@@ -422,6 +439,7 @@ fn draws_live_content(command_type: DisplayListCommandType) -> bool {
     matches!(
         command_type,
         DisplayListCommandType::DrawVideoFrame
+            | DisplayListCommandType::DrawExternalSurface
             | DisplayListCommandType::DrawCanvas
             | DisplayListCommandType::DrawCompositedContext
     )
@@ -442,9 +460,9 @@ pub fn records_blend_with_content_painted_before_them(records: &[u8]) -> bool {
 }
 
 /// Whether reusing a raster of an SVG image's records can produce different pixels than replaying them in place. That
-/// is the case when the records draw live content that changes under them: video frames, canvases and composited child
-/// contexts. The records of an SVG image blend inside an isolated group of their own, so no blend in them can see
-/// content painted before them.
+/// is the case when the records draw live content that changes under them: video frames, external surfaces, canvases
+/// and composited child contexts. The records of an SVG image blend inside an isolated group of their own, so no blend
+/// in them can see content painted before them.
 pub fn vector_image_records_require_direct_replay(records: &[u8]) -> bool {
     let mut requires_direct_replay = false;
     for_each_command(records, |header, _, payload| {

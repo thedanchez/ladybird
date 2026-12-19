@@ -614,6 +614,7 @@ generate_rust_ffi_headers(
         DOM/NodeClassHeadersGenerated.h
         DOM/NodeClassesGenerated.h
         HTML/HTMLAnchorElement.h
+        HTML/HTMLAppElement.h
         HTML/HTMLAreaElement.h
         HTML/HTMLAudioElement.h
         HTML/HTMLBRElement.h

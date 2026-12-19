@@ -59,6 +59,10 @@ public:
     HashTable<Media::VideoSinkHandle> const& drawn_video_sinks() const { return m_drawn_video_sinks; }
     bool draws_video_sink(Media::VideoSinkHandle handle) const { return m_drawn_video_sinks.contains(handle); }
 
+    // The external surfaces of the scene and of a previous list that can still be presented.
+    void set_drawn_external_surfaces(ReadonlySpan<u64> scene_handles, ReadonlySpan<u64> previous_handles);
+    bool draws_external_surface(u64 handle) const { return m_drawn_external_surfaces.contains(handle); }
+
 private:
     DrawnFonts m_fonts;
     HashTable<u64> m_described_font_ids;
@@ -69,6 +73,7 @@ private:
     DisplayListRasterCache m_overlay_raster_cache;
     HashTable<Media::VideoSinkHandle> m_scene_video_sinks;
     HashTable<Media::VideoSinkHandle> m_drawn_video_sinks;
+    HashTable<u64> m_drawn_external_surfaces;
 };
 
 }

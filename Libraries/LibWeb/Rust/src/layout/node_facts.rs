@@ -1006,6 +1006,7 @@ pub(crate) fn kind_takes_paint_facts_from_element(kind: NodeKind) -> bool {
             | NodeKind::ImageBox
             | NodeKind::SVGImageBox
             | NodeKind::VideoBox
+            | NodeKind::ExternalSurfaceBox
     )
 }
 
@@ -1016,6 +1017,7 @@ pub(crate) fn kind_is_replaced_box(kind: NodeKind) -> bool {
         NodeKind::AudioBox
             | NodeKind::CanvasBox
             | NodeKind::CheckBox
+            | NodeKind::ExternalSurfaceBox
             | NodeKind::ImageBox
             | NodeKind::NavigableContainerViewport
             | NodeKind::RadioButton

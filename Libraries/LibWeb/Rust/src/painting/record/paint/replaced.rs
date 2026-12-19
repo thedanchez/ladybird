@@ -494,6 +494,44 @@ pub(crate) fn paint_video_foreground<O: Observer>(recorder: &mut PaintRecorder<'
     });
 }
 
+/// Draws the external surface an app element names. The surface has no natural size, so its concrete object size is the
+/// content box whatever object-fit says, which object-position still places.
+/// https://drafts.csswg.org/css-images/#the-object-fit
+pub(crate) fn paint_external_surface_foreground<O: Observer>(
+    recorder: &mut PaintRecorder<'_, O>,
+    paintable: NodeSlotId,
+) {
+    let Some(surface_handle) = recorder
+        .source
+        .replaced_paint_facts(paintable)
+        .and_then(ReplacedPaintFacts::external_surface)
+    else {
+        return;
+    };
+    let (object_fit, image_rendering) = replaced_style(recorder, paintable);
+    let surface_rect = replaced_content_device_rect(recorder, paintable);
+    let content_size = absolute_rect(recorder.source, paintable).size();
+    let dst_rect = get_replaced_box_painting_area(recorder, paintable, object_fit, content_size);
+    if dst_rect.is_empty() {
+        return;
+    }
+    let (content_rect, corner_radii) = replaced_content_clip_geometry(recorder, paintable);
+    let mut inline_clips = Vec::new();
+    if let Some(corner_radii) = corner_radii {
+        inline_clips.push(PendingInlineClip::intersecting_rounded_rect(content_rect, corner_radii));
+    }
+    if !surface_rect.contains_rect(dst_rect) {
+        inline_clips.push(PendingInlineClip::intersecting_float_rect(content_rect));
+    }
+    let dst_size = (dst_rect.width, dst_rect.height);
+    let scaling_mode = to_gfx_scaling_mode(image_rendering, dst_size, dst_size);
+    recorder.record_with_inline_clips(&inline_clips, |recorder| {
+        recorder
+            .recorder
+            .draw_external_surface(dst_rect, surface_handle, scaling_mode);
+    });
+}
+
 pub(crate) fn paint_navigable_container_foreground<O: Observer>(
     recorder: &mut PaintRecorder<'_, O>,
     paintable: NodeSlotId,

@@ -200,6 +200,8 @@ pub enum NodeKind {
     /// A `<wbr>`, which gives the line a soft wrap opportunity.
     WordBreakOpportunityNode = 40,
     SVGMarkerBox = 41,
+    /// An `<app>`, which draws the external surface its `app-id` attribute names.
+    ExternalSurfaceBox = 42,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

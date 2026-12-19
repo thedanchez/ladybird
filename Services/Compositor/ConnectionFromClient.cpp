@@ -6,6 +6,7 @@
 
 #include <AK/IDAllocator.h>
 #include <Compositor/ConnectionFromClient.h>
+#include <Compositor/ConnectionFromExternalSurfaceProducer.h>
 #include <Compositor/ConnectionFromPresentation.h>
 #include <Compositor/ConnectionFromWebContent.h>
 #include <LibCompositing/FontServiceClient.h>
@@ -79,6 +80,16 @@ Messages::CompositorControlServer::CreatePresentationConnectionResponse Connecti
     });
     m_presentation_connections.set(presentation_id, move(connection));
     return { move(paired_transport.remote_handle), presentation_id };
+}
+
+void ConnectionFromClient::add_external_surface_producer(NonnullOwnPtr<IPC::Transport> transport)
+{
+    auto producer_id = m_next_external_surface_producer_id++;
+    auto connection = ConnectionFromExternalSurfaceProducer::construct(move(transport), m_compositor_state, producer_id);
+    connection->set_on_death([this, producer_id] {
+        m_external_surface_producers.remove(producer_id);
+    });
+    m_external_surface_producers.set(producer_id, move(connection));
 }
 
 ErrorOr<OwnPtr<IPC::MessageBuffer>> ConnectionFromClient::handle_raw(IPC::RawMessage& message)

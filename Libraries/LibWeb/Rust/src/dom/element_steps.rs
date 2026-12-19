@@ -47,6 +47,7 @@ use super::strings::BorrowedString;
 use super::strings::StringField;
 use crate::css::style::bridge::ElementBoxKind;
 use crate::css::style_value_arc::StyleValueArc;
+use crate::html::app;
 use crate::html::attribute_change_steps;
 use crate::html::base;
 use crate::html::body;
@@ -489,6 +490,12 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
             .with_attribute_change_steps(hyperlink::attribute_change_steps)
             .ignoring_id_and_class()
             .with_activation_behavior_where(hyperlink::activation_behavior, hyperlink::has_activation_behavior),
+    ),
+    (
+        NodeClassId::HTMLAppElement,
+        ElementSteps::box_kind(ElementBoxKind::ExternalSurface)
+            .with_attribute_change_steps(app::attribute_change_steps)
+            .ignoring_id_and_class(),
     ),
     (
         NodeClassId::HTMLAreaElement,

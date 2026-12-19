@@ -9,7 +9,7 @@
 use crate::core::messages::display_list_timing_enabled;
 use crate::layer_plan::StackPreparationTask;
 use libcompositing_rust::display_list::commands::{
-    CanvasId, CompositorContextId, ImageFrameResourceId, VideoSinkHandle,
+    CanvasId, CompositorContextId, ExternalSurfaceHandle, ImageFrameResourceId, VideoSinkHandle,
 };
 use libcompositing_rust::display_list::layers::{LayerIndex, LayerStack};
 use libcompositing_rust::display_list::placement::RasterSpaceGeometrySnapshot;
@@ -32,6 +32,7 @@ use std::time::{Duration, Instant};
 pub(super) struct LiveContentVersionsSnapshot {
     canvases: HashMap<CanvasId, u64>,
     videos: HashMap<VideoSinkHandle, u64>,
+    external_surfaces: HashMap<ExternalSurfaceHandle, u64>,
     images: HashMap<ImageFrameResourceId, (Option<u64>, bool)>,
     contexts: HashMap<CompositorContextId, u64>,
 }
@@ -53,6 +54,14 @@ impl LiveContentVersionsSnapshot {
                 .filter_map(|&id| {
                     let id = VideoSinkHandle(id);
                     live.video_frame_id(id).map(|version| (id, version))
+                })
+                .collect(),
+            external_surfaces: summary
+                .external_surface_handles
+                .iter()
+                .filter_map(|&id| {
+                    let id = ExternalSurfaceHandle(id);
+                    live.external_surface_generation(id).map(|generation| (id, generation))
                 })
                 .collect(),
             images: summary
@@ -85,6 +94,10 @@ impl LiveContentVersions for LiveContentVersionsSnapshot {
 
     fn video_frame_id(&self, id: VideoSinkHandle) -> Option<u64> {
         self.videos.get(&id).copied()
+    }
+
+    fn external_surface_generation(&self, id: ExternalSurfaceHandle) -> Option<u64> {
+        self.external_surfaces.get(&id).copied()
     }
 
     fn image_frame_pixel_generation(&self, id: ImageFrameResourceId) -> Option<u64> {

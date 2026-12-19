@@ -24,6 +24,9 @@ class ConnectionFromClient final
 public:
     virtual ~ConnectionFromClient() override = default;
 
+    // A process that produces external surfaces, which connected to the listener of this process.
+    void add_external_surface_producer(NonnullOwnPtr<IPC::Transport>);
+
 private:
     ConnectionFromClient(NonnullOwnPtr<IPC::Transport>, RefPtr<Gfx::SkiaBackendContext>, bool scrollbars_always_shown);
 
@@ -45,6 +48,8 @@ private:
     HashMap<i32, NonnullRefPtr<ConnectionFromWebContent>> m_web_content_connections;
     NonnullRefPtr<CompositorState> m_compositor_state;
     HashMap<u64, NonnullRefPtr<ConnectionFromPresentation>> m_presentation_connections;
+    HashMap<int, NonnullRefPtr<ConnectionFromExternalSurfaceProducer>> m_external_surface_producers;
+    int m_next_external_surface_producer_id { 1 };
 };
 
 }

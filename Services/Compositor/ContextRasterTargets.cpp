@@ -121,4 +121,18 @@ bool ContextRasterTargets::set_drawn_video_sinks(ReadonlySpan<u64> scene_handles
     return true;
 }
 
+void ContextRasterTargets::set_drawn_external_surfaces(ReadonlySpan<u64> scene_handles, ReadonlySpan<u64> previous_handles)
+{
+    HashTable<u64> drawn_external_surfaces;
+    for (auto handle : scene_handles)
+        drawn_external_surfaces.set(handle);
+    for (auto handle : previous_handles)
+        drawn_external_surfaces.set(handle);
+    for (auto handle : m_drawn_external_surfaces) {
+        if (!drawn_external_surfaces.contains(handle))
+            m_raster_cache.forget_external_surface(handle);
+    }
+    m_drawn_external_surfaces = move(drawn_external_surfaces);
+}
+
 }

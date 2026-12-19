@@ -82,6 +82,7 @@ pub(crate) fn media_name(content: LiveContent) -> &'static str {
     match content {
         LiveContent::Canvas(_) => "canvas",
         LiveContent::VideoFrame(_) => "video",
+        LiveContent::ExternalSurface(_) => "external surface",
         LiveContent::ImageFrame(_) => "image",
         LiveContent::CompositedContext(_) => "composited context",
         LiveContent::Caret => "caret",
@@ -1458,6 +1459,10 @@ impl LayerStack {
                 let LayerContent::Media(media) = layer.content else {
                     return None;
                 };
+                // NB: The window server never shows an external surface, which the replay draws into the frame.
+                if matches!(media.content, LiveContent::ExternalSurface(_)) {
+                    return None;
+                }
                 let (chunk, run_index) = media.chunk_and_run(list);
                 let run = &chunk.runs()[run_index.0 as usize];
                 let (header, payload) = chunk.record_at(run.offset);

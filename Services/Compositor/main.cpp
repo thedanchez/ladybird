@@ -6,6 +6,7 @@
 
 #include <Compositor/BackingStoreFactory.h>
 #include <Compositor/ConnectionFromClient.h>
+#include <Compositor/ExternalSurfaceProducerListener.h>
 #include <Compositor/FontSkia.h>
 #include <Compositor/MainDispatchQueue.h>
 #include <Compositor/OpenGLContext.h>
@@ -14,6 +15,7 @@
 #include <Compositor/VideoFrameSkia.h>
 #include <LibCore/ArgsParser.h>
 #include <LibCore/CrashHandler.h>
+#include <LibCore/Environment.h>
 #include <LibCore/EventLoop.h>
 #include <LibCore/InheritedHandles.h>
 #include <LibCore/Platform/TaskRole.h>
@@ -27,6 +29,27 @@
 #include <LibIPC/SingleServer.h>
 #include <LibMain/Main.h>
 #include <LibPlatformFeatures/ProcessFeatures.h>
+
+// Producers of external surfaces find the Compositor at the endpoint that the environment names, if it names one.
+static OwnPtr<Compositor::ExternalSurfaceProducerListener> listen_for_external_surface_producers([[maybe_unused]] bool disable_sandbox)
+{
+    auto endpoint = Core::Environment::get(Compositor::ExternalSurfaceProducerListener::endpoint_environment_variable);
+    if (!endpoint.has_value() || endpoint->is_empty())
+        return {};
+#if defined(AK_OS_LINUX)
+    // NB: The seccomp policy of the Compositor does not let it accept connections.
+    if (!disable_sandbox) {
+        warnln("Compositor: Not listening for external surface producers at {} without --disable-sandbox", *endpoint);
+        return {};
+    }
+#endif
+    auto listener = Compositor::ExternalSurfaceProducerListener::listen(*endpoint);
+    if (listener.is_error()) {
+        warnln("Compositor: Not listening for external surface producers at {}: {}", *endpoint, listener.error());
+        return {};
+    }
+    return listener.release_value();
+}
 
 ErrorOr<int> ladybird_main(Main::Arguments arguments)
 {
@@ -162,6 +185,9 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
 
     Core::CrashHandler::refresh_loaded_images();
 
+    // The endpoint can only be set up before the sandbox is in place, and stays for as long as the process runs.
+    auto external_surface_producer_listener = listen_for_external_surface_producers(disable_sandbox);
+
     if (!disable_sandbox)
         TRY(Compositor::apply_sandbox(mach_server_name, cache_path, resource_root));
 
@@ -189,6 +215,11 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
     auto client = TRY(IPC::take_over_accepted_client_from_system_server<Compositor::ConnectionFromClient>(
         mach_server_name, move(skia_backend_context), enable_test_mode));
     client->async_gpu_device_reported(move(gpu_device_identity), gpu_render_node);
+    if (external_surface_producer_listener) {
+        external_surface_producer_listener->on_producer = [&client = *client](NonnullOwnPtr<IPC::Transport> transport) {
+            client.add_external_surface_producer(move(transport));
+        };
+    }
 
     if (stats_log)
         stats_log->start_sampling([](JsonObject& values) {

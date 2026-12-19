@@ -254,6 +254,14 @@ bool WindowOrWorkerGlobalScopeMixin::expose_experimental_interfaces()
     return s_experimental_interfaces_exposed;
 }
 
+// What libweb_rust reads to make an HTML element named app an app element, declared in Rust/src/html/app.rs.
+extern "C" bool web_html_expose_experimental_interfaces();
+
+bool web_html_expose_experimental_interfaces()
+{
+    return s_experimental_interfaces_exposed;
+}
+
 // A site-compatibility rule can expose a gated interface or member to the documents and workers it matches, without
 // exposing it to the web at large. The rule is keyed by the environment's top-level site and its own, so it holds for
 // the lifetime of that global, the same way the global switch does.

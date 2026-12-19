@@ -84,13 +84,19 @@ sk_sp<SkImage> PainterResources::image_of_held_video_frame(Media::VideoSinkHandl
     return nullptr;
 }
 
-DisplayListPainterResources::DisplayListPainterResources(RefPtr<Gfx::SkiaBackendContext> skia_backend_context, DrawnFonts const& fonts, DisplayListRasterCache& raster_cache, DrawnImageFrames const* image_frames, OwnedCanvasSurfaces const* canvas_surfaces, Function<Optional<RetainedVideoFrame>(Media::VideoSinkHandle)> current_video_frame)
+sk_sp<SkImage> PainterResources::image_of_current_external_surface(u64) const
+{
+    return nullptr;
+}
+
+DisplayListPainterResources::DisplayListPainterResources(RefPtr<Gfx::SkiaBackendContext> skia_backend_context, DrawnFonts const& fonts, DisplayListRasterCache& raster_cache, DrawnImageFrames const* image_frames, OwnedCanvasSurfaces const* canvas_surfaces, Function<Optional<RetainedVideoFrame>(Media::VideoSinkHandle)> current_video_frame, Function<Optional<ExternalSurfaceContent>(u64)> current_external_surface)
     : m_skia_backend_context(move(skia_backend_context))
     , m_fonts(fonts)
     , m_raster_cache(raster_cache)
     , m_image_frames(image_frames)
     , m_canvas_surfaces(canvas_surfaces)
     , m_current_video_frame(move(current_video_frame))
+    , m_current_external_surface(move(current_external_surface))
 {
 }
 
@@ -129,6 +135,14 @@ sk_sp<SkImage> DisplayListPainterResources::image_of_current_video_frame(Media::
     if (!frame.has_value())
         return nullptr;
     return m_raster_cache.image_for_video_sink(handle, frame.value(), m_skia_backend_context, visible_size);
+}
+
+sk_sp<SkImage> DisplayListPainterResources::image_of_current_external_surface(u64 handle) const
+{
+    auto content = m_current_external_surface ? m_current_external_surface(handle) : Optional<ExternalSurfaceContent> {};
+    if (!content.has_value())
+        return nullptr;
+    return m_raster_cache.image_for_external_surface(handle, content->generation, move(content->bitmap));
 }
 
 SkiaPainter::SkiaPainter(Gfx::PaintingSurface& surface, RustFFI::CanvasAtStart const& canvas_at_start, PainterResources const& resources, PainterOptions options)
@@ -364,6 +378,9 @@ void SkiaPainter::with_image(RustFFI::FfiImageSource const& source, ImageUse ima
         break;
     case RustFFI::ImageSourceKind::Surface:
         image = static_cast<Gfx::PaintingSurface*>(source.surface)->sk_image_snapshot<sk_sp<SkImage>>();
+        break;
+    case RustFFI::ImageSourceKind::ExternalSurface:
+        image = m_resources.image_of_current_external_surface(source.external_surface_handle);
         break;
     }
     if (image)

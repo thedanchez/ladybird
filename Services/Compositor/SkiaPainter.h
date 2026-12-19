@@ -16,6 +16,7 @@
 #include <Compositor/VideoFrameView.h>
 #include <LibCompositing/DisplayList/DisplayListResources.h>
 #include <LibCompositing/RustFFI.h>
+#include <LibGfx/Bitmap.h>
 #include <LibGfx/Forward.h>
 #include <LibGfx/Rect.h>
 #include <LibMedia/VideoSinkHandle.h>
@@ -37,6 +38,12 @@ namespace Compositor {
 // take — as a Skia runtime effect. Exposed so a benchmark can time the shipped effect, rather than a copy of it.
 sk_sp<SkColorFilter> force_dark_image_color_filter();
 
+// What an external surface shows: the buffer that its producer committed last, and the generation of that commit.
+struct ExternalSurfaceContent {
+    NonnullRefPtr<Gfx::Bitmap const> bitmap;
+    u64 generation { 0 };
+};
+
 // What a painting draws with, and the caches of what the painter makes of it. A draw of what is missing draws nothing.
 // Whoever keeps the resources keeps them for longer than the painters that draw with them.
 class PainterResources {
@@ -50,6 +57,8 @@ public:
     // The image of the frame that the video sink shows now, which can be larger than the frame, whose size it gives.
     virtual sk_sp<SkImage> image_of_current_video_frame(Media::VideoSinkHandle, Gfx::IntSize& visible_size) const;
     virtual sk_sp<SkImage> image_of_held_video_frame(Media::VideoSinkHandle, u64 generation, Gfx::IntSize& visible_size) const;
+    // The image of the buffer that the external surface shows now.
+    virtual sk_sp<SkImage> image_of_current_external_surface(u64 handle) const;
     virtual DisplayListRasterCache* raster_cache() const { return nullptr; }
 
 protected:
@@ -58,8 +67,9 @@ protected:
 
 class DisplayListPainterResources final : public PainterResources {
 public:
-    // `current_video_frame` answers the frame that a video sink shows now, which is none for a sink that shows none.
-    DisplayListPainterResources(RefPtr<Gfx::SkiaBackendContext>, DrawnFonts const&, DisplayListRasterCache&, DrawnImageFrames const* = nullptr, OwnedCanvasSurfaces const* = nullptr, Function<Optional<RetainedVideoFrame>(Media::VideoSinkHandle)> current_video_frame = {});
+    // `current_video_frame` answers the frame that a video sink shows now, which is none for a sink that shows none, and
+    // `current_external_surface` what an external surface shows, which is none for a surface without a buffer.
+    DisplayListPainterResources(RefPtr<Gfx::SkiaBackendContext>, DrawnFonts const&, DisplayListRasterCache&, DrawnImageFrames const* = nullptr, OwnedCanvasSurfaces const* = nullptr, Function<Optional<RetainedVideoFrame>(Media::VideoSinkHandle)> current_video_frame = {}, Function<Optional<ExternalSurfaceContent>(u64)> current_external_surface = {});
 
     RefPtr<Gfx::SkiaBackendContext> const& skia_backend_context() const override { return m_skia_backend_context; }
     Gfx::Font const* font(Compositing::FontResourceId) const override;
@@ -67,6 +77,7 @@ public:
     sk_sp<SkImage> image_of_image_frame(Compositing::RegisteredImageFrame const&, Compositing::ImageFrameResourceId) const override;
     sk_sp<SkImage> image_of_canvas(Compositing::CanvasId) const override;
     sk_sp<SkImage> image_of_current_video_frame(Media::VideoSinkHandle, Gfx::IntSize& visible_size) const override;
+    sk_sp<SkImage> image_of_current_external_surface(u64 handle) const override;
     DisplayListRasterCache* raster_cache() const override { return &m_raster_cache; }
 
 private:
@@ -76,6 +87,7 @@ private:
     DrawnImageFrames const* m_image_frames { nullptr };
     OwnedCanvasSurfaces const* m_canvas_surfaces { nullptr };
     Function<Optional<RetainedVideoFrame>(Media::VideoSinkHandle)> m_current_video_frame;
+    Function<Optional<ExternalSurfaceContent>(u64)> m_current_external_surface;
 };
 
 struct PainterOptions {

@@ -202,6 +202,7 @@ pub enum ImageSourceKind {
     VideoSink,
     HeldVideoFrame,
     Surface,
+    ExternalSurface,
 }
 
 #[derive(Default)]
@@ -213,6 +214,7 @@ pub struct FfiImageSource {
     pub video_sink_handle: VideoSinkHandle,
     pub generation: u64,
     pub surface: Option<NonNull<c_void>>,
+    pub external_surface_handle: u64,
 }
 
 #[derive(Default)]
@@ -547,6 +549,11 @@ fn ffi_image_source(source: &ImageSource) -> FfiImageSource {
         ImageSource::Surface(surface) => FfiImageSource {
             kind: ImageSourceKind::Surface,
             surface: NonNull::new(surface),
+            ..Default::default()
+        },
+        ImageSource::ExternalSurface(surface_handle) => FfiImageSource {
+            kind: ImageSourceKind::ExternalSurface,
+            external_surface_handle: surface_handle.0,
             ..Default::default()
         },
     }

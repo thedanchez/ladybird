@@ -47,7 +47,9 @@ enum class ElementBoxKind : u8 {
     FrameSet,
     // A wbr element: a line break opportunity, whatever its display says.
     WordBreakOpportunity,
+    // An app element, which draws the external surface its app-id attribute names.
+    ExternalSurface,
 };
-static_assert(to_underlying(ElementBoxKind::WordBreakOpportunity) == 25, "Rust's ElementBoxKind lists the same kinds in the same order");
+static_assert(to_underlying(ElementBoxKind::ExternalSurface) == 26, "Rust's ElementBoxKind lists the same kinds in the same order");
 
 }

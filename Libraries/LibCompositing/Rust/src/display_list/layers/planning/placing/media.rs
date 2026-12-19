@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! Gives canvases, videos, nested contexts, carets and scroll bars layers of their own.
+//! Gives canvases, videos, external surfaces, nested contexts, carets and scroll bars layers of their own.
 
 use super::*;
 use crate::display_list::storage::ListSpan;

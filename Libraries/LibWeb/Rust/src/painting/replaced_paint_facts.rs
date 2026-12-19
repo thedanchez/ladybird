@@ -5,6 +5,7 @@
  */
 
 use crate::layout::replaced_sizing::SizeWithAspectRatio;
+use crate::painting::display_list::commands::ExternalSurfaceHandle;
 use crate::painting::host::{
     FfiCanvasPaintFacts, FfiFormControlPaintFacts, FfiNavigableContainerPaintFacts, FfiReplacedImagePaintFacts,
     FfiVideoPaintFacts, FfiVideoRepresentation,
@@ -99,6 +100,8 @@ pub(crate) enum ReplacedPaintFacts {
     NavigableContainer(FfiNavigableContainerPaintFacts),
     Image(ImagePaintFacts),
     Video(VideoPaintFacts),
+    /// The external surface an app element's app-id attribute names, or none without one.
+    ExternalSurface(Option<ExternalSurfaceHandle>),
     FrameSet(std::sync::Arc<crate::css::style::tree::FrameSetLayout>),
 }
 
@@ -113,7 +116,7 @@ impl ReplacedPaintFacts {
             Self::NavigableContainer(_) => {
                 RowPaintChange::DRAWING | RowPaintChange::HIT_TESTING | RowPaintChange::SCROLL_METADATA
             }
-            Self::Image(_) | Self::Video(_) | Self::FrameSet(_) => RowPaintChange::DRAWING,
+            Self::Image(_) | Self::Video(_) | Self::ExternalSurface(_) | Self::FrameSet(_) => RowPaintChange::DRAWING,
         }
     }
 
@@ -134,6 +137,13 @@ impl ReplacedPaintFacts {
     pub(crate) fn video(self) -> Option<VideoPaintFacts> {
         match self {
             Self::Video(facts) => Some(facts),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn external_surface(self) -> Option<ExternalSurfaceHandle> {
+        match self {
+            Self::ExternalSurface(surface_handle) => surface_handle,
             _ => None,
         }
     }

@@ -872,11 +872,13 @@ pub enum ElementBoxKind {
     FrameSet = 24,
     /// A `<wbr>`: a line break opportunity, whatever its display says.
     WordBreakOpportunity = 25,
+    /// An `<app>`, which draws the external surface its `app-id` attribute names.
+    ExternalSurface = 26,
 }
 
 impl ElementBoxKind {
     pub(crate) fn from_raw(raw: u8) -> Self {
-        assert!(raw <= Self::WordBreakOpportunity as u8);
+        assert!(raw <= Self::ExternalSurface as u8);
         // SAFETY: The kinds are numbered from zero without gaps.
         unsafe { core::mem::transmute::<u8, Self>(raw) }
     }

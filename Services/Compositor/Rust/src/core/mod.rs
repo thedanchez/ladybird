@@ -142,6 +142,8 @@ pub(crate) fn with_drawn_resources(
         previous_video_sink_handles: ak::Span::new(previous_ids(|s| &s.video_sink_handles)),
         clip_path_identities: ak::Span::new(clip_path_identities),
         layer_filter_cache_keys: ak::Span::new(layer_filter_cache_keys),
+        external_surface_handles: ak::Span::new(ids(|s| &s.external_surface_handles)),
+        previous_external_surface_handles: ak::Span::new(previous_ids(|s| &s.external_surface_handles)),
     });
 }
 

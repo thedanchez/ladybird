@@ -1149,6 +1149,7 @@ impl<'a, 'm> MouseSelector<'a, 'm> {
                 | NodeClassId::HTMLAudioElement
                 | NodeClassId::HTMLVideoElement
                 | NodeClassId::HTMLCanvasElement
+                | NodeClassId::HTMLAppElement
                 | NodeClassId::HTMLSelectElement
                 | NodeClassId::HTMLEmbedElement
                 | NodeClassId::HTMLButtonElement => return false,

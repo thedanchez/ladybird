@@ -28,6 +28,7 @@ pub enum DisplayListCommandType {
     DrawCompositedContext,
     DrawCanvas,
     DrawVideoFrame,
+    DrawExternalSurface,
     PaintLinearGradient,
     PaintRadialGradient,
     PaintConicGradient,
@@ -95,13 +96,14 @@ impl DisplayListCommandType {
         )
     }
 
-    /// A top-level record of this command is the only record of its run: a canvas, video, nested context, caret or
-    /// scroll bar, which the compositor can give a layer of its own between the records around it.
+    /// A top-level record of this command is the only record of its run: a canvas, video, external surface, nested
+    /// context, caret or scroll bar, which the compositor can give a layer of its own between the records around it.
     pub const fn is_alone_in_its_run(self) -> bool {
         matches!(
             self,
             Self::DrawCanvas
                 | Self::DrawVideoFrame
+                | Self::DrawExternalSurface
                 | Self::DrawCompositedContext
                 | Self::PaintCaret
                 | Self::PaintScrollBar
@@ -275,6 +277,25 @@ ffi_bytes_fields!(ImageFrameResourceId(0));
 #[repr(transparent)]
 pub struct VideoSinkHandle(pub u64);
 ffi_bytes_fields!(VideoSinkHandle(0));
+
+/// The surface that a producer process outside the browser commits frames of, named by the app-id it was created with.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Encode, Decode)]
+#[repr(transparent)]
+pub struct ExternalSurfaceHandle(pub u64);
+ffi_bytes_fields!(ExternalSurfaceHandle(0));
+
+impl ExternalSurfaceHandle {
+    /// The 64-bit FNV-1a hash of the UTF-8 bytes of `app_id`, which the compositor computes the same way. A hash of
+    /// zero becomes one, so that no app-id names the handle that says nothing.
+    pub fn from_app_id(app_id: &str) -> Self {
+        const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+        const PRIME: u64 = 0x0000_0100_0000_01b3;
+        let hash = app_id
+            .bytes()
+            .fold(OFFSET_BASIS, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(PRIME));
+        Self(hash.max(1))
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(transparent)]
@@ -556,6 +577,7 @@ pub fn visit_command_struct<V: CommandStructVisitor>(command_type: DisplayListCo
         T::DrawCompositedContext => visitor.visit::<DrawCompositedContext>(),
         T::DrawCanvas => visitor.visit::<DrawCanvas>(),
         T::DrawVideoFrame => visitor.visit::<DrawVideoFrame>(),
+        T::DrawExternalSurface => visitor.visit::<DrawExternalSurface>(),
         T::PaintLinearGradient => visitor.visit::<PaintLinearGradient>(),
         T::PaintRadialGradient => visitor.visit::<PaintRadialGradient>(),
         T::PaintConicGradient => visitor.visit::<PaintConicGradient>(),
@@ -890,6 +912,26 @@ display_list_record_fields!(DrawVideoFrame {
 
 impl DisplayListCommand for DrawVideoFrame {
     const COMMAND_TYPE: DisplayListCommandType = DisplayListCommandType::DrawVideoFrame;
+    fn bounding_rect(&self) -> Option<IntRect> {
+        Some(self.dst_rect)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[repr(C)]
+pub struct DrawExternalSurface {
+    pub dst_rect: IntRect,
+    pub surface_handle: ExternalSurfaceHandle,
+    pub scaling_mode: ScalingMode,
+}
+display_list_record_fields!(DrawExternalSurface {
+    dst_rect,
+    surface_handle,
+    scaling_mode
+});
+
+impl DisplayListCommand for DrawExternalSurface {
+    const COMMAND_TYPE: DisplayListCommandType = DisplayListCommandType::DrawExternalSurface;
     fn bounding_rect(&self) -> Option<IntRect> {
         Some(self.dst_rect)
     }
@@ -1989,5 +2031,13 @@ mod tests {
             assert_eq!(command_type.is_canvas_2d(), name.starts_with("Canvas2D"), "{name}");
             assert!(!(command_type.is_canvas_2d() && command_type.is_compositor_metadata()));
         }
+    }
+
+    #[test]
+    fn an_external_surface_is_named_by_the_fnv_1a_hash_of_its_app_id() {
+        // The compositor hashes the app-ids that producers create surfaces with the same way.
+        assert_eq!(ExternalSurfaceHandle::from_app_id("").0, 0xcbf2_9ce4_8422_2325);
+        assert_eq!(ExternalSurfaceHandle::from_app_id("a").0, 0xaf63_dc4c_8601_ec8c);
+        assert_eq!(ExternalSurfaceHandle::from_app_id("foobar").0, 0x8594_4171_f739_67e8);
     }
 }

@@ -10,6 +10,7 @@
 #include <AK/HashMap.h>
 #include <AK/Noncopyable.h>
 #include <AK/NonnullOwnPtr.h>
+#include <AK/NonnullRefPtr.h>
 #include <AK/OwnPtr.h>
 #include <AK/RefPtr.h>
 #include <AK/Span.h>
@@ -84,6 +85,8 @@ public:
     void forget_images_of_image_frames();
     // Drops the image made from the frame of a video sink that is no longer drawn.
     void forget_video_sink(Media::VideoSinkHandle);
+    // Drops the image made from the buffer of an external surface that is no longer drawn, or no longer there.
+    void forget_external_surface(u64 handle);
 
     enum class ImageRendition {
         Primary,
@@ -93,6 +96,9 @@ public:
     // The image of the frame that the video sink shows. The image can be larger than the frame, whose visible size is
     // the part of it to draw.
     sk_sp<SkImage> image_for_video_sink(Media::VideoSinkHandle, RetainedVideoFrame const&, RefPtr<Gfx::SkiaBackendContext> const&, Gfx::IntSize& visible_size);
+    // The image of the buffer that an external surface shows, which is the same for as long as the generation of the
+    // commit that it shows is.
+    sk_sp<SkImage> image_for_external_surface(u64 handle, u64 generation, NonnullRefPtr<Gfx::Bitmap const> bitmap);
     sk_sp<SkTextBlob> text_blob(Gfx::Font const&, Compositing::FontResourceId, float scale, ReadonlySpan<Compositing::DisplayListGlyph>, u8 font_smoothing, bool uses_lcd_text = false);
 
     sk_sp<SkImageFilter> layer_image_filter(Compositing::ReplayLayer const&, Function<sk_sp<SkImageFilter>()> const& create);
@@ -111,6 +117,7 @@ public:
 private:
     struct ImageFrameImage;
     struct VideoSinkImage;
+    struct ExternalSurfaceImage;
     struct TextBlob;
     struct ClipPath;
     struct LayerImageFilterCache;
@@ -120,6 +127,7 @@ private:
 
     HashMap<u64, NonnullOwnPtr<ImageFrameImage>> m_image_frame_images;
     HashMap<u64, NonnullOwnPtr<VideoSinkImage>> m_video_sink_images;
+    HashMap<u64, NonnullOwnPtr<ExternalSurfaceImage>> m_external_surface_images;
     HashMap<TextBlobCacheKey, NonnullOwnPtr<TextBlob>> m_text_blobs;
     size_t m_text_blob_cache_bytes { 0 };
     MonotonicTime m_text_blob_cache_sweep_time { MonotonicTime::now() };

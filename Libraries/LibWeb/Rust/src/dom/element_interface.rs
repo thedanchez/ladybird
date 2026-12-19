@@ -15,6 +15,7 @@ use ak::Utf16StringUnits;
 use super::node_class::NodeClassId;
 use super::shadow_root::is_valid_custom_element_name;
 use super::strings::FlyStringField;
+use crate::html::app;
 
 /// The units of `name`, if it is stored a byte per code unit. A name stored as UTF-16 has a code unit above U+00FF,
 /// so it is none of the names here.
@@ -26,6 +27,9 @@ fn byte_units(name: &FlyStringField) -> Option<&[u8]> {
 }
 
 fn html_element_interface_for_known_name(local_name: &FlyStringField) -> Option<NodeClassId> {
+    if local_name.raw_identity() == ak::fly_string_raw!("app") && app::is_exposed() {
+        return Some(NodeClassId::HTMLAppElement);
+    }
     Some(match local_name.raw_identity() {
         ak::fly_string_raw!("a") => NodeClassId::HTMLAnchorElement,
         ak::fly_string_raw!("area") => NodeClassId::HTMLAreaElement,

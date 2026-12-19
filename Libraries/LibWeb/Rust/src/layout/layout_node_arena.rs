@@ -3131,6 +3131,7 @@ impl LayoutNodeArena {
                         | NodeKind::ListItemMarkerBox
                         | NodeKind::ImageBox
                         | NodeKind::VideoBox
+                        | NodeKind::ExternalSurfaceBox
                         | NodeKind::SVGSVGBox
                         | NodeKind::SVGGeometryBox
                         | NodeKind::SVGGraphicsBox
@@ -5279,6 +5280,7 @@ impl LayoutNodeArena {
                     }
             }
             ReplacedPaintFacts::Video(_) => kind == NodeKind::VideoBox,
+            ReplacedPaintFacts::ExternalSurface(_) => kind == NodeKind::ExternalSurfaceBox,
             ReplacedPaintFacts::FrameSet(_) => kind == NodeKind::FrameSetBox,
         };
         if !shows {

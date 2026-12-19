@@ -1,0 +1,8 @@
+endpoint ExternalSurfaceClient
+{
+    // No frame that the Compositor has yet to finish reads the buffer, whose pixels are the producer's again.
+    buffer_released(u64 surface_handle, u64 buffer_id) =|
+    // The first frame that drew the commit has been handed off for presentation, and its GPU work is done. A commit that
+    // a later one replaced before any frame drew it is never presented.
+    frame_presented(u64 surface_handle, u64 commit_id) =|
+}

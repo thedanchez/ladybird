@@ -9,8 +9,8 @@
 use crate::display_list::builder::DisplayListBuilder;
 use crate::display_list::commands::{
     CanvasId, ClipNodeIndex, CompositorContextId, ContextRef, DisplayListCommand, DrawCanvas, DrawCompositedContext,
-    EffectNodeIndex, FillRect, ImageFrameResourceId, PaintCaret, PaintScrollBar, SpatialNodeIndex,
-    VISUAL_VIEWPORT_NODE_INDEX, VideoSinkHandle,
+    EffectNodeIndex, ExternalSurfaceHandle, FillRect, ImageFrameResourceId, PaintCaret, PaintScrollBar,
+    SpatialNodeIndex, VISUAL_VIEWPORT_NODE_INDEX, VideoSinkHandle,
 };
 use crate::display_list::layers::LayerStack;
 use crate::display_list::layers::planning::{LayerStackInputs, PlannedLayers, plan_layer_stack};
@@ -42,6 +42,9 @@ impl LiveContentVersions for LiveContentThatNeverChanges {
         0
     }
     fn video_frame_id(&self, _: VideoSinkHandle) -> Option<u64> {
+        None
+    }
+    fn external_surface_generation(&self, _: ExternalSurfaceHandle) -> Option<u64> {
         None
     }
     fn image_frame_pixel_generation(&self, _: ImageFrameResourceId) -> Option<u64> {

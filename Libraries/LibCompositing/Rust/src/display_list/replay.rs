@@ -11,14 +11,14 @@ use crate::display_list::builder::{
 use crate::display_list::commands::{
     CanvasId, ClipMode, ClipNodeIndex, DisplayListCommandHeader, DisplayListCommandRun, DisplayListCommandType,
     DisplayListDataSpan, DisplayListGlyph, DisplayListGradientColorStops, DisplayListGradientSpreadMethod,
-    DisplayListPaintStyle, DisplayListPaintStyleType, DrawCanvas, DrawCompositedContext, DrawEllipse, DrawGlyphRun,
-    DrawIsolatedGroup, DrawLine, DrawRect, DrawRepeatedDecodedImageFrame, DrawRepeatedTile,
-    DrawScaledDecodedImageFrame, DrawTiledDecodedImageFrame, DrawVideoFrame, EffectNodeIndex, FillPath, FillRect,
-    FillRectWithRoundedCorners, FillRoundedRectRing, ImageFrameResourceId, InlineClipKind, LayerColorFilter,
-    OptionalAffineTransform, OptionalColor, OptionalFloatRect, PaintCaret, PaintConicGradient, PaintInnerBoxShadow,
-    PaintLinearGradient, PaintOuterBoxShadow, PaintPathBoxShadow, PaintRadialGradient, PaintScrollBar, PaintTextShadow,
-    PaintVectorImage, PathPaintKind, Repeat, ReplayClip, ReplayLayer, SpatialNodeIndex, StrokePath, TextShadowLayer,
-    VideoSinkHandle,
+    DisplayListPaintStyle, DisplayListPaintStyleType, DrawCanvas, DrawCompositedContext, DrawEllipse,
+    DrawExternalSurface, DrawGlyphRun, DrawIsolatedGroup, DrawLine, DrawRect, DrawRepeatedDecodedImageFrame,
+    DrawRepeatedTile, DrawScaledDecodedImageFrame, DrawTiledDecodedImageFrame, DrawVideoFrame, EffectNodeIndex,
+    ExternalSurfaceHandle, FillPath, FillRect, FillRectWithRoundedCorners, FillRoundedRectRing, ImageFrameResourceId,
+    InlineClipKind, LayerColorFilter, OptionalAffineTransform, OptionalColor, OptionalFloatRect, PaintCaret,
+    PaintConicGradient, PaintInnerBoxShadow, PaintLinearGradient, PaintOuterBoxShadow, PaintPathBoxShadow,
+    PaintRadialGradient, PaintScrollBar, PaintTextShadow, PaintVectorImage, PathPaintKind, Repeat, ReplayClip,
+    ReplayLayer, SpatialNodeIndex, StrokePath, TextShadowLayer, VideoSinkHandle,
 };
 use crate::display_list::depth_sorted_plan::{
     DepthSortedReplayPlan, DepthSortedReplayStep, build_depth_sorted_replay_plan,
@@ -107,6 +107,8 @@ pub enum ImageSource {
     },
     /// A surface that holds the frame of another context.
     Surface(*mut c_void),
+    /// The buffer that a producer process last committed to an external surface.
+    ExternalSurface(ExternalSurfaceHandle),
 }
 
 pub struct Paint<'a, Raster> {
@@ -1661,6 +1663,18 @@ fn play_record_resolving_frame_state<'t, Painter: ReplayPainter + ?Sized>(
                 ..Default::default()
             };
             let source = ImageSource::VideoSink(command.video_sink_handle);
+            canvas
+                .painter
+                .with_image(&source, &mut |painter, image| painter.draw_image(image, &draw));
+        }
+        DisplayListCommandType::DrawExternalSurface => {
+            let command = read_command::<DrawExternalSurface>(payload);
+            let draw = ImageDraw {
+                dst_rect: command.dst_rect.to_float(),
+                scaling_mode: command.scaling_mode,
+                ..Default::default()
+            };
+            let source = ImageSource::ExternalSurface(command.surface_handle);
             canvas
                 .painter
                 .with_image(&source, &mut |painter, image| painter.draw_image(image, &draw));

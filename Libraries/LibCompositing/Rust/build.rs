@@ -346,6 +346,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             "FontResourceId",
             "ImageFrameResourceId",
             "VideoSinkHandle",
+            "ExternalSurfaceHandle",
             "DisplayListResourceId",
             "CanvasId",
             "CompositorContextId",

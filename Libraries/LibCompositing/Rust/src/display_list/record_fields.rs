@@ -16,6 +16,7 @@ pub enum ResourceKind {
     Font,
     ImageFrame,
     VideoSink,
+    ExternalSurface,
     VectorImage,
     Canvas,
     CompositorContext,
@@ -133,6 +134,7 @@ record_field_via! {
     FontResourceId => |value| RecordFieldValue::Resource(ResourceKind::Font, value.0), neutral: |_value| false;
     ImageFrameResourceId => |value| RecordFieldValue::Resource(ResourceKind::ImageFrame, value.0), neutral: |_value| false;
     VideoSinkHandle => |value| RecordFieldValue::Resource(ResourceKind::VideoSink, value.0), neutral: |_value| false;
+    ExternalSurfaceHandle => |value| RecordFieldValue::Resource(ResourceKind::ExternalSurface, value.0), neutral: |_value| false;
     DisplayListResourceId => |value| RecordFieldValue::Resource(ResourceKind::VectorImage, value.0), neutral: |_value| false;
     CanvasId => |value| RecordFieldValue::Resource(ResourceKind::Canvas, value.0), neutral: |_value| false;
     CompositorContextId => |value| RecordFieldValue::Resource(ResourceKind::CompositorContext, value.0), neutral: |_value| false;

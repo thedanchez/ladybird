@@ -133,6 +133,9 @@ impl std::fmt::Display for WhyMediaIsReplayed {
             WhyMediaIsReplayed::ContextIsPresentedFromCpuMemory => "the context is presented from CPU memory",
             WhyMediaIsReplayed::Placement(rejection) => return write!(formatter, "{rejection}"),
             WhyMediaIsReplayed::NoPlacement(LiveMedia::ImageFrame(_)) => "the window server does not show images",
+            WhyMediaIsReplayed::NoPlacement(LiveMedia::ExternalSurface(_)) => {
+                "the window server does not show external surfaces"
+            }
             WhyMediaIsReplayed::NoPlacement(_) => "where the window server would show it is not worked out",
             WhyMediaIsReplayed::CanvasHasNoPresentableSurface => "the canvas has no surface the window server can show",
             WhyMediaIsReplayed::HighDynamicRangeIsNotShownNow => {
@@ -250,7 +253,8 @@ impl ContextPresenting {
                 }
                 MediaToShow::Video(frame)
             }
-            LiveMedia::ImageFrame(_)
+            LiveMedia::ExternalSurface(_)
+            | LiveMedia::ImageFrame(_)
             | LiveMedia::CompositedContext(_)
             | LiveMedia::Caret
             | LiveMedia::ScrollBar { .. } => {
@@ -620,7 +624,8 @@ impl ContextPresenting {
                     let (planned_content, sublayer_identity_of_media) = match media.content {
                         LiveMedia::Canvas(id) => (PlannedContent::Canvas(id.0), CANVAS_SUBLAYER_IDENTITY_TAG | id.0),
                         LiveMedia::VideoFrame(id) => (PlannedContent::Video(id.0), VIDEO_SUBLAYER_IDENTITY_TAG | id.0),
-                        LiveMedia::ImageFrame(_)
+                        LiveMedia::ExternalSurface(_)
+                        | LiveMedia::ImageFrame(_)
                         | LiveMedia::CompositedContext(_)
                         | LiveMedia::Caret
                         | LiveMedia::ScrollBar { .. } => return,

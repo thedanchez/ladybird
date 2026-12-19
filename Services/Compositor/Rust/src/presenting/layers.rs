@@ -31,7 +31,8 @@ use crate::raster_host::{LiveContent, SurfaceSampling};
 use crate::surfaces::painting_surface::{PaintingSurface, TargetState};
 use crate::window_server::PlannedSublayer;
 use libcompositing_rust::display_list::commands::{
-    CanvasId, CompositorContextId, EffectNodeIndex, ImageFrameResourceId, SpatialNodeIndex, VideoSinkHandle,
+    CanvasId, CompositorContextId, EffectNodeIndex, ExternalSurfaceHandle, ImageFrameResourceId, SpatialNodeIndex,
+    VideoSinkHandle,
 };
 use libcompositing_rust::display_list::depth_sorted_plan::DepthSortedReplayStep;
 use libcompositing_rust::display_list::effect_geometry::{
@@ -122,6 +123,10 @@ impl LiveContentVersions for LiveContentVersionsOfFrame<'_> {
             .video_sinks
             .get(&video_sink.0)
             .and_then(|sink| sink.frame.is_some().then_some(sink.frame_id))
+    }
+
+    fn external_surface_generation(&self, surface: ExternalSurfaceHandle) -> Option<u64> {
+        self.live_content.external_surfaces.get(&surface.0).copied()
     }
 
     fn image_frame_pixel_generation(&self, image_frame: ImageFrameResourceId) -> Option<u64> {

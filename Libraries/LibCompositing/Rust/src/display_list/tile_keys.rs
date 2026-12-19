@@ -37,7 +37,9 @@ use super::storage::{ChunkIndexInList, DisplayListStorage, ListChunk, ListPositi
 use super::summary::{LiveContent, live_content_of};
 use super::tiles::{CellRange, TileCoord, entries_within, for_each_entry_within, with_tile_border};
 use super::window_server_placement::RoundedRect;
-use crate::display_list::commands::{CanvasId, CompositorContextId, ImageFrameResourceId, VideoSinkHandle};
+use crate::display_list::commands::{
+    CanvasId, CompositorContextId, ExternalSurfaceHandle, ImageFrameResourceId, VideoSinkHandle,
+};
 use crate::fast_hash::FastMap;
 use crate::visual_context::{
     ClipData, ClipNodeData, EffectNode, EffectNodeData, SpatialNodeTransforms, VisualContextTree,
@@ -180,6 +182,8 @@ impl ContentHasher {
 pub trait LiveContentVersions {
     fn canvas_content_generation(&self, canvas: CanvasId) -> u64;
     fn video_frame_id(&self, video_sink: VideoSinkHandle) -> Option<u64>;
+    /// The generation of the buffer last committed to the surface, which each commit counts up.
+    fn external_surface_generation(&self, surface: ExternalSurfaceHandle) -> Option<u64>;
     fn image_frame_pixel_generation(&self, image_frame: ImageFrameResourceId) -> Option<u64>;
     fn image_frame_has_gain_map(&self, _image_frame: ImageFrameResourceId) -> bool {
         false
@@ -345,9 +349,9 @@ impl<'a> TileKeyingOfList<'a> {
     }
 }
 
-// Hashes what the frame shows of `content`, which the command of `payload` draws: the version of a canvas, video, image
-// or nested context, whether a caret shows, and where the thumb of a scroll bar is, how far it grows and how much it
-// fades.
+// Hashes what the frame shows of `content`, which the command of `payload` draws: the version of a canvas, video,
+// external surface, image or nested context, whether a caret shows, and where the thumb of a scroll bar is, how far it
+// grows and how much it fades.
 fn write_live_content_shown_by_frame(
     hasher: &mut ContentHasher,
     frame_state: &FrameStateReadByReplay<'_>,
@@ -360,6 +364,9 @@ fn write_live_content_shown_by_frame(
         LiveContent::Canvas(canvas) => hasher.write_u64(live_content.canvas_content_generation(canvas)),
         LiveContent::VideoFrame(video_sink) => {
             hasher.write_u64(live_content.video_frame_id(video_sink).unwrap_or(u64::MAX));
+        }
+        LiveContent::ExternalSurface(surface) => {
+            hasher.write_u64(live_content.external_surface_generation(surface).unwrap_or(u64::MAX));
         }
         LiveContent::ImageFrame(image_frame) => {
             hasher.write_u64(
@@ -1562,6 +1569,7 @@ impl<'a> TileKeyingOfRasterSpace<'a> {
                     LiveContent::CompositedContext(_) => 4,
                     LiveContent::Caret => 5,
                     LiveContent::ScrollBar { .. } => 6,
+                    LiveContent::ExternalSurface(_) => 7,
                 });
                 write_live_content_shown_by_frame(hasher, frame_state, content, command_type, payload);
                 match content {
@@ -2695,6 +2703,9 @@ mod tests {
             self.0
         }
         fn video_frame_id(&self, _: VideoSinkHandle) -> Option<u64> {
+            None
+        }
+        fn external_surface_generation(&self, _: ExternalSurfaceHandle) -> Option<u64> {
             None
         }
         fn image_frame_pixel_generation(&self, _: ImageFrameResourceId) -> Option<u64> {

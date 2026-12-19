@@ -437,6 +437,7 @@ fn validate_command_fields(
         }
         T::DrawCanvas => p.enum_at::<ScalingMode>(offset_of!(DrawCanvas, scaling_mode))?,
         T::DrawVideoFrame => p.enum_at::<ScalingMode>(offset_of!(DrawVideoFrame, scaling_mode))?,
+        T::DrawExternalSurface => p.enum_at::<ScalingMode>(offset_of!(DrawExternalSurface, scaling_mode))?,
         T::PaintLinearGradient => {
             validate_color_stops(p, offset_of!(PaintLinearGradient, color_stops), true)?;
             validate_interpolation_method(p, offset_of!(PaintLinearGradient, interpolation_method))?;

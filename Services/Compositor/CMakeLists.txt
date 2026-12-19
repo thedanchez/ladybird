@@ -1,3 +1,11 @@
+set(SOURCES)
+compile_ipc(ExternalSurfaceClient.ipc ExternalSurfaceClientEndpoint.h)
+compile_ipc(ExternalSurfaceServer.ipc ExternalSurfaceServerEndpoint.h)
+
+# The messages between the Compositor and the processes that produce external surfaces, which both of them need.
+add_library(externalsurfaceipc STATIC ${SOURCES})
+target_link_libraries(externalsurfaceipc PRIVATE LibCore LibGfx LibIPC)
+
 set(SOURCES
     AnimatedImage.cpp
     BackingStoreFactory.cpp
@@ -11,8 +19,10 @@ set(SOURCES
     FontSkia.cpp
     GainMapSkia.cpp
     ConnectionFromClient.cpp
+    ConnectionFromExternalSurfaceProducer.cpp
     ConnectionFromPresentation.cpp
     ConnectionFromWebContent.cpp
+    ExternalSurfaceProducerListener.cpp
     OpenGLContext.cpp
     PaintingSurface.cpp
     PresentableSurface.cpp
@@ -61,7 +71,7 @@ target_include_directories(compositorservice PRIVATE ${LADYBIRD_SOURCE_DIR}/Serv
 target_link_libraries(Compositor PRIVATE compositorservice LibCore LibGfx LibMain LibPlatformFeatures LibSandbox)
 # ANGLE must precede Skia so macOS GLES symbols bind to ANGLE rather than the
 # OpenGL framework pulled in by Skia.
-target_link_libraries(compositorservice PRIVATE LibCore LibGfx LibImageDecoderClient LibIPC LibMediaCodecs LibCompositing compositor_core ${ANGLE_TARGETS} skia)
+target_link_libraries(compositorservice PRIVATE LibCore LibGfx LibImageDecoderClient LibIPC LibMediaCodecs LibCompositing compositor_core externalsurfaceipc ${ANGLE_TARGETS} skia)
 
 if (HAS_FONTCONFIG)
     target_link_libraries(compositorservice PRIVATE Fontconfig::Fontconfig)

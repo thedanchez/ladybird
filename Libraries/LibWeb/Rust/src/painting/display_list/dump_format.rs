@@ -48,6 +48,7 @@ fn resource_kind_name(kind: ResourceKind) -> &'static str {
         ResourceKind::Font => "font",
         ResourceKind::ImageFrame => "image",
         ResourceKind::VideoSink => "video",
+        ResourceKind::ExternalSurface => "surface",
         ResourceKind::VectorImage => "svg",
         ResourceKind::Canvas => "canvas",
         ResourceKind::CompositorContext => "context",

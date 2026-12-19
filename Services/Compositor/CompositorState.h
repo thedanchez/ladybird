@@ -28,6 +28,7 @@
 #include <LibCompositing/Forward.h>
 #include <LibCompositing/Types.h>
 #include <LibCore/Forward.h>
+#include <LibGfx/Bitmap.h>
 #include <LibGfx/Point.h>
 #include <LibGfx/Rect.h>
 #include <LibGfx/ShareableBitmap.h>
@@ -40,6 +41,10 @@ namespace Compositor {
 
 AK_TYPEDEF_DISTINCT_ORDERED_ID(u64, WebContentClientId);
 AK_TYPEDEF_DISTINCT_ORDERED_ID(u64, PresentationId);
+
+// The handle that display lists draw the external surface of an app by: the 64-bit FNV-1a hash of the UTF-8 bytes of its
+// app ID, which is never 0.
+u64 external_surface_handle_for_app_id(StringView app_id);
 
 class CompositorState final : public RefCounted<CompositorState> {
 public:
@@ -125,6 +130,17 @@ public:
     };
     PlaceholderCanvasPixels read_placeholder_canvas_pixels(ConnectionFromWebContent&, Compositing::CanvasId, Gfx::IntRect);
 
+    // The surfaces whose pixels other processes produce, which display lists draw by the handles of their app IDs.
+    // Answers the handle of the new surface, or 0 where the app ID has one already.
+    u64 create_external_surface(ConnectionFromExternalSurfaceProducer&, StringView app_id);
+    void destroy_external_surfaces_of(ConnectionFromExternalSurfaceProducer&);
+    // These answer false for a surface that is not the producer's, or a buffer that the surface does not have, or has
+    // already where it is added.
+    [[nodiscard]] bool destroy_external_surface(ConnectionFromExternalSurfaceProducer&, u64 handle);
+    [[nodiscard]] bool add_external_surface_buffer(ConnectionFromExternalSurfaceProducer&, u64 handle, u64 buffer_id, NonnullRefPtr<Gfx::Bitmap>);
+    [[nodiscard]] bool remove_external_surface_buffer(ConnectionFromExternalSurfaceProducer&, u64 handle, u64 buffer_id);
+    [[nodiscard]] bool commit_external_surface(ConnectionFromExternalSurfaceProducer&, u64 handle, u64 buffer_id, u64 commit_id);
+
 private:
     CompositorState(RefPtr<Gfx::SkiaBackendContext>, bool scrollbars_always_shown);
 
@@ -172,7 +188,7 @@ private:
     CanvasHost& canvas_host_of(WebContentClientId);
     void begin_canvas_2d_painting(WebContentClientId, Compositing::CanvasId, RustFFI::FfiCanvas2DPainter&);
     bool end_canvas_2d_painting_reporting_whether_it_read_gpu_pixels_that_change_outside_skia();
-    void report_live_content(Web::CompositorContextId, ReadonlySpan<u64> canvas_ids, ReadonlySpan<u64> video_sink_handles, void* receiver, void (*receive)(void*, RustFFI::FfiLiveContent const*));
+    void report_live_content(Web::CompositorContextId, ReadonlySpan<u64> canvas_ids, ReadonlySpan<u64> video_sink_handles, ReadonlySpan<u64> external_surface_handles, void* receiver, void (*receive)(void*, RustFFI::FfiLiveContent const*));
     bool window_server_gpu_device(RustFFI::FfiWindowServerGpuDevice&);
     Gfx::PaintingSurface const* wrap_d3d12_resource_as_surface(void* resource, Gfx::IntSize);
     void finish_gpu_work();
@@ -186,6 +202,7 @@ private:
     VSyncScheduler& vsync_scheduler_for_display(Optional<u64> display_id);
     void set_maximum_display_refresh_rate(double);
     void present_contexts_drawing_video_sink(ConnectionFromWebContent&, Media::VideoSinkHandle);
+    void present_contexts_drawing_external_surface(u64 handle);
     enum class VideoSinkUpdateResult : u8 {
         NoUnpaintedSinkRequiresUpdates,
         UnpaintedSinkRequiresUpdates,
@@ -308,6 +325,45 @@ private:
     void update_unpainted_video_update_scheduling();
     HashMap<ConnectionFromWebContent*, HashMap<Media::VideoSinkHandle, VideoSinkState>> m_video_sink_states;
     VideoPresentationHost m_video_presentation_host;
+
+    struct ExternalSurfaceBuffer {
+        NonnullRefPtr<Gfx::Bitmap> bitmap;
+        // From when the producer commits the buffer until it is released to the producer again.
+        bool is_held { false };
+    };
+    struct ExternalSurface {
+        ConnectionFromExternalSurfaceProducer* producer { nullptr };
+        HashMap<u64, ExternalSurfaceBuffer> buffers;
+        Optional<u64> current_buffer_id;
+        // The generation and the ID of the commit of the current buffer. Each commit of any surface has a generation
+        // of its own.
+        u64 generation { 0 };
+        u64 commit_id { 0 };
+        // The generation of the last commit that the producer heard was presented.
+        u64 presented_generation { 0 };
+    };
+    // A buffer of an external surface that a frame drew, for the commit that it drew it for.
+    struct ExternalSurfaceDraw {
+        u64 handle { 0 };
+        NonnullRefPtr<Gfx::Bitmap const> bitmap;
+        u64 generation { 0 };
+        u64 commit_id { 0 };
+    };
+    ExternalSurface* external_surface_of(ConnectionFromExternalSurfaceProducer&, u64 handle);
+    void remove_external_surface(u64 handle);
+    Optional<ExternalSurfaceContent> external_surface_content(u64 handle) const;
+    // The content that a painting of a frame draws, which the frame that is submitted next is the one to present.
+    Optional<ExternalSurfaceContent> external_surface_content_for_frame(u64 handle);
+    u64 external_surface_generation(u64 handle) const;
+    void external_surface_draws_finished(u64 gpu_work_token);
+    bool external_surface_buffer_is_drawn(u64 handle, Gfx::Bitmap const&) const;
+    void release_external_surface_buffers_out_of_use(u64 handle, ExternalSurface&);
+    HashMap<u64, ExternalSurface> m_external_surfaces;
+    u64 m_next_external_surface_generation { 1 };
+    // What paintings drew since a frame was last submitted, by surface, and what each submitted frame drew, by the
+    // token of its GPU work, until that work is done.
+    HashMap<u64, ExternalSurfaceDraw> m_external_surfaces_drawn_since_submit;
+    HashMap<u64, Vector<ExternalSurfaceDraw>> m_external_surfaces_drawn_by_frames_in_flight;
 
     AnimatedImage* animated_image_mutable(ConnectionFromWebContent&, Compositing::ImageFrameResourceId);
     AnimatedImage* animated_image_with_session(ConnectionFromWebContent&, i64 session_id);

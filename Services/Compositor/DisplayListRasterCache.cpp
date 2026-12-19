@@ -86,6 +86,14 @@ struct DisplayListRasterCache::VideoSinkImage {
     Gfx::IntSize visible_size;
 };
 
+struct DisplayListRasterCache::ExternalSurfaceImage {
+    AK_ALLOC_WITH_KMALLOC;
+
+    u64 generation { 0 };
+    // A raster image over the pixels of the buffer, which holds the buffer.
+    sk_sp<SkImage> image;
+};
+
 struct DisplayListRasterCache::TextBlob {
     AK_ALLOC_WITH_KMALLOC;
 
@@ -240,6 +248,24 @@ sk_sp<SkImage> DisplayListRasterCache::image_for_image_frame(Gfx::DecodedImageFr
 void DisplayListRasterCache::forget_video_sink(Media::VideoSinkHandle handle)
 {
     m_video_sink_images.remove(handle.value());
+}
+
+void DisplayListRasterCache::forget_external_surface(u64 handle)
+{
+    m_external_surface_images.remove(handle);
+}
+
+sk_sp<SkImage> DisplayListRasterCache::image_for_external_surface(u64 handle, u64 generation, NonnullRefPtr<Gfx::Bitmap const> bitmap)
+{
+    auto& cached_image = *m_external_surface_images.ensure(handle, [] { return make<ExternalSurfaceImage>(); });
+    if (cached_image.image && cached_image.generation == generation)
+        return cached_image.image;
+
+    // NB: The producer leaves the pixels of a committed buffer alone until it is released, which waits for the frames
+    //     that draw it, so the image reads them without a copy.
+    cached_image.image = Gfx::sk_image_adopting_bitmap(move(bitmap), {});
+    cached_image.generation = generation;
+    return cached_image.image;
 }
 
 sk_sp<SkImage> DisplayListRasterCache::image_for_video_sink(Media::VideoSinkHandle handle, RetainedVideoFrame const& frame, RefPtr<Gfx::SkiaBackendContext> const& skia_backend_context, Gfx::IntSize& visible_size)

@@ -100,6 +100,10 @@ const DISALLOW_DISPLAY_CONTENTS: u32 = adjustment::DISALLOW_DISPLAY_CONTENTS;
 /// The classes that are listed, in the order of their ids, which puts each class after those it derives from.
 const LISTED_CLASSES: &[(NodeClassId, ClassFacts)] = &[
     (NodeClassId::HTMLElement, ClassFacts::by_name(0, html_element_facts)),
+    (
+        NodeClassId::HTMLAppElement,
+        ClassFacts::adjustment(DISALLOW_DISPLAY_CONTENTS),
+    ),
     (NodeClassId::HTMLBRElement, ClassFacts::adjustment(adjustment::IS_BR)),
     (
         NodeClassId::HTMLBodyElement,

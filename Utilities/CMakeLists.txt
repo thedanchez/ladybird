@@ -17,6 +17,11 @@ ladybird_utility(test262-runner SOURCES test262-runner.cpp LIBS LibJSStandalone 
 ladybird_utility(dump-html-tokens SOURCES dump-html-tokens.cpp LIBS LibMain LibWeb)
 ladybird_utility(dump-html-tree SOURCES dump-html-tree.cpp LIBS LibMain LibWeb LibJS LibGC LibGfx LibIPC LibURL)
 
+# The messages it sends are those of the Compositor, which only the GUI targets build.
+if (ENABLE_GUI_TARGETS)
+    ladybird_utility(external-surface-producer SOURCES external-surface-producer.cpp LIBS LibGfx LibIPC LibMain externalsurfaceipc)
+endif()
+
 if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
     include(CheckCSourceCompiles)
     # Check for musl's declaration of __assert_fail

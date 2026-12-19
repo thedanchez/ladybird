@@ -937,6 +937,25 @@ impl DisplayListRecorder {
         );
     }
 
+    pub fn draw_external_surface(
+        &mut self,
+        dst_rect: IntRect,
+        surface_handle: ExternalSurfaceHandle,
+        scaling_mode: ScalingMode,
+    ) {
+        if dst_rect.is_empty() {
+            return;
+        }
+        self.append_command(
+            &DrawExternalSurface {
+                dst_rect,
+                surface_handle,
+                scaling_mode,
+            },
+            &[],
+        );
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn draw_scaled_decoded_image_frame(
         &mut self,

@@ -243,6 +243,7 @@ pub(crate) fn node_kind_for_element_box_kind(
         ElementBoxKind::Legend => return node_kind_for_legend(display),
         ElementBoxKind::Audio => NodeKind::AudioBox,
         ElementBoxKind::Video => NodeKind::VideoBox,
+        ElementBoxKind::ExternalSurface => NodeKind::ExternalSurfaceBox,
         ElementBoxKind::Canvas => NodeKind::CanvasBox,
         ElementBoxKind::NavigableContainerViewport | ElementBoxKind::Frame => NodeKind::NavigableContainerViewport,
         ElementBoxKind::FrameSet => NodeKind::FrameSetBox,

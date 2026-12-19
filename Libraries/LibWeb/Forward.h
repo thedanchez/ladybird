@@ -527,6 +527,7 @@ class FormAssociatedTextControlElement;
 class History;
 class HistoryExecutor;
 class HTMLAnchorElement;
+class HTMLAppElement;
 class HTMLAreaElement;
 class HTMLAudioElement;
 class HTMLBaseElement;

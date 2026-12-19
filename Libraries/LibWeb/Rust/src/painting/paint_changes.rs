@@ -7,6 +7,7 @@
 //! What the host writes of a document's paint state, as typed changes its render state applies to the arena: what the
 //! user scrolled, what is selected, and the state of the chrome the host draws.
 
+use super::display_list::commands::ExternalSurfaceHandle;
 use super::ffi::ScrollDirection;
 use super::host::{
     FfiCanvasPaintFacts, FfiFormControlPaintFacts, FfiNaturalSize, FfiNavigableContainerPaintFacts,
@@ -682,6 +683,42 @@ pub unsafe extern "C" fn render_state_set_video_paint_facts(
     // SAFETY: Guaranteed by the caller.
     let facts = unsafe { VideoPaintFacts::from_ffi(&facts) };
     queue_element_paint_facts(host, element, ReplacedPaintFacts::Video(facts));
+}
+
+/// The app element with `element` draws the external surface `surface_handle` names now, or none: where that changed,
+/// so does what its box paints.
+pub(crate) fn set_external_surface_paint_facts(
+    host: &DocumentHost,
+    element: StyleNodeID,
+    surface_handle: Option<ExternalSurfaceHandle>,
+) {
+    queue_replaced_paint_facts(
+        host,
+        MarkedBox::Node(Some(element)),
+        ReplacedPaintFacts::ExternalSurface(surface_handle),
+    );
+}
+
+/// The app element `element`, with `element_style_node`, draws the external surface its app-id attribute names, if
+/// any.
+///
+/// # Safety
+///
+/// `host` must be the live host of the document of `element`, a live app element, and the call must be made on the
+/// main thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn render_state_set_external_surface_paint_facts(
+    host: &DocumentHost,
+    element_style_node: u32,
+    element: &NodeCell,
+) {
+    // SAFETY: Guaranteed by the caller.
+    let surface_handle = unsafe { crate::html::app::surface_handle_of(element) };
+    queue_element_paint_facts(
+        host,
+        element_style_node,
+        ReplacedPaintFacts::ExternalSurface(surface_handle),
+    );
 }
 
 /// Publishes `areas`, the areas of the image map the image `node` is associated with.

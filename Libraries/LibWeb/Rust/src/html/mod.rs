@@ -9,6 +9,7 @@
 pub(crate) mod accessibility_tree;
 pub(crate) mod accessible_name;
 pub(crate) mod all_collection;
+pub(crate) mod app;
 pub(crate) mod aria_role;
 pub(crate) mod attr_associated;
 pub(crate) mod attribute_change_steps;

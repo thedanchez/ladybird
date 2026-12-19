@@ -142,6 +142,7 @@ fn paint_box_phase<O: Observer>(recorder: &mut PaintRecorder<'_, O>, paintable: 
         NodeKind::ImageBox
         | NodeKind::CanvasBox
         | NodeKind::VideoBox
+        | NodeKind::ExternalSurfaceBox
         | NodeKind::CheckBox
         | NodeKind::RadioButton
         | NodeKind::NavigableContainerViewport => {
@@ -168,6 +169,7 @@ fn paint_box_phase<O: Observer>(recorder: &mut PaintRecorder<'_, O>, paintable: 
                     NodeKind::ImageBox => replaced::paint_image_foreground(recorder, paintable),
                     NodeKind::CanvasBox => replaced::paint_canvas_foreground(recorder, paintable),
                     NodeKind::VideoBox => replaced::paint_video_foreground(recorder, paintable),
+                    NodeKind::ExternalSurfaceBox => replaced::paint_external_surface_foreground(recorder, paintable),
                     NodeKind::NavigableContainerViewport => {
                         replaced::paint_navigable_container_foreground(recorder, paintable);
                     }

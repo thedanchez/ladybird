@@ -18,6 +18,7 @@ namespace Compositor {
 class CanvasHost;
 class CanvasSurfaceRegistry;
 class ConnectionFromClient;
+class ConnectionFromExternalSurfaceProducer;
 class ConnectionFromPresentation;
 class ConnectionFromWebContent;
 class CompositorState;

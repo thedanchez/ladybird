@@ -5,6 +5,7 @@
  */
 
 #include <LibWeb/DOM/Document.h>
+#include <LibWeb/HTML/HTMLAppElement.h>
 #include <LibWeb/HTML/HTMLCanvasElement.h>
 #include <LibWeb/HTML/HTMLImageElement.h>
 #include <LibWeb/HTML/HTMLInputElement.h>
@@ -167,6 +168,13 @@ static void queue_video_paint_facts(HTML::HTMLVideoElement const& element)
     });
 }
 
+static void queue_external_surface_paint_facts(HTML::HTMLAppElement const& element)
+{
+    queue_element_paint_facts(element, [&](auto* host, u32 style_node) {
+        Layout::RustFFI::render_state_set_external_surface_paint_facts(host, style_node, &element);
+    });
+}
+
 static void queue_box_image_paint_facts(Layout::Node const& layout_node)
 {
     Layout::RustFFI::render_state_set_row_shown_image_paint_facts(layout_node.document_host(), Layout::Node::slot_id(&layout_node), as_if<DOM::Element>(layout_node.dom_node()));
@@ -223,6 +231,12 @@ void push_paint_facts_after_style_attach(Layout::NodeWithStyle& layout_node)
         if (!dom_node)
             break;
         queue_video_paint_facts(as<HTML::HTMLVideoElement>(*dom_node));
+        request_document_repaint(layout_node.document(), InvalidateDisplayList::PaintCommands);
+        break;
+    case Layout::RustFFI::NodeKind::ExternalSurfaceBox:
+        if (!dom_node)
+            break;
+        queue_external_surface_paint_facts(as<HTML::HTMLAppElement>(*dom_node));
         request_document_repaint(layout_node.document(), InvalidateDisplayList::PaintCommands);
         break;
     default:

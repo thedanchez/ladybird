@@ -171,6 +171,8 @@ static_assert(to_underlying(Compositing::RustFFI::ColorFilterType::Sepia) == to_
 static_assert(sizeof(Compositing::RustFFI::FontResourceId) == sizeof(FontResourceId));
 static_assert(sizeof(Compositing::RustFFI::ImageFrameResourceId) == sizeof(ImageFrameResourceId));
 static_assert(sizeof(Compositing::RustFFI::VideoSinkHandle) == sizeof(Compositing::VideoSinkHandle));
+static_assert(sizeof(Compositing::RustFFI::ExternalSurfaceHandle) == sizeof(u64));
+static_assert(sizeof(Compositing::ExternalSurfaceHandle) == sizeof(u64));
 static_assert(sizeof(Compositing::RustFFI::DisplayListResourceId) == sizeof(DisplayListResourceId));
 static_assert(sizeof(Compositing::RustFFI::CanvasId) == sizeof(CanvasId));
 static_assert(sizeof(Compositing::RustFFI::CompositorContextId) == sizeof(Web::CompositorContextId));

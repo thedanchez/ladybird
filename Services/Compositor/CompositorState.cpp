@@ -12,6 +12,7 @@
 #include <Compositor/BackingStoreFactory.h>
 #include <Compositor/CanvasHost.h>
 #include <Compositor/CompositorState.h>
+#include <Compositor/ConnectionFromExternalSurfaceProducer.h>
 #include <Compositor/ConnectionFromPresentation.h>
 #include <Compositor/ConnectionFromWebContent.h>
 #include <Compositor/OpenGLContext.h>
@@ -52,6 +53,16 @@ static_assert(IsTriviallyCopyable<ReadonlyBytes>);
 static i64 now_nanoseconds()
 {
     return MonotonicTime::now().nanoseconds();
+}
+
+u64 external_surface_handle_for_app_id(StringView app_id)
+{
+    u64 hash = 0xcbf29ce484222325;
+    for (auto byte : app_id.bytes()) {
+        hash ^= byte;
+        hash *= 0x100000001b3;
+    }
+    return hash == 0 ? 1 : hash;
 }
 
 // Any thread may schedule a wake, and the last reference may go on any thread. The state clears it on its way out, so a
@@ -184,7 +195,8 @@ CompositorState::PresentedContext::PresentedContext(CompositorState& state, Conn
     : web_content_client(web_content_client)
     , raster_targets(canvas_surfaces)
     , page_painter_resources(state.m_skia_backend_context, raster_targets.fonts(), raster_targets.raster_cache(), &raster_targets.image_frames(), &raster_targets.canvas_surfaces(),
-          [&state, &web_content_client](Media::VideoSinkHandle handle) { return state.current_video_frame(web_content_client, handle); })
+          [&state, &web_content_client](Media::VideoSinkHandle handle) { return state.current_video_frame(web_content_client, handle); },
+          [&state](u64 handle) { return state.external_surface_content_for_frame(handle); })
     , overlay_painter_resources(state.m_skia_backend_context, raster_targets.overlay_fonts(), raster_targets.overlay_raster_cache())
 {
 }
@@ -689,6 +701,174 @@ void CompositorState::present_contexts_drawing_video_sink(ConnectionFromWebConte
             m_contexts_with_new_video_frames->append(context_id.value());
         else
             RustFFI::compositor_core_context_content_changed(m_core, context_id.value(), now_nanoseconds());
+    }
+}
+
+// NB: Unlike a video frame, a commit arrives from its producer between display ticks, never while the video sinks are
+//     updated for one, so each context that draws the surface is presented on its own.
+void CompositorState::present_contexts_drawing_external_surface(u64 handle)
+{
+    for (auto& [context_id, context] : m_presented_contexts) {
+        if (context->raster_targets.draws_external_surface(handle))
+            RustFFI::compositor_core_context_content_changed(m_core, context_id.value(), now_nanoseconds());
+    }
+}
+
+CompositorState::ExternalSurface* CompositorState::external_surface_of(ConnectionFromExternalSurfaceProducer& producer, u64 handle)
+{
+    auto surface = m_external_surfaces.find(handle);
+    if (surface == m_external_surfaces.end() || surface->value.producer != &producer)
+        return nullptr;
+    return &surface->value;
+}
+
+u64 CompositorState::create_external_surface(ConnectionFromExternalSurfaceProducer& producer, StringView app_id)
+{
+    auto handle = external_surface_handle_for_app_id(app_id);
+    if (m_external_surfaces.contains(handle))
+        return 0;
+    ExternalSurface surface;
+    surface.producer = &producer;
+    m_external_surfaces.set(handle, move(surface));
+    return handle;
+}
+
+void CompositorState::remove_external_surface(u64 handle)
+{
+    m_external_surfaces.remove(handle);
+    // NB: Whatever a frame drew of the surface is of no one's concern once it is gone, and a later surface may get its
+    //     handle.
+    m_external_surfaces_drawn_since_submit.remove(handle);
+    for (auto& [token, draws] : m_external_surfaces_drawn_by_frames_in_flight)
+        draws.remove_all_matching([handle](auto const& draw) { return draw.handle == handle; });
+    for (auto& [context_id, context] : m_presented_contexts)
+        context->raster_targets.raster_cache().forget_external_surface(handle);
+    present_contexts_drawing_external_surface(handle);
+}
+
+bool CompositorState::destroy_external_surface(ConnectionFromExternalSurfaceProducer& producer, u64 handle)
+{
+    if (!external_surface_of(producer, handle))
+        return false;
+    remove_external_surface(handle);
+    return true;
+}
+
+void CompositorState::destroy_external_surfaces_of(ConnectionFromExternalSurfaceProducer& producer)
+{
+    Vector<u64> handles;
+    for (auto const& [handle, surface] : m_external_surfaces) {
+        if (surface.producer == &producer)
+            handles.append(handle);
+    }
+    for (auto handle : handles)
+        remove_external_surface(handle);
+}
+
+bool CompositorState::add_external_surface_buffer(ConnectionFromExternalSurfaceProducer& producer, u64 handle, u64 buffer_id, NonnullRefPtr<Gfx::Bitmap> bitmap)
+{
+    auto* surface = external_surface_of(producer, handle);
+    if (!surface || surface->buffers.contains(buffer_id))
+        return false;
+    surface->buffers.set(buffer_id, ExternalSurfaceBuffer { .bitmap = move(bitmap) });
+    return true;
+}
+
+bool CompositorState::remove_external_surface_buffer(ConnectionFromExternalSurfaceProducer& producer, u64 handle, u64 buffer_id)
+{
+    auto* surface = external_surface_of(producer, handle);
+    if (!surface || !surface->buffers.remove(buffer_id))
+        return false;
+    // NB: A frame that still draws the buffer holds its pixels. The surface shows nothing until the next commit.
+    if (surface->current_buffer_id == buffer_id) {
+        surface->current_buffer_id = {};
+        present_contexts_drawing_external_surface(handle);
+    }
+    return true;
+}
+
+bool CompositorState::commit_external_surface(ConnectionFromExternalSurfaceProducer& producer, u64 handle, u64 buffer_id, u64 commit_id)
+{
+    auto* surface = external_surface_of(producer, handle);
+    if (!surface)
+        return false;
+    auto buffer = surface->buffers.find(buffer_id);
+    if (buffer == surface->buffers.end())
+        return false;
+    buffer->value.is_held = true;
+    surface->current_buffer_id = buffer_id;
+    surface->generation = m_next_external_surface_generation++;
+    surface->commit_id = commit_id;
+    present_contexts_drawing_external_surface(handle);
+    // NB: The buffer that this commit replaces goes back to the producer at once unless a frame draws it.
+    release_external_surface_buffers_out_of_use(handle, *surface);
+    return true;
+}
+
+Optional<ExternalSurfaceContent> CompositorState::external_surface_content(u64 handle) const
+{
+    auto surface = m_external_surfaces.find(handle);
+    if (surface == m_external_surfaces.end() || !surface->value.current_buffer_id.has_value())
+        return {};
+    auto buffer = surface->value.buffers.find(*surface->value.current_buffer_id);
+    VERIFY(buffer != surface->value.buffers.end());
+    return ExternalSurfaceContent { .bitmap = buffer->value.bitmap, .generation = surface->value.generation };
+}
+
+Optional<ExternalSurfaceContent> CompositorState::external_surface_content_for_frame(u64 handle)
+{
+    auto content = external_surface_content(handle);
+    if (!content.has_value())
+        return {};
+    auto commit_id = m_external_surfaces.get(handle)->commit_id;
+    m_external_surfaces_drawn_since_submit.set(handle, ExternalSurfaceDraw { .handle = handle, .bitmap = content->bitmap, .generation = content->generation, .commit_id = commit_id });
+    return content;
+}
+
+u64 CompositorState::external_surface_generation(u64 handle) const
+{
+    auto surface = m_external_surfaces.find(handle);
+    if (surface == m_external_surfaces.end() || !surface->value.current_buffer_id.has_value())
+        return 0;
+    return surface->value.generation;
+}
+
+bool CompositorState::external_surface_buffer_is_drawn(u64 handle, Gfx::Bitmap const& bitmap) const
+{
+    auto draws = [&](ExternalSurfaceDraw const& draw) { return draw.handle == handle && draw.bitmap.ptr() == &bitmap; };
+    // NB: A painting on the GPU reads the pixels when the frame that it is part of is submitted.
+    if (auto draw = m_external_surfaces_drawn_since_submit.get(handle); draw.has_value() && draws(*draw))
+        return true;
+    for (auto const& [token, frame_draws] : m_external_surfaces_drawn_by_frames_in_flight) {
+        if (frame_draws.first_matching(draws).has_value())
+            return true;
+    }
+    return false;
+}
+
+void CompositorState::release_external_surface_buffers_out_of_use(u64 handle, ExternalSurface& surface)
+{
+    for (auto& [buffer_id, buffer] : surface.buffers) {
+        if (!buffer.is_held || surface.current_buffer_id == buffer_id || external_surface_buffer_is_drawn(handle, *buffer.bitmap))
+            continue;
+        buffer.is_held = false;
+        surface.producer->async_buffer_released(handle, buffer_id);
+    }
+}
+
+void CompositorState::external_surface_draws_finished(u64 gpu_work_token)
+{
+    auto draws = m_external_surfaces_drawn_by_frames_in_flight.take(gpu_work_token);
+    if (!draws.has_value())
+        return;
+    for (auto const& draw : *draws) {
+        auto surface = m_external_surfaces.find(draw.handle);
+        VERIFY(surface != m_external_surfaces.end());
+        if (draw.generation > surface->value.presented_generation) {
+            surface->value.presented_generation = draw.generation;
+            surface->value.producer->async_frame_presented(draw.handle, draw.commit_id);
+        }
+        release_external_surface_buffers_out_of_use(draw.handle, surface->value);
     }
 }
 
@@ -1203,6 +1383,7 @@ void CompositorState::set_drawn_resources(Web::CompositorContextId context_id, R
     raster_targets.retain_only_image_frames(resources.image_frame_ids);
     if (raster_targets.set_drawn_video_sinks(resources.video_sink_handles, resources.previous_video_sink_handles))
         update_unpainted_video_update_scheduling();
+    raster_targets.set_drawn_external_surfaces(resources.external_surface_handles, resources.previous_external_surface_handles);
     raster_targets.raster_cache().keep_only_clip_paths(resources.clip_path_identities);
     raster_targets.raster_cache().keep_only_layer_filters(resources.layer_filter_cache_keys);
 }
@@ -1344,7 +1525,9 @@ bool CompositorState::begin_staged_rasterization(WebContentClientId client, u64 
             return this->current_video_frame(web_content_client, handle);
         };
     }
-    rasterization->painter_resources.emplace(rasterization->target_surface->skia_backend_context(), rasterization->fonts, rasterization->raster_cache, &rasterization->image_frames, &*rasterization->canvas_surfaces, move(current_video_frame));
+    // NB: A rasterization for WebContent is not a frame, so what it draws of an external surface is not presented.
+    auto current_external_surface = [this](u64 handle) { return external_surface_content(handle); };
+    rasterization->painter_resources.emplace(rasterization->target_surface->skia_backend_context(), rasterization->fonts, rasterization->raster_cache, &rasterization->image_frames, &*rasterization->canvas_surfaces, move(current_video_frame), move(current_external_surface));
     Compositing::RustFFI::CanvasAtStart whole_surface_as_it_is { .matrix = Gfx::FloatMatrix4x4::identity(), .clip_bounds = rasterization->target_surface->rect(), .allows_lcd_text = false };
     rasterization->painter = make<SkiaPainter>(*rasterization->target_surface, whole_surface_as_it_is, *rasterization->painter_resources, PainterOptions { .gain_map_headroom = 1.f });
     painter = rasterization->painter->raster_painter();
@@ -1365,7 +1548,7 @@ void CompositorState::finish_staged_rasterization(WebContentClientId client, u64
     }
 }
 
-void CompositorState::report_live_content(Web::CompositorContextId context_id, ReadonlySpan<u64> canvas_ids, ReadonlySpan<u64> video_sink_handles, void* receiver, void (*receive)(void*, RustFFI::FfiLiveContent const*))
+void CompositorState::report_live_content(Web::CompositorContextId context_id, ReadonlySpan<u64> canvas_ids, ReadonlySpan<u64> video_sink_handles, ReadonlySpan<u64> external_surface_handles, void* receiver, void (*receive)(void*, RustFFI::FfiLiveContent const*))
 {
     auto& context = presented_context(context_id);
     auto& raster_targets = context.raster_targets;
@@ -1396,6 +1579,10 @@ void CompositorState::report_live_content(Web::CompositorContextId context_id, R
             .frame = frame.has_value() ? frame.value().retained_for_rust() : nullptr,
         });
     }
+    Vector<RustFFI::FfiExternalSurfaceContent> external_surfaces;
+    external_surfaces.ensure_capacity(external_surface_handles.size());
+    for (auto handle : external_surface_handles)
+        external_surfaces.unchecked_append({ .handle = handle, .generation = external_surface_generation(handle) });
     Vector<RustFFI::FfiImageFrameContent> image_frames;
     raster_targets.image_frames().for_each([&](auto id, auto const& image_frame) {
         auto pixel_generation = image_frame.generation_of_replaced_pixels();
@@ -1414,6 +1601,7 @@ void CompositorState::report_live_content(Web::CompositorContextId context_id, R
         .canvases = canvases.span(),
         .video_sinks = video_sinks.span(),
         .image_frames = image_frames.span(),
+        .external_surfaces = external_surfaces.span(),
     };
     receive(receiver, &content);
 }
@@ -1470,6 +1658,16 @@ u64 CompositorState::submit_frame(Gfx::PaintingSurface* surface)
 {
     auto token = m_next_gpu_work_token++;
     m_gpu_work_in_flight.set(token);
+    // NB: The core paints a frame and submits it in the same call, so what was drawn since the last submission is what
+    //     this frame draws.
+    if (!m_external_surfaces_drawn_since_submit.is_empty()) {
+        Vector<ExternalSurfaceDraw> draws;
+        draws.ensure_capacity(m_external_surfaces_drawn_since_submit.size());
+        for (auto& [handle, draw] : m_external_surfaces_drawn_since_submit)
+            draws.unchecked_append(move(draw));
+        m_external_surfaces_drawn_since_submit.clear();
+        m_external_surfaces_drawn_by_frames_in_flight.set(token, move(draws));
+    }
     auto& event_loop = Core::EventLoop::current();
     auto did_finish = [self = NonnullRefPtr { *this }, &event_loop, token] {
         if (self->m_frame_being_submitted == token)
@@ -1498,6 +1696,7 @@ void CompositorState::gpu_work_finished(u64 token)
     if (m_gpu_work_in_flight.is_empty() && m_gpu_completion_timer)
         m_gpu_completion_timer->stop();
     RustFFI::compositor_core_gpu_work_finished(m_core, token, now_nanoseconds());
+    external_surface_draws_finished(token);
 }
 
 void CompositorState::hand_off_once_gpu_work_is_scheduled(u64 token)
@@ -1743,7 +1942,7 @@ RustFFI::FfiRasterHost CompositorState::raster_host(CompositorState& state)
             Core::IOSurfaceHandle::from_ref(iosurface).set_content_headroom(headroom);
 #endif
         },
-        .live_content = [](void* host, u64 context_id, ReadonlySpan<u64> canvas_ids, ReadonlySpan<u64> video_sink_handles, void* receiver, void (*receive)(void*, RustFFI::FfiLiveContent const*)) { state_of(host).report_live_content(Context { context_id }, canvas_ids, video_sink_handles, receiver, receive); },
+        .live_content = [](void* host, u64 context_id, ReadonlySpan<u64> canvas_ids, ReadonlySpan<u64> video_sink_handles, ReadonlySpan<u64> external_surface_handles, void* receiver, void (*receive)(void*, RustFFI::FfiLiveContent const*)) { state_of(host).report_live_content(Context { context_id }, canvas_ids, video_sink_handles, external_surface_handles, receiver, receive); },
         .submit_frame = [](void* host, u64, Gfx::PaintingSurface const* surface) { return state_of(host).submit_frame(const_cast<Gfx::PaintingSurface*>(surface)); },
         .hand_off_once_gpu_work_is_scheduled = [](void* host, u64 token) { state_of(host).hand_off_once_gpu_work_is_scheduled(token); },
         .window_server_gpu_device = [](void* host, RustFFI::FfiWindowServerGpuDevice* device) { return state_of(host).window_server_gpu_device(*device); },

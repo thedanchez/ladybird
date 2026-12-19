@@ -87,6 +87,13 @@ pub struct FfiVideoSinkContent {
     pub frame: *const VideoFrame,
 }
 
+#[repr(C)]
+pub struct FfiExternalSurfaceContent {
+    pub handle: u64,
+    /// The generation of the buffer last committed to the surface, or 0 where it has none.
+    pub generation: u64,
+}
+
 /// SMPTE ST 2086 mastering display color volume, with chromaticities as x and y, and luminances in cd/m².
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 #[repr(C)]
@@ -118,12 +125,13 @@ pub struct FfiImageFrameContent {
 }
 
 /// The live content of a context as it is now: the canvases asked about that have a surface, every video sink the
-/// context draws and every image frame its resources hold.
+/// context draws, every image frame its resources hold and the external surfaces asked about.
 #[repr(C)]
 pub struct FfiLiveContent<'a> {
     pub canvases: ak::Span<'a, FfiCanvasContent>,
     pub video_sinks: ak::Span<'a, FfiVideoSinkContent>,
     pub image_frames: ak::Span<'a, FfiImageFrameContent>,
+    pub external_surfaces: ak::Span<'a, FfiExternalSurfaceContent>,
 }
 
 #[derive(Clone, Debug)]
@@ -144,18 +152,20 @@ pub struct VideoSinkContent {
 }
 
 /// The live content of a context as it is now: the canvases asked about that have a surface by ID, every video sink the
-/// context draws by its handle, and the pixel generation of every image frame by ID.
+/// context draws by its handle, the pixel generation of every image frame by ID, and the generation of the buffer of
+/// each external surface asked about by its handle.
 #[derive(Clone, Default, Debug)]
 pub struct LiveContent {
     pub canvases: HashMap<u64, CanvasContent>,
     pub video_sinks: HashMap<u64, VideoSinkContent>,
     pub image_frames: HashMap<u64, FfiImageFrameContent>,
+    pub external_surfaces: HashMap<u64, u64>,
 }
 
 /// What the display list and the visual context tree of a context draw, by their IDs: the fonts and the image frames,
 /// which the host keeps for the context, the video sinks, the identities of the paths that the clips of the tree clip
-/// to, and the keys of the layers of the tree that hold a filter or a backdrop filter, whose clip paths and layer
-/// filters the host keeps. Lent for the call it is handed to.
+/// to, the keys of the layers of the tree that hold a filter or a backdrop filter, whose clip paths and layer filters
+/// the host keeps, and the external surfaces. Lent for the call it is handed to.
 #[repr(C)]
 pub struct FfiDrawnResources<'a> {
     pub keep_described_fonts: bool,
@@ -165,6 +175,8 @@ pub struct FfiDrawnResources<'a> {
     pub previous_video_sink_handles: ak::Span<'a, u64>,
     pub clip_path_identities: ak::Span<'a, u64>,
     pub layer_filter_cache_keys: ak::Span<'a, u64>,
+    pub external_surface_handles: ak::Span<'a, u64>,
+    pub previous_external_surface_handles: ak::Span<'a, u64>,
 }
 
 /// The GPU that the main thread's Skia context paints with on Direct3D 12: its `IDXGIAdapter1`, its
@@ -252,9 +264,12 @@ pub struct FfiRasterHost {
 
     pub set_iosurface_content_headroom: unsafe extern "C" fn(*mut c_void, f32),
 
+    /// Arguments: the context, the canvas IDs, the video sink handles and the external surface handles asked about,
+    /// and the receiver of the live content, which it is handed for the call.
     pub live_content: unsafe extern "C" fn(
         *mut c_void,
         u64,
+        ak::Span<'_, u64>,
         ak::Span<'_, u64>,
         ak::Span<'_, u64>,
         *mut c_void,
@@ -703,6 +718,7 @@ impl RasterHost {
         context_id: CompositorContextId,
         canvas_ids: &[u64],
         video_sink_handles: &[u64],
+        external_surface_handles: &[u64],
     ) -> LiveContent {
         unsafe extern "C" fn receive(receiver: *mut c_void, content: *const FfiLiveContent<'_>) {
             // SAFETY: The receiver is the content below, and the host lends what it found for the call.
@@ -744,6 +760,12 @@ impl RasterHost {
                 .iter()
                 .map(|image| (image.id, *image))
                 .collect();
+            receiver.external_surfaces = content
+                .external_surfaces
+                .as_slice()
+                .iter()
+                .map(|surface| (surface.handle, surface.generation))
+                .collect();
         }
         let mut content = LiveContent::default();
         // SAFETY: The host outlives this, and answers synchronously.
@@ -753,6 +775,7 @@ impl RasterHost {
                 context_id.0,
                 ak::Span::new(canvas_ids),
                 ak::Span::new(video_sink_handles),
+                ak::Span::new(external_surface_handles),
                 (&raw mut content).cast(),
                 receive,
             );
