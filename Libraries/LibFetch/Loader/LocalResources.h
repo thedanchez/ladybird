@@ -28,4 +28,9 @@ FETCH_API ErrorOr<LocalResource, ByteString> load_about_page(URL::URL const&);
 // The resource a resource: URL names, or a listing of the directory it names.
 FETCH_API ErrorOr<LocalResource, ByteString> load_resource(URL::URL const&);
 
+// The file of the Domicile shell that a domicile://shell/ URL names, from the directory in LADYBIRD_DOMICILE_ROOT. The
+// shell's document, at / or any .html path, gets the shell's CSP. This reads the file, so it does not run on an event
+// loop.
+FETCH_API ErrorOr<LocalResource, ByteString> load_domicile_resource(URL::URL const&);
+
 }

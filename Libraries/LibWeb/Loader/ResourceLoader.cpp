@@ -25,6 +25,7 @@
 #include <LibHTTP/HSTSPreloadData.h>
 #include <LibRequests/Request.h>
 #include <LibRequests/RequestClient.h>
+#include <LibThreading/ThreadPool.h>
 #include <LibURL/ExtensionScheme.h>
 #include <LibURL/Parser.h>
 #include <LibWeb/DOM/Document.h>
@@ -561,6 +562,29 @@ RefPtr<Fetch::Engine::NetworkTransportHandle> ResourceLoader::load(Fetch::Engine
                 callbacks->on_complete(false, {}, StringView(message), {});
             });
 
+        return nullptr;
+    }
+
+    if (url.scheme() == "domicile"sv) {
+        auto callbacks = make_ref_counted<LocalLoadCallbacks>(move(on_headers_received), move(on_data_received), move(on_complete));
+        Function<void(ErrorOr<LocalResource, ByteString>)> on_load = [callbacks, request](ErrorOr<LocalResource, ByteString> resource) {
+            if (resource.is_error()) {
+                log_failure(request, resource.error());
+                callbacks->on_complete(false, {}, StringView(resource.error()), {});
+                return;
+            }
+            log_success(request);
+            callbacks->on_headers_received(nullptr, *resource.value().response_headers, {}, {}, Requests::CacheState::NotCached);
+            callbacks->on_data_received(nullptr, Requests::ResponseData::from_bytes(resource.value().data));
+            callbacks->on_complete(true, {}, {}, {});
+        };
+        // NB: The file is read off the main thread, and the fetch hears of it on the loop that it runs on.
+        Threading::ThreadPool::the().submit([url, event_loop = Core::EventLoop::current_weak(), on_load = move(on_load)] mutable {
+            auto resource = load_domicile_resource(url);
+            event_loop->deferred_invoke([resource = move(resource), on_load = move(on_load)] mutable {
+                on_load(move(resource));
+            });
+        });
         return nullptr;
     }
 

@@ -173,6 +173,11 @@ RefPtr<Web::Fetch::Engine::NetworkTransportHandle> NetworkLoader::load(Web::Fetc
         return nullptr;
     }
 
+    if (url.scheme() == "domicile"sv) {
+        load_domicile_resource(request, move(on_headers_received), move(on_data_received), move(on_complete));
+        return nullptr;
+    }
+
     if (url.scheme().is_one_of("http"sv, "https"sv))
         return load_over_the_network(request, move(on_headers_received), move(on_data_received), move(on_cached_body_available), move(on_complete), transfer_lease);
 
@@ -376,6 +381,24 @@ void NetworkLoader::load_local_file(Web::Fetch::Engine::NetworkLoadRequest& requ
             auto headers = Web::response_headers_for_file(path, local_file.value().contents.size(), local_file.value().modified_time);
             on_headers_received(nullptr, *headers, {}, {}, Requests::CacheState::NotCached);
             on_data_received(nullptr, Requests::ResponseData::from_bytes(local_file.value().contents));
+            on_complete(true, {}, {}, {});
+        });
+    });
+}
+
+// A file of the Domicile shell, which the UI process reads for a navigation to it.
+void NetworkLoader::load_domicile_resource(Web::Fetch::Engine::NetworkLoadRequest& request, OnHeadersReceived on_headers_received, OnDataReceived on_data_received, OnComplete on_complete)
+{
+    // NB: The UI process reads the file off its main thread, and answers on the loop the fetch runs on.
+    Threading::ThreadPool::the().submit([url = request.url().value(), event_loop = Core::EventLoop::current_weak(), on_headers_received = move(on_headers_received), on_data_received = move(on_data_received), on_complete = move(on_complete)] mutable {
+        auto resource = Web::load_domicile_resource(url);
+        event_loop->deferred_invoke([resource = move(resource), on_headers_received = move(on_headers_received), on_data_received = move(on_data_received), on_complete = move(on_complete)] mutable {
+            if (resource.is_error()) {
+                on_complete(false, {}, resource.error(), {});
+                return;
+            }
+            on_headers_received(nullptr, *resource.value().response_headers, {}, {}, Requests::CacheState::NotCached);
+            on_data_received(nullptr, Requests::ResponseData::from_bytes(resource.value().data));
             on_complete(true, {}, {}, {});
         });
     });

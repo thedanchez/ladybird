@@ -248,6 +248,11 @@ impl<Serialization: AsRef<str>, BlobUrlEntrySlot> Url<Serialization, BlobUrlEntr
             // AD-HOC: resource:// URLs are internal browser resources; give them a shared tuple origin
             // so that same-origin checks pass between any two resource:// documents or worker scripts.
             "resource" => Origin::new_tuple("resource", empty_host(), None),
+            // AD-HOC: The Domicile shell's documents, at domicile://shell/, have the tuple origin of the host, so that
+            //         the scripts and modules they load are same origin.
+            "domicile" if self.host_kind() == HostKind::Opaque && !self.has_empty_host() && self.port().is_none() => {
+                Origin::new_tuple("domicile", self.host(), None)
+            }
             // AD-HOC: A WebExtension's URL has the tuple origin of the extension, which the host of the URL names. A URL
             //         of the scheme with no such host, or with a port, is no extension's.
             scheme if is_extension_scheme(scheme) => {

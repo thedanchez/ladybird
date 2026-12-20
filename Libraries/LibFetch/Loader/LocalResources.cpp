@@ -4,6 +4,11 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/Array.h>
+#include <AK/StringBuilder.h>
+#include <AK/Vector.h>
+#include <LibCore/Environment.h>
+#include <LibCore/File.h>
 #include <LibCore/Resource.h>
 #include <LibFetch/Loader/GeneratedPagesLoader.h>
 #include <LibFetch/Loader/LocalResources.h>
@@ -85,6 +90,82 @@ ErrorOr<LocalResource, ByteString> load_resource(URL::URL const& url)
     auto response_headers = response_headers_for_file(url.file_path(), data.size(), resource_value->modified_time());
     return LocalResource {
         .data = move(data),
+        .response_headers = move(response_headers),
+    };
+}
+
+static StringView domicile_content_type(StringView file_name)
+{
+    struct ContentType {
+        StringView extension;
+        StringView type;
+    };
+    static constexpr Array content_types {
+        ContentType { ".html"sv, "text/html; charset=UTF-8"sv },
+        ContentType { ".js"sv, "text/javascript"sv },
+        ContentType { ".mjs"sv, "text/javascript"sv },
+        ContentType { ".css"sv, "text/css"sv },
+        ContentType { ".json"sv, "application/json"sv },
+        ContentType { ".wasm"sv, "application/wasm"sv },
+        ContentType { ".svg"sv, "image/svg+xml"sv },
+        ContentType { ".png"sv, "image/png"sv },
+        ContentType { ".woff2"sv, "font/woff2"sv },
+    };
+    for (auto const& content_type : content_types) {
+        if (file_name.ends_with(content_type.extension, CaseSensitivity::CaseInsensitive))
+            return content_type.type;
+    }
+    return "application/octet-stream"sv;
+}
+
+ErrorOr<LocalResource, ByteString> load_domicile_resource(URL::URL const& url)
+{
+    auto root = Core::Environment::get("LADYBIRD_DOMICILE_ROOT"sv);
+    if (!root.has_value() || root->is_empty())
+        return ByteString { "domicile: URLs have no files, since LADYBIRD_DOMICILE_ROOT is not set"sv };
+
+    if (url.serialized_host() != "shell"sv)
+        return ByteString::formatted("No such domicile: host: '{}', only 'shell' has files", url.serialized_host());
+
+    // NB: Each segment names a file or directory within the root, so none may step out of it, or hide a '/'.
+    Vector<ByteString> names;
+    for (auto segment : url.path_segments()) {
+        auto name = URL::percent_decode(segment);
+        if (name.is_one_of("."sv, ".."sv) || name.contains('/') || name.contains('\0'))
+            return ByteString::formatted("Refusing domicile: URL {}, whose path leaves {}", url, *root);
+        names.append(move(name));
+    }
+    // A directory, and so the root at /, serves its index.html.
+    if (names.is_empty() || names.last().is_empty()) {
+        if (!names.is_empty())
+            names.take_last();
+        names.append(ByteString { "index.html"sv });
+    }
+
+    StringBuilder path;
+    path.append(*root);
+    for (auto const& name : names)
+        path.appendff("/{}", name);
+
+    auto read_file = [&] -> ErrorOr<ByteBuffer> {
+        auto file = TRY(Core::File::open(path.string_view(), Core::File::OpenMode::Read));
+        return file->read_until_eof();
+    };
+    auto data = read_file();
+    if (data.is_error())
+        return ByteString::formatted("Cannot read {} for {}: {}", path.string_view(), url, data.error());
+
+    auto const& file_name = names.last();
+    auto response_headers = HTTP::HeaderList::create({
+        { "Content-Type"sv, domicile_content_type(file_name) },
+        { "Content-Length"sv, ByteString::number(data.value().size()) },
+        { "Cache-Control"sv, "no-store"sv },
+    });
+    if (file_name.ends_with(".html"sv, CaseSensitivity::CaseInsensitive))
+        response_headers->append({ "Content-Security-Policy"sv, "script-src 'self' 'wasm-unsafe-eval'"sv });
+
+    return LocalResource {
+        .data = data.release_value(),
         .response_headers = move(response_headers),
     };
 }

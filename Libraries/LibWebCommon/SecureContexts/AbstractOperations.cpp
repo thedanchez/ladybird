@@ -49,6 +49,9 @@ Trustworthiness is_origin_potentially_trustworthy(URL::Origin const& origin)
     // NB: The user agent serves the files of a WebExtension from the extension's own directory.
     if (URL::is_extension_scheme(origin.scheme().value_or({})))
         return Trustworthiness::PotentiallyTrustworthy;
+    // NB: So is the Domicile shell, whose files the user agent serves from the shell's directory.
+    if (origin.scheme() == "domicile"sv)
+        return Trustworthiness::PotentiallyTrustworthy;
 
     // 8. If origin has been configured as a trustworthy origin, return "Potentially Trustworthy".
     // Note: See § 7.2 Development Environments for detail here.

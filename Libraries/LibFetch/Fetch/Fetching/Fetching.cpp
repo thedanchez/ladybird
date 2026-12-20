@@ -1177,6 +1177,15 @@ NonnullRefPtr<PendingResponse> scheme_fetch(Infrastructure::FetchParams const& f
     else if (URL::is_extension_scheme(request->current_url().scheme())) {
         return nonstandard_resource_loader_file_or_http_network_fetch(fetch_params);
     }
+    // AD-HOC: "domicile"
+    // NB: The files of the Domicile shell are for its own documents, and for the browser to navigate to.
+    else if (request->current_url().scheme() == "domicile"sv) {
+        auto const* origin = request->origin().get_pointer<URL::Origin>();
+        bool browser_initiated_navigation = !request->client_snapshot() && request->mode() == Infrastructure::Request::Mode::Navigate;
+        if (!browser_initiated_navigation && !(origin && !origin->is_opaque() && origin->scheme() == "domicile"sv))
+            return PendingResponse::create(fetch_params, Infrastructure::Response::network_error("Request with 'domicile:' URL blocked"_string));
+        return nonstandard_resource_loader_file_or_http_network_fetch(fetch_params);
+    }
     // -> HTTP(S) scheme
     else if (Infrastructure::is_http_or_https_scheme(request->current_url().scheme())) {
         // Return the result of running HTTP fetch given fetchParams.
