@@ -320,12 +320,23 @@ LBES_EXPORT int lbes_add_dmabuf_buffer(LbesBridge* bridge, uint64_t surface, uin
     handle.size = { dmabuf->width, dmabuf->height };
     handle.drm_format = dmabuf->drm_format;
     handle.modifier = dmabuf->modifier;
+    // NB: Wayland sends an fd per plane, and the planes of one buffer (pixels and compression metadata) arrive as
+    //     several fds for the same dma-buf. Those become one object, which is what an importer can bind.
+    Vector<struct stat, LBES_MAX_PLANES> objects;
     for (u32 plane = 0; plane < dmabuf->plane_count; ++plane) {
-        auto file = IPC::File::clone_fd(dmabuf->fds[plane]);
-        if (file.is_error())
+        struct stat status;
+        if (fstat(dmabuf->fds[plane], &status) < 0)
             return -1;
-        handle.objects.append(file.release_value());
-        handle.planes.append({ .object_index = plane, .offset = dmabuf->offsets[plane], .pitch = dmabuf->strides[plane] });
+        auto object_index = objects.find_first_index_if([&](auto const& object) { return object.st_dev == status.st_dev && object.st_ino == status.st_ino; });
+        if (!object_index.has_value()) {
+            auto file = IPC::File::clone_fd(dmabuf->fds[plane]);
+            if (file.is_error())
+                return -1;
+            object_index = handle.objects.size();
+            handle.objects.append(file.release_value());
+            objects.append(status);
+        }
+        handle.planes.append({ .object_index = static_cast<u32>(*object_index), .offset = dmabuf->offsets[plane], .pitch = dmabuf->strides[plane] });
     }
     bridge->run([bridge, surface, buffer_id, handle = move(handle), has_alpha]() mutable {
         bridge->connection->async_add_dmabuf_buffer(surface, buffer_id, move(handle), has_alpha != 0);

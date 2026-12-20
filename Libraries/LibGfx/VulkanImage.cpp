@@ -153,6 +153,27 @@ bool can_import_dmabuf_image(VkPhysicalDevice physical_device, VkFormat format, 
     return supports_dmabuf_image(physical_device, format, modifier, usage, VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT);
 }
 
+// How many memory planes the device lays an image of the format out in with the modifier, such as a compression
+// metadata plane beside the pixels (AMD's DCC). None if the device does not know the modifier for the format.
+static Optional<u32> drm_format_modifier_plane_count(VkPhysicalDevice physical_device, VkFormat format, uint64_t modifier)
+{
+    VkDrmFormatModifierPropertiesListEXT list {};
+    list.sType = VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT;
+    VkFormatProperties2 properties {};
+    properties.sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2;
+    properties.pNext = &list;
+    vkGetPhysicalDeviceFormatProperties2(physical_device, format, &properties);
+    Vector<VkDrmFormatModifierPropertiesEXT> modifiers;
+    modifiers.resize(list.drmFormatModifierCount);
+    list.pDrmFormatModifierProperties = modifiers.data();
+    vkGetPhysicalDeviceFormatProperties2(physical_device, format, &properties);
+    for (auto const& properties : modifiers) {
+        if (properties.drmFormatModifier == modifier)
+            return properties.drmFormatModifierPlaneCount;
+    }
+    return {};
+}
+
 Optional<VkFormat> drm_format_to_vk_format(u32 drm_format)
 {
     switch (drm_format) {
@@ -372,10 +393,18 @@ ErrorOr<NonnullRefPtr<VulkanImage>> create_shared_vulkan_image(VulkanContext con
 
 ErrorOr<ImportedDmaBufImage> import_linux_dmabuf_image(VkPhysicalDevice physical_device, VkDevice device, PFN_vkGetMemoryFdPropertiesKHR get_memory_fd_properties, LinuxDmaBufHandle const& dmabuf, VkFormat format, VkImageUsageFlags usage)
 {
-    if (dmabuf.objects.size() != 1 || dmabuf.planes.size() != 1 || dmabuf.size.is_empty())
-        return Error::from_string_literal("dma-buf is not a single-plane image");
+    // NB: The planes may be several, as a modifier with compression metadata has, but they must all lie in one
+    //     object: an image in several objects would need a disjoint image, bound plane by plane.
+    if (dmabuf.objects.size() != 1 || dmabuf.planes.is_empty() || dmabuf.size.is_empty())
+        return Error::from_string_literal("dma-buf is not an image in a single object");
+    for (auto const& plane : dmabuf.planes) {
+        if (plane.object_index != 0)
+            return Error::from_string_literal("dma-buf is not an image in a single object");
+    }
     if (!can_import_dmabuf_image(physical_device, format, dmabuf.modifier, usage))
         return Error::from_string_literal("The device cannot import the dma-buf's layout");
+    if (drm_format_modifier_plane_count(physical_device, format, dmabuf.modifier) != dmabuf.planes.size())
+        return Error::from_string_literal("dma-buf has not as many planes as its modifier lays out");
 
     ImportedDmaBufImage imported;
     ArmedScopeGuard destroy_on_failure = [&] {
@@ -386,20 +415,22 @@ ErrorOr<ImportedDmaBufImage> import_linux_dmabuf_image(VkPhysicalDevice physical
     };
 
     // The dma-buf names the exact layout of its pixels, so the image takes that layout rather than one the driver picks.
-    auto const& plane = dmabuf.planes.first();
-    VkSubresourceLayout plane_layout = {
-        .offset = plane.offset,
-        .size = 0,
-        .rowPitch = plane.pitch,
-        .arrayPitch = 0,
-        .depthPitch = 0,
-    };
+    Vector<VkSubresourceLayout, LinuxDmaBufHandle::MAXIMUM_PLANE_COUNT> plane_layouts;
+    for (auto const& plane : dmabuf.planes) {
+        plane_layouts.append({
+            .offset = plane.offset,
+            .size = 0,
+            .rowPitch = plane.pitch,
+            .arrayPitch = 0,
+            .depthPitch = 0,
+        });
+    }
     VkImageDrmFormatModifierExplicitCreateInfoEXT explicit_modifier_info = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT,
         .pNext = nullptr,
         .drmFormatModifier = dmabuf.modifier,
-        .drmFormatModifierPlaneCount = 1,
-        .pPlaneLayouts = &plane_layout,
+        .drmFormatModifierPlaneCount = static_cast<uint32_t>(plane_layouts.size()),
+        .pPlaneLayouts = plane_layouts.data(),
     };
     VkExternalMemoryImageCreateInfo external_memory_image_info = {
         .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
