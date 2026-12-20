@@ -219,6 +219,9 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
         external_surface_producer_listener->on_producer = [&client = *client](NonnullOwnPtr<IPC::Transport> transport) {
             client.add_external_surface_producer(move(transport));
         };
+        client->on_disconnect = [&external_surface_producer_listener] {
+            external_surface_producer_listener.clear();
+        };
     }
 
     if (stats_log)

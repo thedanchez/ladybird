@@ -27,6 +27,9 @@ public:
     // A process that produces external surfaces, which connected to the listener of this process.
     void add_external_surface_producer(NonnullOwnPtr<IPC::Transport>);
 
+    // Runs before the immediate process exit, which skips destructors.
+    Function<void()> on_disconnect;
+
 private:
     ConnectionFromClient(NonnullOwnPtr<IPC::Transport>, RefPtr<Gfx::SkiaBackendContext>, bool scrollbars_always_shown);
 

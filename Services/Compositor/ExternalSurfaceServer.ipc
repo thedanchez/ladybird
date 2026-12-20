@@ -1,15 +1,22 @@
 #include <LibCore/AnonymousBuffer.h>
+#include <LibGfx/DrmRenderNode.h>
+#include <LibGfx/LinuxDmaBufHandle.h>
 #include <LibGfx/Size.h>
+#include <LibIPC/File.h>
 
-// What a process that produces the pixels of external surfaces asks of the Compositor. The pixels of a buffer are BGRA,
-// with premultiplied alpha, in sRGB, and each of its rows follows the one above it.
+// What a process that produces the pixels of external surfaces asks of the Compositor. Shared-memory pixels are BGRA,
+// with premultiplied alpha, in sRGB, and each of their rows follows the one above it.
 endpoint ExternalSurfaceServer
 {
+    // Modifiers are per format. An absent node means that this Compositor cannot import dma-bufs.
+    gpu_device(u32 drm_format) => (Optional<Gfx::DrmRenderNode> render_node, Vector<u64> modifiers)
     // A handle of 0 refuses the surface, whose app ID already has one.
     create_surface(String app_id) => (u64 surface_handle)
     destroy_surface(u64 surface_handle) =|
     add_buffer(u64 surface_handle, u64 buffer_id, Core::AnonymousBuffer pixels, Gfx::IntSize size, u32 pitch) =|
+    add_dmabuf_buffer(u64 surface_handle, u64 buffer_id, Gfx::LinuxDmaBufHandle dmabuf, bool has_alpha) =|
     remove_buffer(u64 surface_handle, u64 buffer_id) =|
     // The surface shows the buffer from now on, and the producer leaves its pixels alone until it is released.
-    commit(u64 surface_handle, u64 buffer_id, u64 commit_id) =|
+    // Without an explicit acquire fence, a dma-buf's implicit write fence is exported and waited on instead.
+    commit(u64 surface_handle, u64 buffer_id, u64 commit_id, Optional<IPC::File> acquire_fence) =|
 }

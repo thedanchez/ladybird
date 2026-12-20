@@ -53,6 +53,9 @@ private:
     OwnPtr<IPC::MachBootstrapListener> m_bootstrap_listener;
 #elif !defined(AK_OS_WINDOWS)
     RefPtr<Core::LocalServer> m_server;
+    ByteString m_endpoint;
+    u64 m_socket_device { 0 };
+    u64 m_socket_inode { 0 };
 #endif
 };
 

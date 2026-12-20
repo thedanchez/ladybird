@@ -15,6 +15,7 @@
 #include <Compositor/ConnectionFromExternalSurfaceProducer.h>
 #include <Compositor/ConnectionFromPresentation.h>
 #include <Compositor/ConnectionFromWebContent.h>
+#include <Compositor/ExternalSurfaceImage.h>
 #include <Compositor/OpenGLContext.h>
 #include <Compositor/SkiaUtils.h>
 #include <Compositor/VideoFrameSkia.h>
@@ -194,9 +195,7 @@ IPC::RawMessage::OutcomeInRust CompositorState::handle_message_from_render_clock
 CompositorState::PresentedContext::PresentedContext(CompositorState& state, ConnectionFromWebContent& web_content_client, OwnedCanvasSurfaces canvas_surfaces)
     : web_content_client(web_content_client)
     , raster_targets(canvas_surfaces)
-    , page_painter_resources(state.m_skia_backend_context, raster_targets.fonts(), raster_targets.raster_cache(), &raster_targets.image_frames(), &raster_targets.canvas_surfaces(),
-          [&state, &web_content_client](Media::VideoSinkHandle handle) { return state.current_video_frame(web_content_client, handle); },
-          [&state](u64 handle) { return state.external_surface_content_for_frame(handle); })
+    , page_painter_resources(state.m_skia_backend_context, raster_targets.fonts(), raster_targets.raster_cache(), &raster_targets.image_frames(), &raster_targets.canvas_surfaces(), [&state, &web_content_client](Media::VideoSinkHandle handle) { return state.current_video_frame(web_content_client, handle); }, [&state](u64 handle) { return state.external_surface_content_for_frame(handle); })
     , overlay_painter_resources(state.m_skia_backend_context, raster_targets.overlay_fonts(), raster_targets.overlay_raster_cache())
 {
 }
@@ -770,7 +769,17 @@ bool CompositorState::add_external_surface_buffer(ConnectionFromExternalSurfaceP
     auto* surface = external_surface_of(producer, handle);
     if (!surface || surface->buffers.contains(buffer_id))
         return false;
-    surface->buffers.set(buffer_id, ExternalSurfaceBuffer { .bitmap = move(bitmap) });
+    surface->buffers.set(buffer_id, ExternalSurfaceBuffer { .bitmap = move(bitmap), .image = {}, .dmabuf = {} });
+    return true;
+}
+
+ErrorOr<bool> CompositorState::add_external_surface_dmabuf(ConnectionFromExternalSurfaceProducer& producer, u64 handle, u64 buffer_id, Gfx::LinuxDmaBufHandle dmabuf, bool has_alpha)
+{
+    auto* surface = external_surface_of(producer, handle);
+    if (!surface || surface->buffers.contains(buffer_id))
+        return false;
+    auto image = TRY(ExternalSurfaceImage::import(m_skia_backend_context, dmabuf, has_alpha));
+    surface->buffers.set(buffer_id, ExternalSurfaceBuffer { .bitmap = {}, .image = move(image), .dmabuf = move(dmabuf) });
     return true;
 }
 
@@ -779,6 +788,7 @@ bool CompositorState::remove_external_surface_buffer(ConnectionFromExternalSurfa
     auto* surface = external_surface_of(producer, handle);
     if (!surface || !surface->buffers.remove(buffer_id))
         return false;
+    surface->pending_commits.remove_all_matching([&](auto const& pending) { return pending.buffer_id == buffer_id; });
     // NB: A frame that still draws the buffer holds its pixels. The surface shows nothing until the next commit.
     if (surface->current_buffer_id == buffer_id) {
         surface->current_buffer_id = {};
@@ -787,7 +797,7 @@ bool CompositorState::remove_external_surface_buffer(ConnectionFromExternalSurfa
     return true;
 }
 
-bool CompositorState::commit_external_surface(ConnectionFromExternalSurfaceProducer& producer, u64 handle, u64 buffer_id, u64 commit_id)
+ErrorOr<bool> CompositorState::commit_external_surface(ConnectionFromExternalSurfaceProducer& producer, u64 handle, u64 buffer_id, u64 commit_id, Optional<IPC::File> acquire_fence)
 {
     auto* surface = external_surface_of(producer, handle);
     if (!surface)
@@ -796,13 +806,48 @@ bool CompositorState::commit_external_surface(ConnectionFromExternalSurfaceProdu
     if (buffer == surface->buffers.end())
         return false;
     buffer->value.is_held = true;
-    surface->current_buffer_id = buffer_id;
-    surface->generation = m_next_external_surface_generation++;
-    surface->commit_id = commit_id;
+    auto fence = TRY(external_surface_acquire_fence(buffer->value.dmabuf, move(acquire_fence)));
+    // NB: Commits become current in order, each once the GPU work that wrote its buffer is done.
+    PendingExternalSurfaceCommit pending { .buffer_id = buffer_id, .commit_id = commit_id, .fence = move(fence), .notifier = {} };
+    if (pending.fence.has_value() && !external_surface_fence_is_signaled(pending.fence->fd())) {
+        pending.notifier = Core::Notifier::construct(pending.fence->fd(), Core::Notifier::Type::Read);
+        pending.notifier->on_activation = [self = NonnullRefPtr { *this }, handle, notifier = pending.notifier.ptr()] {
+            notifier->set_enabled(false);
+            Core::deferred_invoke([self, handle] { self->apply_ready_external_surface_commits(handle); });
+        };
+    }
+    surface->pending_commits.append(move(pending));
+    apply_ready_external_surface_commits(handle);
+    return true;
+}
+
+void CompositorState::apply_ready_external_surface_commits(u64 handle)
+{
+    auto surface_entry = m_external_surfaces.find(handle);
+    if (surface_entry == m_external_surfaces.end())
+        return;
+    auto& surface = surface_entry->value;
+    bool changed = false;
+    while (!surface.pending_commits.is_empty()) {
+        auto& pending = surface.pending_commits.first();
+        if (pending.fence.has_value() && !external_surface_fence_is_signaled(pending.fence->fd()))
+            break;
+        auto buffer = surface.buffers.find(pending.buffer_id);
+        if (buffer != surface.buffers.end()) {
+            if (buffer->value.image)
+                buffer->value.image->will_show_new_frame();
+            surface.current_buffer_id = pending.buffer_id;
+            surface.generation = m_next_external_surface_generation++;
+            surface.commit_id = pending.commit_id;
+            changed = true;
+        }
+        surface.pending_commits.take_first();
+    }
+    if (!changed)
+        return;
     present_contexts_drawing_external_surface(handle);
     // NB: The buffer that this commit replaces goes back to the producer at once unless a frame draws it.
-    release_external_surface_buffers_out_of_use(handle, *surface);
-    return true;
+    release_external_surface_buffers_out_of_use(handle, surface);
 }
 
 Optional<ExternalSurfaceContent> CompositorState::external_surface_content(u64 handle) const
@@ -812,7 +857,7 @@ Optional<ExternalSurfaceContent> CompositorState::external_surface_content(u64 h
         return {};
     auto buffer = surface->value.buffers.find(*surface->value.current_buffer_id);
     VERIFY(buffer != surface->value.buffers.end());
-    return ExternalSurfaceContent { .bitmap = buffer->value.bitmap, .generation = surface->value.generation };
+    return ExternalSurfaceContent { .bitmap = buffer->value.bitmap, .image = buffer->value.image, .generation = surface->value.generation };
 }
 
 Optional<ExternalSurfaceContent> CompositorState::external_surface_content_for_frame(u64 handle)
@@ -821,7 +866,8 @@ Optional<ExternalSurfaceContent> CompositorState::external_surface_content_for_f
     if (!content.has_value())
         return {};
     auto commit_id = m_external_surfaces.get(handle)->commit_id;
-    m_external_surfaces_drawn_since_submit.set(handle, ExternalSurfaceDraw { .handle = handle, .bitmap = content->bitmap, .generation = content->generation, .commit_id = commit_id });
+    auto buffer_id = *m_external_surfaces.get(handle)->current_buffer_id;
+    m_external_surfaces_drawn_since_submit.set(handle, ExternalSurfaceDraw { .handle = handle, .buffer_id = buffer_id, .bitmap = content->bitmap, .image = content->image, .generation = content->generation, .commit_id = commit_id });
     return content;
 }
 
@@ -833,9 +879,9 @@ u64 CompositorState::external_surface_generation(u64 handle) const
     return surface->value.generation;
 }
 
-bool CompositorState::external_surface_buffer_is_drawn(u64 handle, Gfx::Bitmap const& bitmap) const
+bool CompositorState::external_surface_buffer_is_drawn(u64 handle, u64 buffer_id) const
 {
-    auto draws = [&](ExternalSurfaceDraw const& draw) { return draw.handle == handle && draw.bitmap.ptr() == &bitmap; };
+    auto draws = [&](ExternalSurfaceDraw const& draw) { return draw.handle == handle && draw.buffer_id == buffer_id; };
     // NB: A painting on the GPU reads the pixels when the frame that it is part of is submitted.
     if (auto draw = m_external_surfaces_drawn_since_submit.get(handle); draw.has_value() && draws(*draw))
         return true;
@@ -849,8 +895,11 @@ bool CompositorState::external_surface_buffer_is_drawn(u64 handle, Gfx::Bitmap c
 void CompositorState::release_external_surface_buffers_out_of_use(u64 handle, ExternalSurface& surface)
 {
     for (auto& [buffer_id, buffer] : surface.buffers) {
-        if (!buffer.is_held || surface.current_buffer_id == buffer_id || external_surface_buffer_is_drawn(handle, *buffer.bitmap))
+        if (!buffer.is_held || surface.current_buffer_id == buffer_id || external_surface_buffer_is_drawn(handle, buffer_id)
+            || surface.pending_commits.first_matching([&](auto const& pending) { return pending.buffer_id == buffer_id; }).has_value())
             continue;
+        if (buffer.image)
+            buffer.image->release_to_producer();
         buffer.is_held = false;
         surface.producer->async_buffer_released(handle, buffer_id);
     }

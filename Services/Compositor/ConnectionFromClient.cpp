@@ -31,6 +31,8 @@ void ConnectionFromClient::die()
 {
     for (auto& [id, connection] : m_web_content_connections)
         connection->notify_compositor_lost();
+    if (on_disconnect)
+        on_disconnect();
     Core::Process::terminate_immediately(0);
 }
 

@@ -153,6 +153,49 @@ bool can_import_dmabuf_image(VkPhysicalDevice physical_device, VkFormat format, 
     return supports_dmabuf_image(physical_device, format, modifier, usage, VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT);
 }
 
+Optional<VkFormat> drm_format_to_vk_format(u32 drm_format)
+{
+    switch (drm_format) {
+    case DRM_FORMAT_ARGB8888:
+    case DRM_FORMAT_XRGB8888:
+        return VK_FORMAT_B8G8R8A8_UNORM;
+    case DRM_FORMAT_ABGR8888:
+    case DRM_FORMAT_XBGR8888:
+        return VK_FORMAT_R8G8B8A8_UNORM;
+    case DRM_FORMAT_ARGB2101010:
+    case DRM_FORMAT_XRGB2101010:
+        return VK_FORMAT_A2R10G10B10_UNORM_PACK32;
+    case DRM_FORMAT_ABGR2101010:
+    case DRM_FORMAT_XBGR2101010:
+        return VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+    default:
+        return {};
+    }
+}
+
+Vector<u64> importable_drm_format_modifiers(VulkanContext const& context, VkFormat format, VkImageUsageFlags usage)
+{
+    VkDrmFormatModifierPropertiesListEXT list {};
+    list.sType = VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT;
+    VkFormatProperties2 properties {};
+    properties.sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2;
+    properties.pNext = &list;
+    vkGetPhysicalDeviceFormatProperties2(context.physical_device, format, &properties);
+    Vector<VkDrmFormatModifierPropertiesEXT> modifiers;
+    modifiers.resize(list.drmFormatModifierCount);
+    list.pDrmFormatModifierProperties = modifiers.data();
+    vkGetPhysicalDeviceFormatProperties2(context.physical_device, format, &properties);
+
+    Vector<u64> importable;
+    for (auto const& modifier : modifiers) {
+        if (modifier.drmFormatModifierPlaneCount == 1
+            && (modifier.drmFormatModifierTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)
+            && can_import_dmabuf_image(context.physical_device, format, modifier.drmFormatModifier, usage))
+            importable.append(modifier.drmFormatModifier);
+    }
+    return importable;
+}
+
 Vector<uint64_t> renderable_drm_format_modifiers(VulkanContext const& context, VkFormat format)
 {
     VkDrmFormatModifierPropertiesListEXT format_mod_props_list = {};

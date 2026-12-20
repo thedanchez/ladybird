@@ -58,6 +58,10 @@ static inline uint32_t vk_format_to_drm_format(VkFormat format)
     }
 }
 
+// The single-plane RGB formats accepted from external producers.
+Optional<VkFormat> drm_format_to_vk_format(u32 drm_format);
+// The modifiers whose single-plane layouts can be imported for these uses, rather than only exported.
+Vector<u64> importable_drm_format_modifiers(VulkanContext const&, VkFormat, VkImageUsageFlags);
 // The DRM format modifiers of the single-plane layouts that the device can both render to and sample from.
 Vector<uint64_t> renderable_drm_format_modifiers(VulkanContext const& context, VkFormat format);
 // Whether the device can import a dma-buf in this format and layout as an image for these uses.

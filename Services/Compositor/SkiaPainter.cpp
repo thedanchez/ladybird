@@ -142,7 +142,9 @@ sk_sp<SkImage> DisplayListPainterResources::image_of_current_external_surface(u6
     auto content = m_current_external_surface ? m_current_external_surface(handle) : Optional<ExternalSurfaceContent> {};
     if (!content.has_value())
         return nullptr;
-    return m_raster_cache.image_for_external_surface(handle, content->generation, move(content->bitmap));
+    if (content->image)
+        return content->image->sk_image();
+    return m_raster_cache.image_for_external_surface(handle, content->generation, content->bitmap.release_nonnull());
 }
 
 SkiaPainter::SkiaPainter(Gfx::PaintingSurface& surface, RustFFI::CanvasAtStart const& canvas_at_start, PainterResources const& resources, PainterOptions options)

@@ -22,6 +22,7 @@ set(SOURCES
     ConnectionFromExternalSurfaceProducer.cpp
     ConnectionFromPresentation.cpp
     ConnectionFromWebContent.cpp
+    ExternalSurfaceImage.cpp
     ExternalSurfaceProducerListener.cpp
     OpenGLContext.cpp
     PaintingSurface.cpp

@@ -17,11 +17,62 @@
 #    include <sys/stat.h>
 #endif
 
+#if defined(AK_OS_LINUX)
+#    include <signal.h>
+#    include <string.h>
+#    include <sys/prctl.h>
+#    include <sys/un.h>
+#    include <unistd.h>
+#endif
+
 namespace Compositor {
+
+#if defined(AK_OS_LINUX)
+static char s_socket_path_to_remove_on_termination[sizeof(sockaddr_un::sun_path)];
+static struct stat s_socket_to_remove_on_termination;
+
+static void remove_socket_and_exit(int)
+{
+    struct stat status {};
+    if (lstat(s_socket_path_to_remove_on_termination, &status) == 0 && status.st_dev == s_socket_to_remove_on_termination.st_dev && status.st_ino == s_socket_to_remove_on_termination.st_ino)
+        unlink(s_socket_path_to_remove_on_termination);
+    _exit(0);
+}
+
+// NB: The Compositor is SIGKILLed when the Hub that spawned it exits, which often happens before it sees its connection
+//     to the Hub close and could remove the socket. Asking for SIGTERM instead lets it remove the socket on the way out.
+static void remove_socket_on_termination(ByteString const& endpoint, struct stat const& socket)
+{
+    if (endpoint.length() >= sizeof(s_socket_path_to_remove_on_termination))
+        return;
+    memcpy(s_socket_path_to_remove_on_termination, endpoint.characters(), endpoint.length() + 1);
+    s_socket_to_remove_on_termination = socket;
+    struct sigaction action {};
+    action.sa_handler = remove_socket_and_exit;
+    sigemptyset(&action.sa_mask);
+    if (sigaction(SIGTERM, &action, nullptr) < 0 || prctl(PR_SET_PDEATHSIG, SIGTERM) < 0)
+        return;
+    // NB: The Hub may have gone before the new parent-death signal was in place.
+    if (getppid() == 1)
+        remove_socket_and_exit(SIGTERM);
+}
+#endif
 
 ExternalSurfaceProducerListener::ExternalSurfaceProducerListener() = default;
 
-ExternalSurfaceProducerListener::~ExternalSurfaceProducerListener() = default;
+ExternalSurfaceProducerListener::~ExternalSurfaceProducerListener()
+{
+#if !defined(AK_OS_MACOS) && !defined(AK_OS_WINDOWS)
+    m_server.clear();
+    // Do not unlink a newer listener's socket if this path was replaced while we were running.
+    if (!m_endpoint.is_empty()) {
+        auto status = Core::System::stat(m_endpoint);
+        if (!status.is_error() && S_ISSOCK(status.value().st_mode)
+            && status.value().st_dev == m_socket_device && status.value().st_ino == m_socket_inode)
+            (void)Core::System::unlink(m_endpoint);
+    }
+#endif
+}
 
 ErrorOr<NonnullOwnPtr<ExternalSurfaceProducerListener>> ExternalSurfaceProducerListener::listen(ByteString endpoint)
 {
@@ -61,6 +112,13 @@ ErrorOr<NonnullOwnPtr<ExternalSurfaceProducerListener>> ExternalSurfaceProducerL
     listener->m_server = Core::LocalServer::construct();
     if (!listener->m_server->listen(endpoint))
         return Error::from_string_literal("Could not listen on the socket");
+    auto status = TRY(Core::System::stat(endpoint));
+    listener->m_endpoint = endpoint;
+    listener->m_socket_device = status.st_dev;
+    listener->m_socket_inode = status.st_ino;
+#    if defined(AK_OS_LINUX)
+    remove_socket_on_termination(endpoint, status);
+#    endif
     listener->m_server->on_accept = [&self = *listener](NonnullOwnPtr<Core::LocalSocket> socket) {
         auto transport = IPC::Transport::from_socket(move(socket));
         if (transport.is_error()) {

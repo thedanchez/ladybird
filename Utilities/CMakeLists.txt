@@ -20,6 +20,15 @@ ladybird_utility(dump-html-tree SOURCES dump-html-tree.cpp LIBS LibMain LibWeb L
 # The messages it sends are those of the Compositor, which only the GUI targets build.
 if (ENABLE_GUI_TARGETS)
     ladybird_utility(external-surface-producer SOURCES external-surface-producer.cpp LIBS LibGfx LibIPC LibMain externalsurfaceipc)
+    # The dma-buf producer allocates with the system GBM and draws with the system EGL/OpenGL ES (not ANGLE).
+    if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        pkg_check_modules(EXTERNAL_SURFACE_PRODUCER_GPU IMPORTED_TARGET egl glesv2 gbm libdrm)
+        if (EXTERNAL_SURFACE_PRODUCER_GPU_FOUND)
+            target_sources(external-surface-producer PRIVATE ExternalSurfaceProducerGPU.cpp)
+            target_compile_definitions(external-surface-producer PRIVATE EXTERNAL_SURFACE_PRODUCER_HAS_GBM)
+            target_link_libraries(external-surface-producer PRIVATE PkgConfig::EXTERNAL_SURFACE_PRODUCER_GPU)
+        endif()
+    endif()
 endif()
 
 if (CMAKE_SYSTEM_NAME STREQUAL "Linux")

@@ -28,7 +28,9 @@
 #include <LibCompositing/Forward.h>
 #include <LibCompositing/Types.h>
 #include <LibCore/Forward.h>
+#include <LibCore/Notifier.h>
 #include <LibGfx/Bitmap.h>
+#include <LibGfx/LinuxDmaBufHandle.h>
 #include <LibGfx/Point.h>
 #include <LibGfx/Rect.h>
 #include <LibGfx/ShareableBitmap.h>
@@ -138,8 +140,9 @@ public:
     // already where it is added.
     [[nodiscard]] bool destroy_external_surface(ConnectionFromExternalSurfaceProducer&, u64 handle);
     [[nodiscard]] bool add_external_surface_buffer(ConnectionFromExternalSurfaceProducer&, u64 handle, u64 buffer_id, NonnullRefPtr<Gfx::Bitmap>);
+    [[nodiscard]] ErrorOr<bool> add_external_surface_dmabuf(ConnectionFromExternalSurfaceProducer&, u64 handle, u64 buffer_id, Gfx::LinuxDmaBufHandle, bool has_alpha);
     [[nodiscard]] bool remove_external_surface_buffer(ConnectionFromExternalSurfaceProducer&, u64 handle, u64 buffer_id);
-    [[nodiscard]] bool commit_external_surface(ConnectionFromExternalSurfaceProducer&, u64 handle, u64 buffer_id, u64 commit_id);
+    [[nodiscard]] ErrorOr<bool> commit_external_surface(ConnectionFromExternalSurfaceProducer&, u64 handle, u64 buffer_id, u64 commit_id, Optional<IPC::File>);
 
 private:
     CompositorState(RefPtr<Gfx::SkiaBackendContext>, bool scrollbars_always_shown);
@@ -327,13 +330,23 @@ private:
     VideoPresentationHost m_video_presentation_host;
 
     struct ExternalSurfaceBuffer {
-        NonnullRefPtr<Gfx::Bitmap> bitmap;
+        // Shared memory, or else a dma-buf and its import.
+        RefPtr<Gfx::Bitmap> bitmap;
+        RefPtr<ExternalSurfaceImage> image;
+        Optional<Gfx::LinuxDmaBufHandle> dmabuf;
         // From when the producer commits the buffer until it is released to the producer again.
         bool is_held { false };
+    };
+    struct PendingExternalSurfaceCommit {
+        u64 buffer_id { 0 };
+        u64 commit_id { 0 };
+        Optional<IPC::File> fence;
+        RefPtr<Core::Notifier> notifier;
     };
     struct ExternalSurface {
         ConnectionFromExternalSurfaceProducer* producer { nullptr };
         HashMap<u64, ExternalSurfaceBuffer> buffers;
+        Vector<PendingExternalSurfaceCommit> pending_commits;
         Optional<u64> current_buffer_id;
         // The generation and the ID of the commit of the current buffer. Each commit of any surface has a generation
         // of its own.
@@ -345,7 +358,9 @@ private:
     // A buffer of an external surface that a frame drew, for the commit that it drew it for.
     struct ExternalSurfaceDraw {
         u64 handle { 0 };
-        NonnullRefPtr<Gfx::Bitmap const> bitmap;
+        u64 buffer_id { 0 };
+        RefPtr<Gfx::Bitmap const> bitmap;
+        RefPtr<ExternalSurfaceImage> image;
         u64 generation { 0 };
         u64 commit_id { 0 };
     };
@@ -356,8 +371,9 @@ private:
     Optional<ExternalSurfaceContent> external_surface_content_for_frame(u64 handle);
     u64 external_surface_generation(u64 handle) const;
     void external_surface_draws_finished(u64 gpu_work_token);
-    bool external_surface_buffer_is_drawn(u64 handle, Gfx::Bitmap const&) const;
+    bool external_surface_buffer_is_drawn(u64 handle, u64 buffer_id) const;
     void release_external_surface_buffers_out_of_use(u64 handle, ExternalSurface&);
+    void apply_ready_external_surface_commits(u64 handle);
     HashMap<u64, ExternalSurface> m_external_surfaces;
     u64 m_next_external_surface_generation { 1 };
     // What paintings drew since a frame was last submitted, by surface, and what each submitted frame drew, by the

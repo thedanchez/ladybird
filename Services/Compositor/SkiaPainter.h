@@ -12,6 +12,7 @@
 #include <AK/Optional.h>
 #include <AK/RefPtr.h>
 #include <Compositor/DrawnResources.h>
+#include <Compositor/ExternalSurfaceImage.h>
 #include <Compositor/Forward.h>
 #include <Compositor/VideoFrameView.h>
 #include <LibCompositing/DisplayList/DisplayListResources.h>
@@ -40,7 +41,9 @@ sk_sp<SkColorFilter> force_dark_image_color_filter();
 
 // What an external surface shows: the buffer that its producer committed last, and the generation of that commit.
 struct ExternalSurfaceContent {
-    NonnullRefPtr<Gfx::Bitmap const> bitmap;
+    // Shared memory, or else a dma-buf.
+    RefPtr<Gfx::Bitmap const> bitmap;
+    RefPtr<ExternalSurfaceImage> image;
     u64 generation { 0 };
 };
 
