@@ -23,4 +23,6 @@ endpoint CompositorWebContentClient
     remote_descendants_prepared_for_screenshot(Compositing::ScreenshotRequestId request_id) =|
     did_lose_compositor() =|
     placeholder_canvas_committed(Compositing::CanvasId canvas_id, Gfx::IntSize size, bool origin_clean) =|
+    // Answers configure_external_surface(): whether a commit of the size became current before the timeout.
+    external_surface_configured(u64 request_id, bool matched) =|
 }

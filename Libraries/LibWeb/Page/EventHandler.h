@@ -348,6 +348,9 @@ private:
         GC::Ptr<DOM::Node> pointer_capture_target;
     };
     DispatchedPointerEvent dispatch_a_pointer_event_for_a_device_that_supports_hover(Layout::BegunRead const&, PointerEventType, GC::Ptr<DOM::Node> hit_test_target, Optional<Compositing::RustFFI::NodeSlotId> resize_handle, MouseEventCoordinates, CSSPixelPoint screen_position, CSSPixelPoint movement, unsigned button, unsigned buttons, unsigned modifiers, int click_count = 0);
+    // An <app> takes the pointer events that the page leaves to it, for the producer of its external surface.
+    void forward_pointer_event_to_app_surface(Layout::BegunRead const&, PointerEventType, GC::Ptr<DOM::Node> target, PointerEventDispatchResult, CSSPixelPoint visual_viewport_position, unsigned button, unsigned buttons);
+    HTML::HTMLAppElement* focused_app_element() const;
     template<typename Callback>
     Optional<EventResult> dispatch_mouse_event_to_captured_child(Layout::BegunRead const&, CSSPixelPoint, Callback&&);
     // Whether the next pointer event goes to a capturing element rather than to the hit test target.
@@ -412,6 +415,8 @@ private:
     u64 m_handling_input_event_id { 0 };
     CSSPixelPoint m_last_known_mouse_screen_position;
     unsigned m_last_known_mouse_buttons { 0 };
+    // The external surface of the <app> that the pointer was last over, which hears that it left, or 0.
+    u64 m_app_surface_under_pointer { 0 };
     unsigned m_last_known_mouse_modifiers { 0 };
 
     // NB: Native mouse dispatch uses this inline state without a map lookup or allocation.

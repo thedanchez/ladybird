@@ -36,7 +36,7 @@ private:
     virtual void add_buffer(u64 surface_handle, u64 buffer_id, Core::AnonymousBuffer pixels, Gfx::IntSize size, u32 pitch) override;
     virtual void add_dmabuf_buffer(u64 surface_handle, u64 buffer_id, Gfx::LinuxDmaBufHandle dmabuf, bool has_alpha) override;
     virtual void remove_buffer(u64 surface_handle, u64 buffer_id) override;
-    virtual void commit(u64 surface_handle, u64 buffer_id, u64 commit_id, Optional<IPC::File> acquire_fence) override;
+    virtual void commit(u64 surface_handle, u64 buffer_id, u64 commit_id, Optional<IPC::File> acquire_fence, u64 configure_id, Gfx::IntSize size) override;
 
     NonnullRefPtr<CompositorState> m_compositor_state;
     Function<void()> m_on_death;

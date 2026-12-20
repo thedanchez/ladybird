@@ -71,6 +71,10 @@ private:
         if (on_frame_presented)
             on_frame_presented(commit_id);
     }
+
+    virtual void configure(u64, Gfx::IntSize, u64) override { }
+    virtual void pointer_event(u64, u32, Gfx::FloatPoint, Gfx::FloatSize, u32, u32, Gfx::FloatPoint) override { }
+    virtual void key_event(u64, u32, bool) override { }
 };
 
 static ErrorOr<NonnullOwnPtr<IPC::Transport>> connect_to_compositor(StringView endpoint)
@@ -460,7 +464,8 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
         commit_times.remove_all_matching([&](u64 id, auto const&) { return id + 256 < commit_id; });
         commit_times.set(commit_id, MonotonicTime::now());
         awaited_commit_id = commit_id;
-        connection->async_commit(surface_handle, buffer.id, commit_id, drawn_fence);
+        // NB: This producer draws at its own size, whatever the page asks for.
+        connection->async_commit(surface_handle, buffer.id, commit_id, drawn_fence, 0, {});
         drawn_fence.clear();
         if (fallback_timer)
             fallback_timer->restart();

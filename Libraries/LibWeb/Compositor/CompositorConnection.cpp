@@ -859,6 +859,14 @@ void CompositorConnection::placeholder_canvas_committed(Compositing::CanvasId ca
     Web::HTML::HTMLCanvasElement::placeholder_frame_committed(canvas_id, size, origin_clean);
 }
 
+// Settles the promise of HTMLAppElement.configure() that asked, in libweb_bindings_rust.
+extern "C" void web_rust_app_element_configured(u64 request_id, bool matched);
+
+void CompositorConnection::external_surface_configured(u64 request_id, bool matched)
+{
+    web_rust_app_element_configured(request_id, matched);
+}
+
 void CompositorConnection::paint_contexts_for_screenshot(u64 preparation_id, Vector<Web::CompositorContextId> context_ids)
 {
     // The compositor names a context before those below it, and each is painted after them, as a rendering update would.

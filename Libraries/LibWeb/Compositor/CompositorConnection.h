@@ -148,6 +148,7 @@ private:
     virtual void remote_descendants_prepared_for_screenshot(Compositing::ScreenshotRequestId) override;
     virtual void did_lose_compositor() override;
     virtual void placeholder_canvas_committed(Compositing::CanvasId, Gfx::IntSize, bool origin_clean) override;
+    virtual void external_surface_configured(u64 request_id, bool matched) override;
     virtual void overlay_scrollbar_visibilities_changed(Vector<Web::OverlayScrollbarVisibility>) override;
 
     void merge_async_scroll_updates(Web::CompositorContextId, Compositing::PendingAsyncScrollUpdates);

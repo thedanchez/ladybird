@@ -215,6 +215,8 @@ pub struct FfiImageSource {
     pub generation: u64,
     pub surface: Option<NonNull<c_void>>,
     pub external_surface_handle: u64,
+    pub external_surface_width: i32,
+    pub external_surface_height: i32,
 }
 
 #[derive(Default)]
@@ -551,9 +553,11 @@ fn ffi_image_source(source: &ImageSource) -> FfiImageSource {
             surface: NonNull::new(surface),
             ..Default::default()
         },
-        ImageSource::ExternalSurface(surface_handle) => FfiImageSource {
+        ImageSource::ExternalSurface(surface_handle, drawn_size) => FfiImageSource {
             kind: ImageSourceKind::ExternalSurface,
             external_surface_handle: surface_handle.0,
+            external_surface_width: drawn_size.width,
+            external_surface_height: drawn_size.height,
             ..Default::default()
         },
     }

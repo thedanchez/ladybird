@@ -88,6 +88,9 @@ private:
     virtual void prepare_remote_descendants_for_screenshot(Compositing::ScreenshotRequestId, Web::CompositorContextId) override;
     virtual void screenshot_frame_ready(Compositing::ScreenshotRequestId, Web::CompositorContextId, Gfx::IntSize, Gfx::IntPoint origin) override;
     virtual void did_paint_contexts_for_screenshot(u64 preparation_id) override;
+    virtual void external_surface_pointer_event(u64 surface_handle, u32 kind, Gfx::FloatPoint position, Gfx::FloatSize box_size, u32 button, u32 buttons, Gfx::FloatPoint wheel_delta) override;
+    virtual void external_surface_key_event(u64 surface_handle, u32 key, bool pressed) override;
+    virtual void configure_external_surface(u64 request_id, u64 surface_handle, Gfx::IntSize size, u32 timeout_ms) override;
 
     bool context_is_owned_by_this_connection(Web::CompositorContextId);
 

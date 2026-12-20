@@ -32,11 +32,13 @@
 #include <LibWeb/DOM/StaticRange.h>
 #include <LibWeb/DOM/Text.h>
 #include <LibWeb/Editing/EditingHistory.h>
+#include <LibWeb/HTML/AppElement.h>
 #include <LibWeb/HTML/DragDataStore.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/EventNames.h>
 #include <LibWeb/HTML/FormAssociatedElement.h>
 #include <LibWeb/HTML/HTMLAnchorElement.h>
+#include <LibWeb/HTML/HTMLAppElement.h>
 #include <LibWeb/HTML/HTMLAreaElement.h>
 #include <LibWeb/HTML/HTMLButtonElement.h>
 #include <LibWeb/HTML/HTMLCanvasElement.h>
@@ -1908,6 +1910,13 @@ EventResult EventHandler::handle_keydown(UIEvents::KeyCode key, u32 modifiers, u
     if (should_ignore_device_input_event() && m_mousedown_target_is_drag_candidate && key == UIEvents::KeyCode::Key_Escape)
         return cancel_drag_and_drop_event(m_last_known_mouse_visual_viewport_position.value_or({}), m_last_known_mouse_screen_position, UIEvents::MouseButton::Primary, m_last_known_mouse_buttons, modifiers);
 
+    // NB: A focused <app> takes the keys for the producer of its external surface, as a focused iframe of another
+    //     process takes them for its own document.
+    if (auto* app = focused_app_element()) {
+        HTML::forward_key_event_to_app_element(*app, key, true);
+        return EventResult::Handled;
+    }
+
     // NB: libweb_rust runs the default action of the key, see Rust/src/html/key_input.rs.
     DOM::RustFFI::KeyInputState state;
     fill_key_input_state(state);
@@ -1943,6 +1952,11 @@ EventResult EventHandler::handle_keyup(UIEvents::KeyCode key, u32 modifiers, u32
 
     if (m_navigable->holds_scroll_key(to_underlying(key)))
         m_navigable->release_held_scroll_key();
+
+    if (auto* app = focused_app_element()) {
+        HTML::forward_key_event_to_app_element(*app, key, false);
+        return EventResult::Handled;
+    }
 
     // NB: libweb_rust fires the event, see Rust/src/html/key_input.rs.
     DOM::RustFFI::KeyInputState state;
@@ -4275,7 +4289,38 @@ EventHandler::DispatchedPointerEvent EventHandler::dispatch_a_pointer_event_for_
     if (pointer_type == PointerEventType::PointerUp || pointer_type == PointerEventType::PointerCancel)
         m_mouse_pointer.prevent_mouse_event = false;
 
+    if (m_navigable->active_document().ptr() == &document)
+        forward_pointer_event_to_app_surface(read, type, node, result, coordinates.visual_viewport_position, button, buttons);
+
     return { result, pointer_capture_target };
+}
+
+void EventHandler::forward_pointer_event_to_app_surface(Layout::BegunRead const& read, PointerEventType type, GC::Ptr<DOM::Node> target, PointerEventDispatchResult result, CSSPixelPoint visual_viewport_position, unsigned button, unsigned buttons)
+{
+    u64 handle = 0;
+    auto* app = target ? as_if<HTML::HTMLAppElement>(*target) : nullptr;
+    auto* layout_node = app ? app->layout_node(read) : nullptr;
+    // NB: An event that the page cancelled stays the page's, as a cancelled event takes no default action.
+    if (layout_node && type != PointerEventType::PointerCancel && result == PointerEventDispatchResult::RunDefaultActions) {
+        auto kind = HTML::AppPointerEventKind::Motion;
+        if (type == PointerEventType::PointerDown)
+            kind = HTML::AppPointerEventKind::Press;
+        else if (type == PointerEventType::PointerUp)
+            kind = HTML::AppPointerEventKind::Release;
+        handle = HTML::forward_pointer_event_to_app_element(*app, *layout_node, kind, visual_viewport_position, button, buttons);
+    }
+    if (m_app_surface_under_pointer && m_app_surface_under_pointer != handle)
+        HTML::forward_pointer_leave_to_app_surface(m_navigable->page(), m_app_surface_under_pointer);
+    m_app_surface_under_pointer = handle;
+}
+
+HTML::HTMLAppElement* EventHandler::focused_app_element() const
+{
+    auto document = m_navigable->active_document();
+    if (!document)
+        return nullptr;
+    auto focused_area = document->focused_area();
+    return focused_area ? as_if<HTML::HTMLAppElement>(*focused_area) : nullptr;
 }
 
 void EventHandler::track_the_effective_position_of_the_legacy_mouse_pointer(GC::Ptr<DOM::Node> target, Optional<DOM::HoverEventData> hover_event_data)

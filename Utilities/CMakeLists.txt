@@ -28,6 +28,9 @@ if (ENABLE_GUI_TARGETS)
             target_compile_definitions(external-surface-producer PRIVATE EXTERNAL_SURFACE_PRODUCER_HAS_GBM)
             target_link_libraries(external-surface-producer PRIVATE PkgConfig::EXTERNAL_SURFACE_PRODUCER_GPU)
         endif()
+        # The same messages behind a C interface, for a producer that is not built with LibIPC, such as a Wayland server.
+        add_library(externalsurfacebridge SHARED ExternalSurfaceBridge.cpp)
+        target_link_libraries(externalsurfacebridge PRIVATE AK LibCore LibGfx LibIPC LibThreading externalsurfaceipc)
     endif()
 endif()
 

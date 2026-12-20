@@ -60,8 +60,8 @@ public:
     // The image of the frame that the video sink shows now, which can be larger than the frame, whose size it gives.
     virtual sk_sp<SkImage> image_of_current_video_frame(Media::VideoSinkHandle, Gfx::IntSize& visible_size) const;
     virtual sk_sp<SkImage> image_of_held_video_frame(Media::VideoSinkHandle, u64 generation, Gfx::IntSize& visible_size) const;
-    // The image of the buffer that the external surface shows now.
-    virtual sk_sp<SkImage> image_of_current_external_surface(u64 handle) const;
+    // The image of the buffer that the external surface shows now where it is drawn at the size, in device pixels.
+    virtual sk_sp<SkImage> image_of_current_external_surface(u64 handle, Gfx::IntSize drawn_size) const;
     virtual DisplayListRasterCache* raster_cache() const { return nullptr; }
 
 protected:
@@ -71,8 +71,9 @@ protected:
 class DisplayListPainterResources final : public PainterResources {
 public:
     // `current_video_frame` answers the frame that a video sink shows now, which is none for a sink that shows none, and
-    // `current_external_surface` what an external surface shows, which is none for a surface without a buffer.
-    DisplayListPainterResources(RefPtr<Gfx::SkiaBackendContext>, DrawnFonts const&, DisplayListRasterCache&, DrawnImageFrames const* = nullptr, OwnedCanvasSurfaces const* = nullptr, Function<Optional<RetainedVideoFrame>(Media::VideoSinkHandle)> current_video_frame = {}, Function<Optional<ExternalSurfaceContent>(u64)> current_external_surface = {});
+    // `current_external_surface` what an external surface drawn at a size shows, which is none for a surface without a
+    // buffer.
+    DisplayListPainterResources(RefPtr<Gfx::SkiaBackendContext>, DrawnFonts const&, DisplayListRasterCache&, DrawnImageFrames const* = nullptr, OwnedCanvasSurfaces const* = nullptr, Function<Optional<RetainedVideoFrame>(Media::VideoSinkHandle)> current_video_frame = {}, Function<Optional<ExternalSurfaceContent>(u64, Gfx::IntSize)> current_external_surface = {});
 
     RefPtr<Gfx::SkiaBackendContext> const& skia_backend_context() const override { return m_skia_backend_context; }
     Gfx::Font const* font(Compositing::FontResourceId) const override;
@@ -80,7 +81,7 @@ public:
     sk_sp<SkImage> image_of_image_frame(Compositing::RegisteredImageFrame const&, Compositing::ImageFrameResourceId) const override;
     sk_sp<SkImage> image_of_canvas(Compositing::CanvasId) const override;
     sk_sp<SkImage> image_of_current_video_frame(Media::VideoSinkHandle, Gfx::IntSize& visible_size) const override;
-    sk_sp<SkImage> image_of_current_external_surface(u64 handle) const override;
+    sk_sp<SkImage> image_of_current_external_surface(u64 handle, Gfx::IntSize drawn_size) const override;
     DisplayListRasterCache* raster_cache() const override { return &m_raster_cache; }
 
 private:
@@ -90,7 +91,7 @@ private:
     DrawnImageFrames const* m_image_frames { nullptr };
     OwnedCanvasSurfaces const* m_canvas_surfaces { nullptr };
     Function<Optional<RetainedVideoFrame>(Media::VideoSinkHandle)> m_current_video_frame;
-    Function<Optional<ExternalSurfaceContent>(u64)> m_current_external_surface;
+    Function<Optional<ExternalSurfaceContent>(u64, Gfx::IntSize)> m_current_external_surface;
 };
 
 struct PainterOptions {

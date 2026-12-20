@@ -250,6 +250,7 @@ set(SOURCES
     HTML/HTMLInputElement.cpp
     HTML/HTMLInsertion.cpp
     HTML/HTMLLinkElement.cpp
+    HTML/AppElement.cpp
     HTML/HTMLMediaElement.cpp
     HTML/MediaControls.cpp
     HTML/MediaStatistics.cpp

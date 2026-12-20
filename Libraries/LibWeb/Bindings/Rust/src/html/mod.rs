@@ -164,6 +164,8 @@ pub(crate) mod html_all_collection;
 #[cfg(not(test))]
 pub(crate) mod html_anchor_element;
 #[cfg(not(test))]
+pub(crate) mod html_app_element;
+#[cfg(not(test))]
 pub(crate) mod html_area_element;
 #[cfg(not(test))]
 pub(crate) mod html_audio_element;

@@ -140,4 +140,14 @@ endpoint CompositorWebContentServer
     screenshot_frame_ready(Compositing::ScreenshotRequestId request_id, Web::CompositorContextId context_id, Gfx::IntSize size, Gfx::IntPoint origin) =|
     // Answers paint_contexts_for_screenshot() once this process has handed the compositor the contexts' frames.
     did_paint_contexts_for_screenshot(u64 preparation_id) =|
+
+    // Input that the page left to an <app> element, for the producer of its external surface. The position is in the
+    // <app>'s content box, whose size goes with it, in CSS pixels. The button is a Web::UIEvents::MouseButton, the
+    // buttons are the set of them held, and the key is a Web::UIEvents::KeyCode.
+    external_surface_pointer_event(u64 surface_handle, u32 kind, Gfx::FloatPoint position, Gfx::FloatSize box_size, u32 button, u32 buttons, Gfx::FloatPoint wheel_delta) =|
+    external_surface_key_event(u64 surface_handle, u32 key, bool pressed) =|
+    // Asks the producer of the surface for frames of the size, in device pixels, ahead of a layout that draws it at that
+    // size. Answered with external_surface_configured() once a commit of that size is current, or when the timeout
+    // in milliseconds passes.
+    configure_external_surface(u64 request_id, u64 surface_handle, Gfx::IntSize size, u32 timeout_ms) =|
 }

@@ -1,3 +1,6 @@
+#include <LibGfx/Point.h>
+#include <LibGfx/Size.h>
+
 endpoint ExternalSurfaceClient
 {
     // No frame that the Compositor has yet to finish reads the buffer, whose pixels are the producer's again.
@@ -5,4 +8,11 @@ endpoint ExternalSurfaceClient
     // The first frame that drew the commit has been handed off for presentation, and its GPU work is done. A commit that
     // a later one replaced before any frame drew it is never presented.
     frame_presented(u64 surface_handle, u64 commit_id) =|
+    // The page draws the surface at the size, in device pixels, or is about to. Commits drawn for it name the ID.
+    configure(u64 surface_handle, Gfx::IntSize size, u64 configure_id) =|
+    // Input that the page left to an <app> drawing the surface. The position is in the <app>'s content box, whose size
+    // goes with it, in CSS pixels. The kind is 0 motion, 1 press, 2 release, 3 leave and 4 wheel; buttons and keys
+    // are Linux evdev codes, and the buttons held are a set with bit 0 primary, 1 secondary and 2 middle.
+    pointer_event(u64 surface_handle, u32 kind, Gfx::FloatPoint position, Gfx::FloatSize box_size, u32 button, u32 buttons, Gfx::FloatPoint wheel_delta) =|
+    key_event(u64 surface_handle, u32 keycode, bool pressed) =|
 }

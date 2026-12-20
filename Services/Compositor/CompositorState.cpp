@@ -16,6 +16,7 @@
 #include <Compositor/ConnectionFromPresentation.h>
 #include <Compositor/ConnectionFromWebContent.h>
 #include <Compositor/ExternalSurfaceImage.h>
+#include <Compositor/ExternalSurfaceInput.h>
 #include <Compositor/OpenGLContext.h>
 #include <Compositor/SkiaUtils.h>
 #include <Compositor/VideoFrameSkia.h>
@@ -195,7 +196,7 @@ IPC::RawMessage::OutcomeInRust CompositorState::handle_message_from_render_clock
 CompositorState::PresentedContext::PresentedContext(CompositorState& state, ConnectionFromWebContent& web_content_client, OwnedCanvasSurfaces canvas_surfaces)
     : web_content_client(web_content_client)
     , raster_targets(canvas_surfaces)
-    , page_painter_resources(state.m_skia_backend_context, raster_targets.fonts(), raster_targets.raster_cache(), &raster_targets.image_frames(), &raster_targets.canvas_surfaces(), [&state, &web_content_client](Media::VideoSinkHandle handle) { return state.current_video_frame(web_content_client, handle); }, [&state](u64 handle) { return state.external_surface_content_for_frame(handle); })
+    , page_painter_resources(state.m_skia_backend_context, raster_targets.fonts(), raster_targets.raster_cache(), &raster_targets.image_frames(), &raster_targets.canvas_surfaces(), [&state, &web_content_client](Media::VideoSinkHandle handle) { return state.current_video_frame(web_content_client, handle); }, [&state](u64 handle, Gfx::IntSize drawn_size) { return state.external_surface_content_for_frame(handle, drawn_size); })
     , overlay_painter_resources(state.m_skia_backend_context, raster_targets.overlay_fonts(), raster_targets.overlay_raster_cache())
 {
 }
@@ -729,6 +730,22 @@ u64 CompositorState::create_external_surface(ConnectionFromExternalSurfaceProduc
     ExternalSurface surface;
     surface.producer = &producer;
     m_external_surfaces.set(handle, move(surface));
+    // NB: A page that already draws the app ID, or waits on a size for it, asks for frames of that size. The producer
+    //     hears of it once it knows the handle.
+    Core::deferred_invoke([self = NonnullRefPtr { *this }, handle] {
+        auto surface = self->m_external_surfaces.find(handle);
+        if (surface == self->m_external_surfaces.end())
+            return;
+        Optional<Gfx::IntSize> size;
+        if (auto drawn_size = self->m_external_surface_drawn_sizes.find(handle); drawn_size != self->m_external_surface_drawn_sizes.end())
+            size = drawn_size->value;
+        for (auto const& request : self->m_external_surface_configure_requests) {
+            if (request.handle == handle)
+                size = request.size;
+        }
+        if (size.has_value())
+            self->send_external_surface_configure(handle, surface->value, *size);
+    });
     return handle;
 }
 
@@ -789,6 +806,8 @@ bool CompositorState::remove_external_surface_buffer(ConnectionFromExternalSurfa
     if (!surface || !surface->buffers.remove(buffer_id))
         return false;
     surface->pending_commits.remove_all_matching([&](auto const& pending) { return pending.buffer_id == buffer_id; });
+    if (surface->held.has_value() && surface->held->buffer_id == buffer_id)
+        surface->held = {};
     // NB: A frame that still draws the buffer holds its pixels. The surface shows nothing until the next commit.
     if (surface->current_buffer_id == buffer_id) {
         surface->current_buffer_id = {};
@@ -797,7 +816,7 @@ bool CompositorState::remove_external_surface_buffer(ConnectionFromExternalSurfa
     return true;
 }
 
-ErrorOr<bool> CompositorState::commit_external_surface(ConnectionFromExternalSurfaceProducer& producer, u64 handle, u64 buffer_id, u64 commit_id, Optional<IPC::File> acquire_fence)
+ErrorOr<bool> CompositorState::commit_external_surface(ConnectionFromExternalSurfaceProducer& producer, u64 handle, u64 buffer_id, u64 commit_id, Optional<IPC::File> acquire_fence, u64 configure_id, Gfx::IntSize size)
 {
     auto* surface = external_surface_of(producer, handle);
     if (!surface)
@@ -808,7 +827,9 @@ ErrorOr<bool> CompositorState::commit_external_surface(ConnectionFromExternalSur
     buffer->value.is_held = true;
     auto fence = TRY(external_surface_acquire_fence(buffer->value.dmabuf, move(acquire_fence)));
     // NB: Commits become current in order, each once the GPU work that wrote its buffer is done.
-    PendingExternalSurfaceCommit pending { .buffer_id = buffer_id, .commit_id = commit_id, .fence = move(fence), .notifier = {} };
+    if (size.is_empty())
+        size = buffer->value.bitmap ? buffer->value.bitmap->size() : buffer->value.dmabuf->size;
+    PendingExternalSurfaceCommit pending { .buffer_id = buffer_id, .commit_id = commit_id, .fence = move(fence), .notifier = {}, .configure_id = configure_id, .size = size };
     if (pending.fence.has_value() && !external_surface_fence_is_signaled(pending.fence->fd())) {
         pending.notifier = Core::Notifier::construct(pending.fence->fd(), Core::Notifier::Type::Read);
         pending.notifier->on_activation = [self = NonnullRefPtr { *this }, handle, notifier = pending.notifier.ptr()] {
@@ -836,9 +857,16 @@ void CompositorState::apply_ready_external_surface_commits(u64 handle)
         if (buffer != surface.buffers.end()) {
             if (buffer->value.image)
                 buffer->value.image->will_show_new_frame();
+            // NB: The commit it replaces stays shown where a page still draws the surface at its size, until a commit
+            //     of yet another size, or a frame that shows this one at its own size.
+            if (surface.current_buffer_id.has_value() && surface.current_size != pending.size && surface.current_buffer_id != pending.buffer_id)
+                surface.held = ExternalSurfaceShownCommit { .buffer_id = *surface.current_buffer_id, .size = surface.current_size, .generation = surface.generation, .commit_id = surface.commit_id };
+            else if (surface.held.has_value() && (surface.held->size == pending.size || surface.held->buffer_id == pending.buffer_id))
+                surface.held = {};
             surface.current_buffer_id = pending.buffer_id;
             surface.generation = m_next_external_surface_generation++;
             surface.commit_id = pending.commit_id;
+            surface.current_size = pending.size;
             changed = true;
         }
         surface.pending_commits.take_first();
@@ -848,27 +876,136 @@ void CompositorState::apply_ready_external_surface_commits(u64 handle)
     present_contexts_drawing_external_surface(handle);
     // NB: The buffer that this commit replaces goes back to the producer at once unless a frame draws it.
     release_external_surface_buffers_out_of_use(handle, surface);
+    answer_external_surface_configure_requests(handle);
 }
 
-Optional<ExternalSurfaceContent> CompositorState::external_surface_content(u64 handle) const
+Optional<CompositorState::ExternalSurfaceShownCommit> CompositorState::external_surface_commit_shown_at(u64 handle, Gfx::IntSize drawn_size) const
 {
     auto surface = m_external_surfaces.find(handle);
     if (surface == m_external_surfaces.end() || !surface->value.current_buffer_id.has_value())
         return {};
-    auto buffer = surface->value.buffers.find(*surface->value.current_buffer_id);
-    VERIFY(buffer != surface->value.buffers.end());
-    return ExternalSurfaceContent { .bitmap = buffer->value.bitmap, .image = buffer->value.image, .generation = surface->value.generation };
+    auto const& held = surface->value.held;
+    if (surface->value.current_size != drawn_size && held.has_value() && held->size == drawn_size)
+        return held;
+    return ExternalSurfaceShownCommit { .buffer_id = *surface->value.current_buffer_id, .size = surface->value.current_size, .generation = surface->value.generation, .commit_id = surface->value.commit_id };
 }
 
-Optional<ExternalSurfaceContent> CompositorState::external_surface_content_for_frame(u64 handle)
+Optional<ExternalSurfaceContent> CompositorState::external_surface_content(u64 handle, Gfx::IntSize drawn_size)
 {
-    auto content = external_surface_content(handle);
+    note_external_surface_drawn_size(handle, drawn_size);
+    auto shown = external_surface_commit_shown_at(handle, drawn_size);
+    if (!shown.has_value())
+        return {};
+    auto const& buffers = m_external_surfaces.find(handle)->value.buffers;
+    auto buffer = buffers.find(shown->buffer_id);
+    VERIFY(buffer != buffers.end());
+    return ExternalSurfaceContent { .bitmap = buffer->value.bitmap, .image = buffer->value.image, .generation = shown->generation };
+}
+
+Optional<ExternalSurfaceContent> CompositorState::external_surface_content_for_frame(u64 handle, Gfx::IntSize drawn_size)
+{
+    auto content = external_surface_content(handle, drawn_size);
     if (!content.has_value())
         return {};
-    auto commit_id = m_external_surfaces.get(handle)->commit_id;
-    auto buffer_id = *m_external_surfaces.get(handle)->current_buffer_id;
-    m_external_surfaces_drawn_since_submit.set(handle, ExternalSurfaceDraw { .handle = handle, .buffer_id = buffer_id, .bitmap = content->bitmap, .image = content->image, .generation = content->generation, .commit_id = commit_id });
+    auto shown = *external_surface_commit_shown_at(handle, drawn_size);
+    m_external_surfaces_drawn_since_submit.set(handle, ExternalSurfaceDraw { .handle = handle, .buffer_id = shown.buffer_id, .bitmap = content->bitmap, .image = content->image, .generation = content->generation, .commit_id = shown.commit_id });
+    // NB: Once a frame shows the current commit at its own size, nothing waits on the held one any more. It goes back
+    //     to the producer after the painting, once no frame reads it.
+    auto& surface = m_external_surfaces.find(handle)->value;
+    if (surface.held.has_value() && shown.generation == surface.generation && drawn_size == surface.current_size) {
+        Core::deferred_invoke([self = NonnullRefPtr { *this }, handle, held_generation = surface.held->generation] {
+            auto surface = self->m_external_surfaces.find(handle);
+            if (surface == self->m_external_surfaces.end() || !surface->value.held.has_value() || surface->value.held->generation != held_generation)
+                return;
+            surface->value.held = {};
+            self->release_external_surface_buffers_out_of_use(handle, surface->value);
+        });
+    }
     return content;
+}
+
+void CompositorState::note_external_surface_drawn_size(u64 handle, Gfx::IntSize size)
+{
+    if (size.is_empty())
+        return;
+    auto& drawn_size = m_external_surface_drawn_sizes.ensure(handle);
+    if (drawn_size == size)
+        return;
+    drawn_size = size;
+    if (auto surface = m_external_surfaces.find(handle); surface != m_external_surfaces.end())
+        send_external_surface_configure(handle, surface->value, size);
+}
+
+void CompositorState::send_external_surface_configure(u64 handle, ExternalSurface& surface, Gfx::IntSize size)
+{
+    if (surface.configured_size == size)
+        return;
+    surface.configured_size = size;
+    surface.producer->async_configure(handle, size, ++surface.last_configure_id);
+}
+
+void CompositorState::forward_pointer_event_to_external_surface(u64 handle, u32 kind, Gfx::FloatPoint position, Gfx::FloatSize box_size, u32 button, u32 buttons, Gfx::FloatPoint wheel_delta)
+{
+    auto surface = m_external_surfaces.find(handle);
+    if (surface == m_external_surfaces.end())
+        return;
+    surface->value.producer->async_pointer_event(handle, kind, position, box_size, evdev_code_for_mouse_button(button), buttons, wheel_delta);
+}
+
+void CompositorState::forward_key_event_to_external_surface(u64 handle, u32 key, bool pressed)
+{
+    auto surface = m_external_surfaces.find(handle);
+    if (surface == m_external_surfaces.end())
+        return;
+    if (auto keycode = evdev_code_for_key(key); keycode != 0)
+        surface->value.producer->async_key_event(handle, keycode, pressed);
+}
+
+void CompositorState::configure_external_surface(ConnectionFromWebContent& client, u64 request_id, u64 handle, Gfx::IntSize size, u32 timeout_ms)
+{
+    auto surface = m_external_surfaces.find(handle);
+    if (surface != m_external_surfaces.end() && surface->value.current_buffer_id.has_value() && surface->value.current_size == size) {
+        client.async_external_surface_configured(request_id, true);
+        return;
+    }
+    auto timer = Core::Timer::create_single_shot(AK::Duration::from_milliseconds(timeout_ms), [self = NonnullRefPtr { *this }, request_id, client = &client] {
+        self->answer_external_surface_configure_request(request_id, client, false);
+    });
+    timer->start();
+    m_external_surface_configure_requests.append({ .client = &client, .request_id = request_id, .handle = handle, .size = size, .timer = move(timer) });
+    if (surface != m_external_surfaces.end())
+        send_external_surface_configure(handle, surface->value, size);
+}
+
+void CompositorState::answer_external_surface_configure_requests(u64 handle)
+{
+    auto current_size = m_external_surfaces.find(handle)->value.current_size;
+    Vector<ExternalSurfaceConfigureRequest> matched;
+    for (auto const& request : m_external_surface_configure_requests) {
+        if (request.handle == handle && request.size == current_size)
+            matched.append(request);
+    }
+    for (auto const& request : matched)
+        answer_external_surface_configure_request(request.request_id, request.client, true);
+}
+
+void CompositorState::answer_external_surface_configure_request(u64 request_id, ConnectionFromWebContent* client, bool matched)
+{
+    auto index = m_external_surface_configure_requests.find_first_index_if([&](auto const& request) { return request.client == client && request.request_id == request_id; });
+    if (!index.has_value())
+        return;
+    auto request = m_external_surface_configure_requests.take(*index);
+    request.timer->stop();
+    client->async_external_surface_configured(request_id, matched);
+}
+
+void CompositorState::forget_external_surface_configure_requests_of(ConnectionFromWebContent& client)
+{
+    for (auto const& request : m_external_surface_configure_requests) {
+        if (request.client == &client)
+            request.timer->stop();
+    }
+    m_external_surface_configure_requests.remove_all_matching([&](auto const& request) { return request.client == &client; });
 }
 
 u64 CompositorState::external_surface_generation(u64 handle) const
@@ -895,7 +1032,7 @@ bool CompositorState::external_surface_buffer_is_drawn(u64 handle, u64 buffer_id
 void CompositorState::release_external_surface_buffers_out_of_use(u64 handle, ExternalSurface& surface)
 {
     for (auto& [buffer_id, buffer] : surface.buffers) {
-        if (!buffer.is_held || surface.current_buffer_id == buffer_id || external_surface_buffer_is_drawn(handle, buffer_id)
+        if (!buffer.is_held || surface.current_buffer_id == buffer_id || (surface.held.has_value() && surface.held->buffer_id == buffer_id) || external_surface_buffer_is_drawn(handle, buffer_id)
             || surface.pending_commits.first_matching([&](auto const& pending) { return pending.buffer_id == buffer_id; }).has_value())
             continue;
         if (buffer.image)
@@ -1575,7 +1712,7 @@ bool CompositorState::begin_staged_rasterization(WebContentClientId client, u64 
         };
     }
     // NB: A rasterization for WebContent is not a frame, so what it draws of an external surface is not presented.
-    auto current_external_surface = [this](u64 handle) { return external_surface_content(handle); };
+    auto current_external_surface = [this](u64 handle, Gfx::IntSize drawn_size) { return external_surface_content(handle, drawn_size); };
     rasterization->painter_resources.emplace(rasterization->target_surface->skia_backend_context(), rasterization->fonts, rasterization->raster_cache, &rasterization->image_frames, &*rasterization->canvas_surfaces, move(current_video_frame), move(current_external_surface));
     Compositing::RustFFI::CanvasAtStart whole_surface_as_it_is { .matrix = Gfx::FloatMatrix4x4::identity(), .clip_bounds = rasterization->target_surface->rect(), .allows_lcd_text = false };
     rasterization->painter = make<SkiaPainter>(*rasterization->target_surface, whole_surface_as_it_is, *rasterization->painter_resources, PainterOptions { .gain_map_headroom = 1.f });

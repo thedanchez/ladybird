@@ -17,6 +17,8 @@ endpoint ExternalSurfaceServer
     add_dmabuf_buffer(u64 surface_handle, u64 buffer_id, Gfx::LinuxDmaBufHandle dmabuf, bool has_alpha) =|
     remove_buffer(u64 surface_handle, u64 buffer_id) =|
     // The surface shows the buffer from now on, and the producer leaves its pixels alone until it is released.
-    // Without an explicit acquire fence, a dma-buf's implicit write fence is exported and waited on instead.
-    commit(u64 surface_handle, u64 buffer_id, u64 commit_id, Optional<IPC::File> acquire_fence) =|
+    // Without an explicit acquire fence, a dma-buf's implicit write fence is exported and waited on instead. The
+    // configure ID names the last configure() that the frame follows, or 0, and the size is what the frame is drawn
+    // for, in device pixels; an empty size means the buffer's own.
+    commit(u64 surface_handle, u64 buffer_id, u64 commit_id, Optional<IPC::File> acquire_fence, u64 configure_id, Gfx::IntSize size) =|
 }

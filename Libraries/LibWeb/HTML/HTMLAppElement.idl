@@ -1,0 +1,9 @@
+// An element that draws the external surface that a producer process commits frames of, named by its app-id
+// attribute. It exists only where experimental interfaces are exposed.
+[Exposed=Window]
+interface HTMLAppElement : HTMLElement {
+    // Asks the producer for frames of the size, in CSS pixels, ahead of a layout that draws the element at that size.
+    // Resolves with true once a frame of that size is current, so that the layout can show it without stretching
+    // anything, or with false once the timeout in milliseconds passes.
+    [CreatesPromise, ImplementedIn=Rust] Promise<boolean> configure(unsigned long width, unsigned long height, optional unsigned long timeout = 1000);
+};

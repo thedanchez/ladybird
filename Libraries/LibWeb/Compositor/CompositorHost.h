@@ -183,6 +183,11 @@ public:
     [[nodiscard]] bool add_video_sink(Compositing::VideoSinkHandle, NonnullRefPtr<Compositing::VideoFramePresentationPage>);
     void remove_video_sink(Compositing::VideoSinkHandle);
     void bring_video_sink_up_to_date(Compositing::VideoSinkHandle, Optional<MonotonicTime> deadline);
+    // Input and sizes for the producer of the external surface that an <app> element draws, see HTML/AppElement.h.
+    void external_surface_pointer_event(u64 surface_handle, u32 kind, Gfx::FloatPoint position, Gfx::FloatSize box_size, u32 button, u32 buttons, Gfx::FloatPoint wheel_delta);
+    void external_surface_key_event(u64 surface_handle, u32 key, bool pressed);
+    // Returns whether a compositor heard of the request, which it answers with external_surface_configured().
+    [[nodiscard]] bool configure_external_surface(u64 request_id, u64 surface_handle, Gfx::IntSize, u32 timeout_ms);
     Compositing::VideoFrameHold::ReleaseThroughCompositor video_frame_hold_releaser_for_current_connection() const;
     void invalidate_wheel_event_listener_state(Web::CompositorContextId, u64 generation);
     void invalidate_keyboard_scroll_state(Web::CompositorContextId, u64 generation);

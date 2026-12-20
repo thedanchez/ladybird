@@ -323,6 +323,27 @@ bool CompositorHost::add_video_sink(Compositing::VideoSinkHandle video_sink_hand
     return true;
 }
 
+void CompositorHost::external_surface_pointer_event(u64 surface_handle, u32 kind, Gfx::FloatPoint position, Gfx::FloatSize box_size, u32 button, u32 buttons, Gfx::FloatPoint wheel_delta)
+{
+    if (auto* connection = compositor_connection(); connection && connection->is_open())
+        connection->async_external_surface_pointer_event(surface_handle, kind, position, box_size, button, buttons, wheel_delta);
+}
+
+void CompositorHost::external_surface_key_event(u64 surface_handle, u32 key, bool pressed)
+{
+    if (auto* connection = compositor_connection(); connection && connection->is_open())
+        connection->async_external_surface_key_event(surface_handle, key, pressed);
+}
+
+bool CompositorHost::configure_external_surface(u64 request_id, u64 surface_handle, Gfx::IntSize size, u32 timeout_ms)
+{
+    auto* connection = compositor_connection();
+    if (!connection || !connection->is_open())
+        return false;
+    connection->async_configure_external_surface(request_id, surface_handle, size, timeout_ms);
+    return true;
+}
+
 void CompositorHost::remove_video_sink(Compositing::VideoSinkHandle video_sink_handle)
 {
     if (auto* connection = compositor_connection())

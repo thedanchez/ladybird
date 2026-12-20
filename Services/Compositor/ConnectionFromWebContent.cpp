@@ -32,6 +32,7 @@ void ConnectionFromWebContent::die()
 {
     auto protector = NonnullRefPtr { *this };
     drop_image_decoder();
+    m_compositor_state->forget_external_surface_configure_requests_of(*this);
     m_compositor_state->destroy_contexts_for_web_content_client(*this);
     if (m_on_death)
         m_on_death(*this);
@@ -326,6 +327,21 @@ Messages::CompositorWebContentServer::GetPlaceholderCanvasPixelsResponse Connect
 void ConnectionFromWebContent::did_paint_contexts_for_screenshot(u64 preparation_id)
 {
     m_compositor_state->did_paint_contexts_for_screenshot(*this, preparation_id);
+}
+
+void ConnectionFromWebContent::external_surface_pointer_event(u64 surface_handle, u32 kind, Gfx::FloatPoint position, Gfx::FloatSize box_size, u32 button, u32 buttons, Gfx::FloatPoint wheel_delta)
+{
+    m_compositor_state->forward_pointer_event_to_external_surface(surface_handle, kind, position, box_size, button, buttons, wheel_delta);
+}
+
+void ConnectionFromWebContent::external_surface_key_event(u64 surface_handle, u32 key, bool pressed)
+{
+    m_compositor_state->forward_key_event_to_external_surface(surface_handle, key, pressed);
+}
+
+void ConnectionFromWebContent::configure_external_surface(u64 request_id, u64 surface_handle, Gfx::IntSize size, u32 timeout_ms)
+{
+    m_compositor_state->configure_external_surface(*this, request_id, surface_handle, size, timeout_ms);
 }
 
 void ConnectionFromWebContent::prepare_remote_descendants_for_screenshot(Compositing::ScreenshotRequestId request_id, Web::CompositorContextId context_id)

@@ -142,7 +142,15 @@ public:
     [[nodiscard]] bool add_external_surface_buffer(ConnectionFromExternalSurfaceProducer&, u64 handle, u64 buffer_id, NonnullRefPtr<Gfx::Bitmap>);
     [[nodiscard]] ErrorOr<bool> add_external_surface_dmabuf(ConnectionFromExternalSurfaceProducer&, u64 handle, u64 buffer_id, Gfx::LinuxDmaBufHandle, bool has_alpha);
     [[nodiscard]] bool remove_external_surface_buffer(ConnectionFromExternalSurfaceProducer&, u64 handle, u64 buffer_id);
-    [[nodiscard]] ErrorOr<bool> commit_external_surface(ConnectionFromExternalSurfaceProducer&, u64 handle, u64 buffer_id, u64 commit_id, Optional<IPC::File>);
+    [[nodiscard]] ErrorOr<bool> commit_external_surface(ConnectionFromExternalSurfaceProducer&, u64 handle, u64 buffer_id, u64 commit_id, Optional<IPC::File>, u64 configure_id, Gfx::IntSize size);
+    // Input that a page left to an <app>, which goes to the producer of its surface, as configure() and pointer_event()
+    // in ExternalSurfaceClient.ipc have it.
+    void forward_pointer_event_to_external_surface(u64 handle, u32 kind, Gfx::FloatPoint position, Gfx::FloatSize box_size, u32 button, u32 buttons, Gfx::FloatPoint wheel_delta);
+    void forward_key_event_to_external_surface(u64 handle, u32 key, bool pressed);
+    // Asks the producer for frames of the size, and answers the client once a commit of that size is current, or when
+    // the timeout passes.
+    void configure_external_surface(ConnectionFromWebContent&, u64 request_id, u64 handle, Gfx::IntSize, u32 timeout_ms);
+    void forget_external_surface_configure_requests_of(ConnectionFromWebContent&);
 
 private:
     CompositorState(RefPtr<Gfx::SkiaBackendContext>, bool scrollbars_always_shown);
@@ -342,6 +350,15 @@ private:
         u64 commit_id { 0 };
         Optional<IPC::File> fence;
         RefPtr<Core::Notifier> notifier;
+        u64 configure_id { 0 };
+        Gfx::IntSize size;
+    };
+    // A commit that a surface can show: its buffer, the size it is drawn for, and its generation and ID.
+    struct ExternalSurfaceShownCommit {
+        u64 buffer_id { 0 };
+        Gfx::IntSize size;
+        u64 generation { 0 };
+        u64 commit_id { 0 };
     };
     struct ExternalSurface {
         ConnectionFromExternalSurfaceProducer* producer { nullptr };
@@ -352,8 +369,23 @@ private:
         // of its own.
         u64 generation { 0 };
         u64 commit_id { 0 };
+        // The size the current commit is drawn for.
+        Gfx::IntSize current_size;
+        // The last commit of another size than the current one. A page that still draws the surface at that size, as
+        // during a resize that it waits on with configure_external_surface(), shows it rather than a stretched frame.
+        Optional<ExternalSurfaceShownCommit> held;
         // The generation of the last commit that the producer heard was presented.
         u64 presented_generation { 0 };
+        // The size the producer was last asked for, and the ID of that configure.
+        Gfx::IntSize configured_size;
+        u64 last_configure_id { 0 };
+    };
+    struct ExternalSurfaceConfigureRequest {
+        ConnectionFromWebContent* client { nullptr };
+        u64 request_id { 0 };
+        u64 handle { 0 };
+        Gfx::IntSize size;
+        RefPtr<Core::Timer> timer;
     };
     // A buffer of an external surface that a frame drew, for the commit that it drew it for.
     struct ExternalSurfaceDraw {
@@ -366,9 +398,17 @@ private:
     };
     ExternalSurface* external_surface_of(ConnectionFromExternalSurfaceProducer&, u64 handle);
     void remove_external_surface(u64 handle);
-    Optional<ExternalSurfaceContent> external_surface_content(u64 handle) const;
+    // The commit that a page drawing the surface at the size shows: the current one, or else the held one if that one
+    // is of the size.
+    Optional<ExternalSurfaceShownCommit> external_surface_commit_shown_at(u64 handle, Gfx::IntSize drawn_size) const;
+    Optional<ExternalSurfaceContent> external_surface_content(u64 handle, Gfx::IntSize drawn_size);
     // The content that a painting of a frame draws, which the frame that is submitted next is the one to present.
-    Optional<ExternalSurfaceContent> external_surface_content_for_frame(u64 handle);
+    Optional<ExternalSurfaceContent> external_surface_content_for_frame(u64 handle, Gfx::IntSize drawn_size);
+    // A page draws the surface at the size: the producer is asked for frames of it if that is new.
+    void note_external_surface_drawn_size(u64 handle, Gfx::IntSize);
+    void send_external_surface_configure(u64 handle, ExternalSurface&, Gfx::IntSize);
+    void answer_external_surface_configure_requests(u64 handle);
+    void answer_external_surface_configure_request(u64 request_id, ConnectionFromWebContent*, bool matched);
     u64 external_surface_generation(u64 handle) const;
     void external_surface_draws_finished(u64 gpu_work_token);
     bool external_surface_buffer_is_drawn(u64 handle, u64 buffer_id) const;
@@ -376,6 +416,9 @@ private:
     void apply_ready_external_surface_commits(u64 handle);
     HashMap<u64, ExternalSurface> m_external_surfaces;
     u64 m_next_external_surface_generation { 1 };
+    // The size each surface is drawn at, by handle, also before a producer creates it.
+    HashMap<u64, Gfx::IntSize> m_external_surface_drawn_sizes;
+    Vector<ExternalSurfaceConfigureRequest> m_external_surface_configure_requests;
     // What paintings drew since a frame was last submitted, by surface, and what each submitted frame drew, by the
     // token of its GPU work, until that work is done.
     HashMap<u64, ExternalSurfaceDraw> m_external_surfaces_drawn_since_submit;

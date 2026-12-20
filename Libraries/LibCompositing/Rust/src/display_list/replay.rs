@@ -107,8 +107,9 @@ pub enum ImageSource {
     },
     /// A surface that holds the frame of another context.
     Surface(*mut c_void),
-    /// The buffer that a producer process last committed to an external surface.
-    ExternalSurface(ExternalSurfaceHandle),
+    /// The buffer that a producer process last committed to an external surface, for a draw of the size in device
+    /// pixels, which picks the commit made for that size where the surface has one.
+    ExternalSurface(ExternalSurfaceHandle, IntSize),
 }
 
 pub struct Paint<'a, Raster> {
@@ -1674,7 +1675,13 @@ fn play_record_resolving_frame_state<'t, Painter: ReplayPainter + ?Sized>(
                 scaling_mode: command.scaling_mode,
                 ..Default::default()
             };
-            let source = ImageSource::ExternalSurface(command.surface_handle);
+            let source = ImageSource::ExternalSurface(
+                command.surface_handle,
+                IntSize {
+                    width: command.dst_rect.width,
+                    height: command.dst_rect.height,
+                },
+            );
             canvas
                 .painter
                 .with_image(&source, &mut |painter, image| painter.draw_image(image, &draw));
