@@ -6,6 +6,7 @@
 
 #include <AK/ByteString.h>
 #include <AK/HashTable.h>
+#include <AK/NumericLimits.h>
 #include <Compositor/CompositorState.h>
 #include <Compositor/ConnectionFromExternalSurfaceProducer.h>
 #include <Compositor/ExternalSurfaceClientEndpoint.h>
@@ -280,4 +281,48 @@ TEST_CASE(a_commit_past_the_limit_of_those_waiting_on_fences_ends_its_surface)
     EXPECT(session.server->is_open());
     close(pipe_fds[0]);
     close(pipe_fds[1]);
+}
+
+TEST_CASE(sizes_are_positive_and_no_longer_than_the_limit)
+{
+    EXPECT(Compositor::is_valid_external_surface_size({ 1, 1 }));
+    EXPECT(Compositor::is_valid_external_surface_size({ 16384, 16384 }));
+    EXPECT(!Compositor::is_valid_external_surface_size({ 0, 0 }));
+    EXPECT(!Compositor::is_valid_external_surface_size({ -1, 10 }));
+    EXPECT(!Compositor::is_valid_external_surface_size({ 10, 16385 }));
+    EXPECT(!Compositor::is_valid_external_surface_size({ NumericLimits<int>::max(), 1 }));
+}
+
+TEST_CASE(a_crop_lies_in_its_buffer)
+{
+    Gfx::IntSize buffer { 100, 50 };
+    EXPECT(Compositor::external_surface_crop_lies_in({ 0, 0, 100, 50 }, buffer));
+    EXPECT(Compositor::external_surface_crop_lies_in({ 10, 5, 90, 45 }, buffer));
+    EXPECT(!Compositor::external_surface_crop_lies_in({ 11, 5, 90, 45 }, buffer));
+    EXPECT(!Compositor::external_surface_crop_lies_in({ -1, 0, 10, 10 }, buffer));
+    EXPECT(!Compositor::external_surface_crop_lies_in({ 0, 0, 0, 10 }, buffer));
+    EXPECT(!Compositor::external_surface_crop_lies_in({ 0, 0, -5, 10 }, buffer));
+    // x + width would overflow.
+    EXPECT(!Compositor::external_surface_crop_lies_in({ NumericLimits<int>::max(), 0, NumericLimits<int>::max(), 10 }, buffer));
+    EXPECT(!Compositor::external_surface_crop_lies_in({ 1, 0, NumericLimits<int>::max(), 10 }, buffer));
+}
+
+TEST_CASE(a_buffer_or_drawn_size_that_is_no_size_ends_its_surface)
+{
+    ProducerSession session;
+    auto huge = session.create_surface("huge"sv);
+    auto negative = session.create_surface("negative"sv);
+    auto cropped = session.create_surface("cropped"sv);
+    session.add_buffer(huge, 1, { 16385, 1 }, 16385 * 4);
+    session.add_buffer(negative, 1, { 4, 4 }, 16);
+    session.add_buffer(cropped, 1, { 4, 4 }, 16);
+    session.producer->async_commit(negative, 1, 1, {}, 0, { -4, 4 }, {});
+    // A crop outside the buffer is refused, and the whole buffer shown.
+    session.producer->async_commit(cropped, 1, 1, {}, 0, {}, { 2, 2, NumericLimits<int>::max(), 2 });
+    session.settle();
+    EXPECT(session.producer->lost.contains(huge));
+    EXPECT(session.producer->lost.contains(negative));
+    EXPECT(!session.producer->lost.contains(cropped));
+    EXPECT(session.state->has_external_surface(*session.server, cropped));
+    EXPECT(session.server->is_open());
 }

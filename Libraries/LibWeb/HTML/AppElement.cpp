@@ -94,7 +94,11 @@ bool web_html_app_element_configure(Web::HTML::HTMLAppElement* element, u64 requ
     auto* compositor_host = Web::HTML::compositor_host_of(element->document().page());
     if (!handle || !compositor_host)
         return false;
-    // NB: The compositor draws the surface, and matches commits, in device pixels.
+    // NB: The compositor draws the surface, and matches commits, in device pixels, and takes no side longer than 16384;
+    //     a longer one in CSS pixels is not asked for, and the compositor refuses one that scaling makes too long.
+    static constexpr u32 maximum_side = 16384;
+    width = min(width, maximum_side);
+    height = min(height, maximum_side);
     auto scale = element->document().page().client().device_pixels_per_css_pixel();
     Gfx::IntSize size { static_cast<int>(AK::round(width * scale)), static_cast<int>(AK::round(height * scale)) };
     return compositor_host->configure_external_surface(request_id, handle, size, timeout_ms);

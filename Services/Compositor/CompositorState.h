@@ -48,6 +48,13 @@ AK_TYPEDEF_DISTINCT_ORDERED_ID(u64, PresentationId);
 // app ID, which is never 0.
 u64 external_surface_handle_for_app_id(StringView app_id);
 
+// The longest side, in device pixels, of an external surface's buffer, of its crop, and of a size it is drawn at or asked
+// for. A size has positive sides no longer than this.
+static constexpr int maximum_external_surface_side = 16384;
+bool is_valid_external_surface_size(Gfx::IntSize);
+// Whether the crop is a part of a buffer of the size: positive sides, and every pixel in the buffer.
+bool external_surface_crop_lies_in(Gfx::IntRect crop, Gfx::IntSize buffer_size);
+
 class CompositorState final : public RefCounted<CompositorState> {
 public:
     static NonnullRefPtr<CompositorState> create(RefPtr<Gfx::SkiaBackendContext>, bool scrollbars_always_shown = false);

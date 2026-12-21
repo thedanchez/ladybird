@@ -57,6 +57,19 @@ static i64 now_nanoseconds()
     return MonotonicTime::now().nanoseconds();
 }
 
+bool is_valid_external_surface_size(Gfx::IntSize size)
+{
+    return size.width() > 0 && size.height() > 0 && size.width() <= maximum_external_surface_side && size.height() <= maximum_external_surface_side;
+}
+
+bool external_surface_crop_lies_in(Gfx::IntRect crop, Gfx::IntSize buffer_size)
+{
+    // NB: With positive sides no longer than the limit, nothing here overflows.
+    if (!is_valid_external_surface_size(crop.size()) || !is_valid_external_surface_size(buffer_size))
+        return false;
+    return crop.x() >= 0 && crop.y() >= 0 && crop.x() <= buffer_size.width() - crop.width() && crop.y() <= buffer_size.height() - crop.height();
+}
+
 u64 external_surface_handle_for_app_id(StringView app_id)
 {
     u64 hash = 0xcbf29ce484222325;
@@ -846,11 +859,20 @@ ErrorOr<bool> CompositorState::commit_external_surface(ConnectionFromExternalSur
     auto buffer = surface->buffers.find(buffer_id);
     if (buffer == surface->buffers.end())
         return false;
+    auto buffer_size = buffer->value.bitmap ? buffer->value.bitmap->size() : buffer->value.dmabuf->size;
+    // NB: An empty size, all zero, is the buffer's own; any other must be a size.
+    if (size != Gfx::IntSize {} && !is_valid_external_surface_size(size))
+        return Error::from_string_literal("The size the frame is drawn for is not a size");
+    // NB: An empty crop, all zero, is the whole buffer, and so is a crop that does not lie in the buffer.
+    if (crop != Gfx::IntRect {} && !external_surface_crop_lies_in(crop, buffer_size)) {
+        dbgln("Compositor: Showing the whole buffer of an external surface, as its crop does not lie in it");
+        crop = {};
+    }
     buffer->value.is_held = true;
     auto fence = TRY(external_surface_acquire_fence(buffer->value.dmabuf, move(acquire_fence)));
     // NB: Commits become current in order, each once the GPU work that wrote its buffer is done.
     if (size.is_empty())
-        size = buffer->value.bitmap ? buffer->value.bitmap->size() : buffer->value.dmabuf->size;
+        size = buffer_size;
     PendingExternalSurfaceCommit pending { .buffer_id = buffer_id, .commit_id = commit_id, .fence = move(fence), .notifier = {}, .configure_id = configure_id, .size = size, .crop = crop };
     if (pending.fence.has_value() && !external_surface_fence_is_signaled(pending.fence->fd())) {
         pending.notifier = Core::Notifier::construct(pending.fence->fd(), Core::Notifier::Type::Read);
@@ -949,7 +971,8 @@ Optional<ExternalSurfaceContent> CompositorState::external_surface_content_for_f
 
 void CompositorState::note_external_surface_drawn_size(u64 handle, Gfx::IntSize size)
 {
-    if (size.is_empty())
+    // NB: A producer is asked only for sizes it can make buffers of.
+    if (!is_valid_external_surface_size(size))
         return;
     auto& drawn_size = m_external_surface_drawn_sizes.ensure(handle);
     if (drawn_size == size)
@@ -986,6 +1009,10 @@ void CompositorState::forward_key_event_to_external_surface(u64 handle, u32 key,
 
 void CompositorState::configure_external_surface(ConnectionFromWebContent& client, u64 request_id, u64 handle, Gfx::IntSize size, u32 timeout_ms)
 {
+    if (!is_valid_external_surface_size(size)) {
+        client.async_external_surface_configured(request_id, false);
+        return;
+    }
     auto surface = m_external_surfaces.find(handle);
     if (surface != m_external_surfaces.end() && surface->value.current_buffer_id.has_value() && surface->value.current_size == size) {
         client.async_external_surface_configured(request_id, true);
