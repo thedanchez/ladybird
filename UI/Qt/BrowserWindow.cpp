@@ -565,6 +565,14 @@ BrowserWindow::BrowserWindow(Vector<URL::URL> const& initial_urls, IsPopupWindow
     if (m_current_tab)
         focus_widget_for_tab(*m_current_tab).setFocus();
 
+    // A kiosk window shows the page and nothing of the browser around it, full screen from the start.
+    if (Application::browser_options().kiosk) {
+        m_tabs_container->set_tab_bar_visible(false);
+        update_menu_bar_visibility();
+        setWindowState(windowState() | Qt::WindowFullScreen);
+        m_tabs_container->update_bookmarks_bar_visibility();
+    }
+
     if (Application::the().devtools_port().has_value())
         on_devtools_enabled();
 }
@@ -1936,7 +1944,7 @@ void BrowserWindow::hide_temporary_menu_bar()
 
 void BrowserWindow::update_menu_bar_visibility()
 {
-    auto show_menu_bar = show_menu_bar_option_available() && !page_is_fullscreen()
+    auto show_menu_bar = show_menu_bar_option_available() && !page_is_fullscreen() && !Application::browser_options().kiosk
         && (Application::settings().appearance().show_menu_bar || m_menu_bar_temporarily_visible);
 
     // Update the controls first so the menu bar measures its corner widgets with the controls visible when shown.
@@ -2208,7 +2216,8 @@ void BrowserWindow::exit_fullscreen()
     if (!current_tab())
         return;
 
-    m_tabs_container->set_tab_bar_visible(true);
+    // NB: A kiosk window never shows the tabs and toolbar, so a page that leaves full screen does not bring them back.
+    m_tabs_container->set_tab_bar_visible(!Application::browser_options().kiosk);
     update_menu_bar_visibility();
 
     // A full-screen window is no longer maximized, so it has to ask to be maximized again. On macOS, the window is
