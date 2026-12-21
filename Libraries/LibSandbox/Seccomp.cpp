@@ -2631,6 +2631,16 @@ void SeccompPolicy::allow_binding_sockets()
     SECCOMP_APPEND_ALLOW_SYSCALL_IF_DEFINED(*this, bind);
 }
 
+void SeccompPolicy::allow_accepting_connections()
+{
+#ifdef __NR_accept
+    SECCOMP_APPEND_ALLOW_SYSCALL(*this, accept);
+#endif
+#ifdef __NR_accept4
+    SECCOMP_APPEND_ALLOW_SYSCALL(*this, accept4);
+#endif
+}
+
 // ICE only exchanges UDP datagrams, so unlike allow_network() this leaves out streams. Its mDNS responder shares the
 // mDNS port with the system's and joins the mDNS multicast group.
 void SeccompPolicy::allow_datagram_network()

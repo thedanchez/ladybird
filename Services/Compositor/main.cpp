@@ -31,19 +31,18 @@
 #include <LibPlatformFeatures/ProcessFeatures.h>
 
 // Producers of external surfaces find the Compositor at the endpoint that the environment names, if it names one.
-static OwnPtr<Compositor::ExternalSurfaceProducerListener> listen_for_external_surface_producers([[maybe_unused]] bool disable_sandbox)
+static OwnPtr<Compositor::ExternalSurfaceProducerListener> listen_for_external_surface_producers()
 {
     auto endpoint = Core::Environment::get(Compositor::ExternalSurfaceProducerListener::endpoint_environment_variable);
     if (!endpoint.has_value() || endpoint->is_empty())
         return {};
 #if defined(AK_OS_LINUX)
-    // NB: The seccomp policy of the Compositor does not let it accept connections.
-    if (!disable_sandbox) {
-        warnln("Compositor: Not listening for external surface producers at {} without --disable-sandbox", *endpoint);
-        return {};
-    }
-#endif
+    // NB: Only binding the socket's path needs the file system, which the sandbox closes off before the event loop
+    //     that takes connections is up.
+    auto listener = Compositor::ExternalSurfaceProducerListener::bind(*endpoint);
+#else
     auto listener = Compositor::ExternalSurfaceProducerListener::listen(*endpoint);
+#endif
     if (listener.is_error()) {
         warnln("Compositor: Not listening for external surface producers at {}: {}", *endpoint, listener.error());
         return {};
@@ -151,6 +150,7 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
         Compositor::set_font_rasterizer(Compositor::FontRasterizer::FreeType);
 
 #if defined(AK_OS_LINUX)
+    auto external_surface_producer_listener = listen_for_external_surface_producers();
     // NB: The GPU driver starts threads, and Landlock does not confine a thread that already runs. Seccomp covers every
     //     thread, so the rest of the sandbox can wait until the driver is done with the syscalls that only its setup uses.
     if (!disable_sandbox)
@@ -186,7 +186,16 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
     Core::CrashHandler::refresh_loaded_images();
 
     // The endpoint can only be set up before the sandbox is in place, and stays for as long as the process runs.
-    auto external_surface_producer_listener = listen_for_external_surface_producers(disable_sandbox);
+#if defined(AK_OS_LINUX)
+    if (external_surface_producer_listener) {
+        if (auto started = external_surface_producer_listener->start(); started.is_error()) {
+            warnln("Compositor: Not listening for external surface producers: {}", started.error());
+            external_surface_producer_listener.clear();
+        }
+    }
+#else
+    auto external_surface_producer_listener = listen_for_external_surface_producers();
+#endif
 
     if (!disable_sandbox)
         TRY(Compositor::apply_sandbox(mach_server_name, cache_path, resource_root));

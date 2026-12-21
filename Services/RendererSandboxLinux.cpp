@@ -5,6 +5,7 @@
  */
 
 #include <AK/LexicalPath.h>
+#include <LibCore/Environment.h>
 #include <LibCore/System.h>
 #include <LibSandbox/Sandbox.h>
 #include <LibSandbox/Seccomp.h>
@@ -30,6 +31,10 @@ ErrorOr<void> apply_sandbox(StringView)
     TRY(Sandbox::add_path_if_exists(paths, LexicalPath::join(build_root, "lib"sv).string(), Sandbox::PathRule::Access::ReadOnly));
     TRY(Sandbox::add_loaded_library_directories(paths, build_root));
     TRY(Sandbox::add_path_if_exists(paths, "/proc/self"sv, Sandbox::PathRule::Access::ReadOnly));
+    // domicile://shell/ is served from the shell staged in LADYBIRD_DOMICILE_ROOT (LibFetch/Loader/LocalResources), a
+    // symlink to the newest staging beside the others in a directory of their own, which is all this process reads.
+    if (auto root = Core::Environment::get("LADYBIRD_DOMICILE_ROOT"sv); root.has_value() && !root->is_empty())
+        TRY(Sandbox::add_path_if_exists(paths, LexicalPath::dirname(*root), Sandbox::PathRule::Access::ReadOnly));
 
     TRY(Sandbox::restrict_filesystem(paths.span()));
 

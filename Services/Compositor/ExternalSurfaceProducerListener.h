@@ -17,6 +17,7 @@
 #include <AK/StringView.h>
 #include <AK/kmalloc.h>
 #include <LibCore/Forward.h>
+#include <LibCore/Handle.h>
 #include <LibIPC/Forward.h>
 #include <sys/types.h>
 
@@ -46,6 +47,12 @@ public:
     // Sets the endpoint up, which has to happen before the sandbox is in place. The producers that connect are handed
     // over on the event loop of the calling thread.
     static ErrorOr<NonnullOwnPtr<ExternalSurfaceProducerListener>> listen(ByteString endpoint);
+#if !defined(AK_OS_MACOS) && !defined(AK_OS_WINDOWS)
+    // listen() in two steps: binding the socket's path, which has to happen before the sandbox confines the file
+    // system, and taking connections, on the event loop of the thread that calls start().
+    static ErrorOr<NonnullOwnPtr<ExternalSurfaceProducerListener>> bind(ByteString endpoint);
+    ErrorOr<void> start();
+#endif
     ~ExternalSurfaceProducerListener();
 
     Function<void(NonnullOwnPtr<IPC::Transport>)> on_producer;
@@ -66,6 +73,7 @@ private:
     OwnPtr<IPC::MachBootstrapListener> m_bootstrap_listener;
 #elif !defined(AK_OS_WINDOWS)
     RefPtr<Core::LocalServer> m_server;
+    Optional<Core::SocketHandle> m_bound_socket;
     Optional<pid_t> m_producer_pid;
     bool m_admitted { false };
     ByteString m_endpoint;

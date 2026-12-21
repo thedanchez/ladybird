@@ -5,7 +5,9 @@
  */
 
 #include <AK/String.h>
+#include <Compositor/ExternalSurfaceProducerListener.h>
 #include <Compositor/Sandbox.h>
+#include <LibCore/Environment.h>
 #include <Compositor/SandboxPolicy.h>
 #include <LibSandbox/Sandbox.h>
 #include <LibSandbox/Seccomp.h>
@@ -46,6 +48,10 @@ ErrorOr<void> apply_sandbox(StringView, StringView, StringView)
     policy.allow_file_descriptor_operations();
     policy.allow_ipc();
     policy.allow_socket_pairs();
+    // The one producer of external surfaces connects to a socket the Compositor listens on, if the environment names
+    // one (ExternalSurfaceProducerListener).
+    if (auto endpoint = Core::Environment::get(ExternalSurfaceProducerListener::endpoint_environment_variable); endpoint.has_value() && !endpoint->is_empty())
+        policy.allow_accepting_connections();
     policy.allow_gpu_device_operations();
     policy.allow_common_runtime();
     policy.allow_executable_memory_mappings();

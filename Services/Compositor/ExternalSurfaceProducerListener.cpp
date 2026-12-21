@@ -14,6 +14,7 @@
 #    include <LibCore/Environment.h>
 #    include <LibCore/LocalServer.h>
 #    include <LibCore/Socket.h>
+#    include <LibCore/SocketAddress.h>
 #    include <LibCore/System.h>
 #    include <errno.h>
 #    include <sys/socket.h>
@@ -164,6 +165,18 @@ ErrorOr<NonnullOwnPtr<ExternalSurfaceProducerListener>> ExternalSurfaceProducerL
     };
     return listener;
 #elif !defined(AK_OS_WINDOWS)
+    auto listener = TRY(bind(move(endpoint)));
+    TRY(listener->start());
+    return listener;
+#else
+    (void)endpoint;
+    return Error::from_string_literal("External surface producers cannot connect on this platform");
+#endif
+}
+
+#if !defined(AK_OS_MACOS) && !defined(AK_OS_WINDOWS)
+ErrorOr<NonnullOwnPtr<ExternalSurfaceProducerListener>> ExternalSurfaceProducerListener::bind(ByteString endpoint)
+{
     auto listener = adopt_own(*new ExternalSurfaceProducerListener);
     // A socket that an earlier Compositor left behind would keep this one from binding to the path.
     if (auto status = Core::System::stat(endpoint); !status.is_error() && S_ISSOCK(status.value().st_mode))
@@ -174,9 +187,14 @@ ErrorOr<NonnullOwnPtr<ExternalSurfaceProducerListener>> ExternalSurfaceProducerL
             return Error::from_string_literal("The producer's pid is malformed");
         listener->m_producer_pid = *value;
     }
-    listener->m_server = Core::LocalServer::construct();
-    if (!listener->m_server->listen(endpoint))
-        return Error::from_string_literal("Could not listen on the socket");
+    auto address = Core::SocketAddress::local(endpoint).to_sockaddr_un();
+    if (!address.has_value())
+        return Error::from_string_literal("The socket's path is too long");
+    auto socket = TRY(Core::System::socket(AF_LOCAL, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0));
+    TRY(Core::System::fchmod(socket.fd(), 0600));
+    TRY(Core::System::bind(socket.fd(), reinterpret_cast<sockaddr const*>(&address.value()), sizeof(address.value())));
+    TRY(Core::System::listen(socket.fd(), 5));
+    listener->m_bound_socket = move(socket);
     auto status = TRY(Core::System::stat(endpoint));
     listener->m_endpoint = endpoint;
     listener->m_socket_device = status.st_dev;
@@ -184,15 +202,20 @@ ErrorOr<NonnullOwnPtr<ExternalSurfaceProducerListener>> ExternalSurfaceProducerL
 #    if defined(AK_OS_LINUX)
     remove_socket_on_termination(endpoint, status);
 #    endif
-    listener->m_server->on_accept = [&self = *listener](NonnullOwnPtr<Core::LocalSocket> socket) {
-        self.admit(move(socket));
-    };
     return listener;
-#else
-    (void)endpoint;
-    return Error::from_string_literal("External surface producers cannot connect on this platform");
-#endif
 }
+
+ErrorOr<void> ExternalSurfaceProducerListener::start()
+{
+    VERIFY(m_bound_socket.has_value());
+    m_server = Core::LocalServer::construct();
+    TRY(m_server->take_over_socket(m_bound_socket.release_value()));
+    m_server->on_accept = [this](NonnullOwnPtr<Core::LocalSocket> socket) {
+        admit(move(socket));
+    };
+    return {};
+}
+#endif
 
 void ExternalSurfaceProducerListener::accept(NonnullOwnPtr<IPC::Transport> transport)
 {

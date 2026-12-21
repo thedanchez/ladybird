@@ -35,6 +35,8 @@ public:
     void allow_network();
     void allow_datagram_network();
     void allow_binding_sockets();
+    // accept() on a socket that the process listens on, which it has to have bound before the sandbox was in place.
+    void allow_accepting_connections();
     void allow_memory_without_executable_mappings();
     void allow_executable_memory_mappings();
     void allow_writable_executable_memory_mappings();

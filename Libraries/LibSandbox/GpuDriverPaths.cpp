@@ -139,6 +139,9 @@ ErrorOr<void> add_gpu_driver_paths(Vector<PathRule>& paths)
     TRY(add_path_if_exists(paths, "/usr/share/drirc.d"sv, PathRule::Access::ReadOnly));
     TRY(add_path_if_exists(paths, "/usr/share/libdrm"sv, PathRule::Access::ReadOnly));
     TRY(add_path_if_exists(paths, "/usr/share/vulkan"sv, PathRule::Access::ReadOnly));
+    // NixOS keeps its drivers in /run/opengl-driver, and every library they load, read-only, in the Nix store.
+    TRY(add_path_if_exists(paths, "/run/opengl-driver"sv, PathRule::Access::ReadOnly));
+    TRY(add_path_if_exists(paths, "/nix/store"sv, PathRule::Access::ReadOnly));
     TRY(add_path_if_exists(paths, "/dev/dri"sv, PathRule::Access::ReadWrite));
     TRY(add_path_if_exists(paths, "/dev/udmabuf"sv, PathRule::Access::ReadWrite));
     TRY(add_path_if_exists(paths, "/sys"sv, PathRule::Access::ReadOnly));
