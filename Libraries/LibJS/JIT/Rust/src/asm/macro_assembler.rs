@@ -227,6 +227,9 @@ pub trait PortableMacroAssembler: Sized {
     fn mul32_imm(&mut self, dst: Gpr, lhs: Gpr, imm: u32);
     fn mul64(&mut self, dst: Gpr, lhs: Gpr, rhs: Gpr);
     fn neg32(&mut self, dst: Gpr, src: Gpr);
+    /// The number of leading zero bits of the low 32 bits of `src`, 32 for
+    /// zero.
+    fn count_leading_zeros32(&mut self, dst: Gpr, src: Gpr);
     fn shl32(&mut self, dst: Gpr, src: Gpr, amount: Gpr);
     fn shl32_imm(&mut self, dst: Gpr, src: Gpr, amount: u8);
     fn shl64(&mut self, dst: Gpr, src: Gpr, amount: Gpr);
@@ -238,6 +241,10 @@ pub trait PortableMacroAssembler: Sized {
     /// Arithmetic (signed) right shift.
     fn sar32(&mut self, dst: Gpr, src: Gpr, amount: Gpr);
     fn sar32_imm(&mut self, dst: Gpr, src: Gpr, amount: u8);
+    /// Reverses the order of the 4 low bytes of `src`, zero-extending.
+    fn byte_swap32(&mut self, dst: Gpr, src: Gpr);
+    /// Reverses the order of the 8 bytes of `src`.
+    fn byte_swap64(&mut self, dst: Gpr, src: Gpr);
 
     // Arithmetic that branches to `overflow` on signed overflow.
     fn branch_add32_overflow(&mut self, dst: Gpr, lhs: Gpr, rhs: Gpr, overflow: Label);
@@ -254,6 +261,13 @@ pub trait PortableMacroAssembler: Sized {
     /// at `limit` (unsigned).
     fn branch_if_stack_pointer_below(&mut self, limit: &Address, target: Label);
     fn branch64_imm(&mut self, condition: Condition, lhs: Gpr, imm: i64, target: Label);
+    /// Compares the high 16 bits of the value with an immediate for equality or
+    /// inequality. May clobber `temp`, which can be the value register.
+    fn branch_high16(&mut self, condition: Condition, value: Gpr, imm: u16, temp: Gpr, target: Label) {
+        assert!(matches!(condition, Condition::Equal | Condition::NotEqual));
+        self.shr64_imm(temp, value, 48);
+        self.branch32_imm(condition, temp, i32::from(imm), target);
+    }
     /// Compares `lhs` with `cell`, which the code holds where `finish()` lists it.
     fn branch64_cell(&mut self, condition: Condition, lhs: Gpr, cell: CellConstant, target: Label);
     /// Compares the 32-bit value at `address` with `imm`.
@@ -321,6 +335,12 @@ pub trait PortableMacroAssembler: Sized {
     fn move_gpr_to_double(&mut self, dst: Fpr, src: Gpr);
     /// Bit-casts a double register into a GPR.
     fn move_double_to_gpr(&mut self, dst: Gpr, src: Fpr);
+    /// Widens the float whose bits are the low 32 bits of `src` to a
+    /// double.
+    fn move_float_bits_to_double(&mut self, dst: Fpr, src: Gpr);
+    /// Rounds `src` to the nearest float, ties to even, and moves the bits of
+    /// that float into `dst`, zero-extending.
+    fn move_double_as_float_bits(&mut self, dst: Gpr, src: Fpr);
     fn add_double(&mut self, dst: Fpr, lhs: Fpr, rhs: Fpr);
     fn sub_double(&mut self, dst: Fpr, lhs: Fpr, rhs: Fpr);
     fn mul_double(&mut self, dst: Fpr, lhs: Fpr, rhs: Fpr);
@@ -334,6 +354,10 @@ pub trait PortableMacroAssembler: Sized {
     fn floor_double(&mut self, dst: Fpr, src: Fpr);
     /// The smallest integral double not below `src`.
     fn ceil_double(&mut self, dst: Fpr, src: Fpr);
+    /// The integral part of `src`: the integral double nearest it toward zero.
+    fn trunc_double(&mut self, dst: Fpr, src: Fpr);
+    /// `src` rounded to the nearest float, ties to even, as a double.
+    fn round_double_to_float(&mut self, dst: Fpr, src: Fpr);
     fn neg_double(&mut self, dst: Fpr, src: Fpr);
     fn abs_double(&mut self, dst: Fpr, src: Fpr);
     fn convert_int32_to_double(&mut self, dst: Fpr, src: Gpr);

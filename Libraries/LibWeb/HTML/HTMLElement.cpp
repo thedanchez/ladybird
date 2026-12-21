@@ -160,6 +160,11 @@ bool HTMLElement::is_focusable() const
         return meets_focusable_area_rendering_requirements();
 
     // https://html.spec.whatwg.org/multipage/interaction.html#focusable-area
+    // NB: A navigable container is a focusable area.
+    if (is<HTMLFrameElement>(*this) || is<HTMLIFrameElement>(*this) || is<HTMLObjectElement>(*this))
+        return meets_focusable_area_rendering_requirements();
+
+    // https://html.spec.whatwg.org/multipage/interaction.html#focusable-area
     if (is_html_area_element()) {
         // NB: Platform conventions decide whether an area element without a tabindex attribute is a focusable area.
         //     Like other engines, only area elements that create a hyperlink are considered focusable areas.

@@ -200,6 +200,7 @@ public:
     void alert_closed() { HubConnection::the().async_view_alert_closed(view_id()); }
     void confirm_closed(bool accepted) { HubConnection::the().async_view_confirm_closed(view_id(), accepted); }
     void prompt_closed(Optional<Utf16String> const& response) { HubConnection::the().async_view_prompt_closed(view_id(), response); }
+    void authentication_closed(u64 request_id, Optional<Utf16String> const& username, Utf16String const& password) { HubConnection::the().async_view_authentication_closed(view_id(), request_id, username, password); }
     void color_picker_update(Optional<Color> picked_color, Web::HTML::ColorPickerUpdateState state) { HubConnection::the().async_view_color_picker_update(view_id(), move(picked_color), move(state)); }
     void date_picker_closed(Optional<Utf16String> picked_value) { HubConnection::the().async_view_date_picker_closed(view_id(), move(picked_value)); }
     void file_picker_closed(Vector<Web::HTML::SelectedFile> selected_files) { HubConnection::the().async_view_file_picker_closed(view_id(), move(selected_files)); }
@@ -407,6 +408,7 @@ private:
     u64 m_next_input_id { 1 };
 
 public:
+    Function<void(u64, URL::URL)> on_single_word_host_resolved;
     decltype(Hub::View::on_load_start) on_load_start;
     decltype(Hub::View::on_load_finish) on_load_finish;
     Function<void()> on_load_from_user_input;
@@ -424,7 +426,7 @@ public:
     decltype(Hub::View::on_title_change) on_title_change;
     decltype(Hub::View::on_url_change) on_url_change;
     decltype(Hub::View::on_loading_state_change) on_loading_state_change;
-    decltype(Hub::View::on_top_level_navigation_commit) on_top_level_navigation_commit;
+    Function<void(bool commits_load)> on_top_level_navigation_commit;
     decltype(Hub::View::on_browser_history_traversal_complete) on_browser_history_traversal_complete;
     decltype(Hub::View::on_request_dictionary_lookup) on_request_dictionary_lookup;
     Function<void(Optional<Gfx::Bitmap const&>)> on_favicon_change;
@@ -438,6 +440,9 @@ public:
     decltype(Hub::View::on_request_confirm) on_request_confirm;
     decltype(Hub::View::on_request_prompt) on_request_prompt;
     decltype(Hub::View::on_request_set_prompt_text) on_request_set_prompt_text;
+    Function<void(u64 request_id, URL::URL const&, bool navigates_top_level_traversable)> on_request_authentication;
+    decltype(Hub::View::on_cancel_authentication_request) on_cancel_authentication_request;
+    decltype(Hub::View::on_page_cover_change) on_page_cover_change;
     decltype(Hub::View::on_before_browser_initiated_navigation) on_before_browser_initiated_navigation;
     Function<void(URL::URL const&, URL::Origin const&, String const& application_name, Function<void(bool)>)> on_request_external_url_confirmation;
     decltype(Hub::View::on_request_accept_dialog) on_request_accept_dialog;
@@ -458,7 +463,7 @@ public:
     decltype(Hub::View::on_request_color_picker) on_request_color_picker;
     decltype(Hub::View::on_request_date_picker) on_request_date_picker;
     decltype(Hub::View::on_request_permission) on_request_permission;
-    decltype(Hub::View::on_cancel_permission_prompt) on_cancel_permission_prompt;
+    Function<void(WebView::PermissionPromptRequest const&)> on_cancel_permission_prompt;
     decltype(Hub::View::on_request_paste_confirmation) on_request_paste_confirmation;
     decltype(Hub::View::on_cancel_paste_confirmation) on_cancel_paste_confirmation;
     decltype(Hub::View::on_request_passkey_choice) on_request_passkey_choice;

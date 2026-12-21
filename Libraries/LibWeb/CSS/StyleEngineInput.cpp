@@ -251,19 +251,12 @@ static void publish_element_replaced_content_input(DOM::Element& element, StyleE
         set_image_natural_size_input(style_engine, node, *image);
         return;
     }
-    if (auto const* embed = as_if<HTML::HTMLEmbedElement>(element)) {
-        if (embed->content_navigable())
-            set_natural_size_input(style_engine, node, embed->natural_size_of_content_document());
+    if (is<HTML::HTMLEmbedElement>(element) || is<HTML::HTMLObjectElement>(element)) {
+        // An embed or object representing its content navigable is sized from the SVG document it shows.
+        if (auto natural_size = as<HTML::NavigableContainer>(element).natural_size_of_shown_content_document(); natural_size.has_value())
+            set_natural_size_input(style_engine, node, *natural_size);
         else
-            set_image_natural_size_input(style_engine, node, *embed);
-        return;
-    }
-    if (auto const* object = as_if<HTML::HTMLObjectElement>(element)) {
-        // An object representing its content navigable is sized from the SVG document it shows.
-        if (object->represents_its_content_navigable())
-            set_natural_size_input(style_engine, node, object->natural_size_of_content_document());
-        else
-            set_image_natural_size_input(style_engine, node, *object);
+            set_image_natural_size_input(style_engine, node, element);
         return;
     }
     if (auto const* input = as_if<HTML::HTMLInputElement>(element)) {
@@ -734,7 +727,7 @@ static StyleEngineFFI::FfiNonAuthorSheetsKey non_author_style_sheets_key(DOM::Do
     style_scope.build_user_style_sheet_if_needed();
     return {
         .in_quirks_mode = document.in_quirks_mode(),
-        .needs_mathml_and_svg_user_agent_style_sheets = document.needs_mathml_and_svg_user_agent_style_sheets(),
+        .namespace_style_sheets = to_underlying(document.namespace_style_sheets()),
         .is_html_document = document.document_type() == DOM::Document::Type::HTML,
         .user_style_sheet = style_scope.user_style_sheet() ? style_scope.user_style_sheet()->native_sheet().identity() : 0,
         .injected_user_style_sheets_version = style_scope.injected_user_style_sheets_version(),

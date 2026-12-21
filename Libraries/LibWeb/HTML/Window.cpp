@@ -37,16 +37,12 @@
 #include <LibWeb/HTML/DedicatedWorkerGlobalScope.h>
 #include <LibWeb/HTML/DocumentState.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
-#include <LibWeb/HTML/HTMLEmbedElement.h>
 #include <LibWeb/HTML/HTMLFormElement.h>
 #include <LibWeb/HTML/HTMLImageElement.h>
-#include <LibWeb/HTML/HTMLObjectElement.h>
 #include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/HTML/LocalTraversableNavigable.h>
-#include <LibWeb/HTML/Location.h>
 #include <LibWeb/HTML/MessagePort.h>
 #include <LibWeb/HTML/Navigation.h>
-#include <LibWeb/HTML/Navigator.h>
 #include <LibWeb/HTML/PageTransitionEvent.h>
 #include <LibWeb/HTML/Parser/HTMLParser.h>
 #include <LibWeb/HTML/RemoteNavigable.h>
@@ -63,6 +59,7 @@
 #include <LibWeb/HighResolutionTime/TimeOrigin.h>
 #include <LibWeb/Internals/Internals.h>
 #include <LibWeb/Layout/Node.h>
+#include <LibWeb/MediaCapture/MediaDevices.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/Page/RenderingStats.h>
 #include <LibWeb/Painting/BoxViews.h>
@@ -224,8 +221,7 @@ void Window::visit_edges(GC::Cell::Visitor& visitor)
         visitor.visit(world);
         visitor.visit(event);
     }
-    visitor.visit(m_location);
-    visitor.visit(m_navigator);
+    visitor.visit(m_media_devices);
     visitor.visit(m_navigation);
     DOM::RustFFI::rust_html_trace_close_watcher_manager(&m_close_watcher_manager, reinterpret_cast<GCVisitor*>(&visitor));
 }
@@ -436,7 +432,7 @@ Page const& Window::page() const
 
 // https://www.w3.org/TR/mediaqueries-5/#media-descriptor-table
 // NB: libweb_rust answers each media feature, see Rust/src/css/media_features.rs.
-void Window::query_media_features(Span<CSS::Parser::ValueParserFFI::FfiMediaFeatureValue> values) const
+CSS::Parser::ValueParserFFI::MediaFeatureEnvironment Window::media_feature_environment() const
 {
     auto screen_area = page().client().screen_rect();
     auto web_exposed_screen_area = page().web_exposed_screen_area();
@@ -456,7 +452,7 @@ void Window::query_media_features(Span<CSS::Parser::ValueParserFFI::FfiMediaFeat
     else if (page().preferred_contrast() == CSS::PreferredContrast::More)
         preferred_contrast = CSS::Parser::ValueParserFFI::PREFERRED_CONTRAST_MORE;
 
-    CSS::Parser::ValueParserFFI::MediaFeatureEnvironment environment {
+    return {
         .inner_width = inner_width(),
         .inner_height = inner_height(),
         .screen_width = screen_area.width().value(),
@@ -470,7 +466,6 @@ void Window::query_media_features(Span<CSS::Parser::ValueParserFFI::FfiMediaFeat
         .device_pixel_ratio = device_pixel_ratio(),
         .scripting_is_enabled = associated_document().is_scripting_enabled(),
     };
-    CSS::Parser::ValueParserFFI::rust_css_query_media_features(&environment, values.data(), values.size());
 }
 
 // https://html.spec.whatwg.org/multipage/nav-history-apis.html#fire-a-page-transition-event
@@ -836,10 +831,8 @@ void Window::set_name(Utf16View name)
     if (navigable->target_name() == name)
         return;
     auto navigable_target_name = Utf16String::from_utf16(name);
-    auto active_session_history_entry = navigable->active_session_history_entry();
-    active_session_history_entry->document_state()->set_navigable_target_name(navigable_target_name);
-    navigable->page().client().page_did_update_session_history_entry_document_state_navigable_target_name(
-        navigable->id(), session_history_entry_identity(*active_session_history_entry), navigable_target_name);
+    navigable->active_session_history_entry()->document_state()->set_navigable_target_name(navigable_target_name);
+    navigable->page().client().page_did_set_navigable_target_name(navigable->id(), navigable->active_document()->id(), navigable_target_name);
 }
 
 // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-window-close
@@ -900,15 +893,6 @@ bool Window::closed() const
         return true;
 
     return false;
-}
-
-// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-location
-GC::Ref<Location> Window::location()
-{
-    // The Window object's location getter steps are to return this's Location object.
-    if (!m_location)
-        m_location = GC::Heap::the().allocate<Location>(*this);
-    return GC::Ref { *m_location };
 }
 
 // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-history
@@ -1058,13 +1042,12 @@ WebIDL::ExceptionOr<GC::Ptr<WindowProxy>> Window::open(Optional<Utf16String> con
     return window_open_steps(*url, *target, *features);
 }
 
-// https://html.spec.whatwg.org/multipage/system-state.html#dom-navigator
-GC::Ref<Navigator> Window::navigator()
+// https://w3c.github.io/mediacapture-main/#dom-navigator-mediadevices
+GC::Ref<MediaCapture::MediaDevices> Window::media_devices()
 {
-    // The navigator and clientInformation getter steps are to return this's associated Navigator.
-    if (!m_navigator)
-        m_navigator = Navigator::create(*this);
-    return GC::Ref { *m_navigator };
+    if (!m_media_devices)
+        m_media_devices = MediaCapture::MediaDevices::create(*this);
+    return *m_media_devices;
 }
 
 // https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#dom-print

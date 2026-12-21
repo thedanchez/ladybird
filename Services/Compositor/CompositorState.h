@@ -123,7 +123,7 @@ public:
         Compositing::CanvasId canvas_id;
         u64 secret { 0 };
     };
-    PlaceholderCanvasAllocation allocate_placeholder_canvas(ConnectionFromWebContent&);
+    PlaceholderCanvasAllocation allocate_placeholder_canvas(ConnectionFromWebContent&, Gfx::IntSize);
     void release_placeholder_canvas(ConnectionFromWebContent&, Compositing::CanvasId);
     void commit_placeholder_canvas(Compositing::CanvasId, u64 secret, RefPtr<Gfx::PaintingSurface> source_surface, Gfx::IntSize, bool origin_clean);
     struct PlaceholderCanvasPixels {
@@ -131,6 +131,13 @@ public:
         bool origin_clean { true };
     };
     PlaceholderCanvasPixels read_placeholder_canvas_pixels(ConnectionFromWebContent&, Compositing::CanvasId, Gfx::IntRect);
+    // The size of the frame that a capture of the client's placeholder reads, if it may read it. Its owner hears of
+    // the next frame committed to it, which the capture then follows.
+    Optional<Gfx::IntSize> begin_placeholder_canvas_capture(WebContentClientId, Compositing::CanvasId);
+    Optional<Gfx::IntSize> read_back_placeholder_canvas_for_capture(WebContentClientId, Compositing::CanvasId, Bytes pixels);
+    // The size of an image frame that the client registered, or none if it has not registered one under the id.
+    Optional<Gfx::IntSize> image_frame_size_for_capture(WebContentClientId, Compositing::ImageFrameResourceId) const;
+    Optional<Gfx::IntSize> read_image_frame_for_capture(WebContentClientId, Compositing::ImageFrameResourceId, Bytes pixels) const;
 
     // The surfaces whose pixels other processes produce, which display lists draw by the handles of their app IDs.
     // Answers the handle of the new surface, or 0 where the app ID has one already.
@@ -441,10 +448,13 @@ private:
         u64 secret { 0 };
         PresentableSurfacePool presented_surfaces;
         RefPtr<Gfx::PaintingSurface> surface;
-        Optional<Gfx::IntSize> size;
+        Gfx::IntSize size;
         bool origin_clean { true };
+        bool notify_owner_of_next_commit { true };
     };
     HashMap<Compositing::CanvasId, PlaceholderCanvas> m_placeholder_canvases;
+    PlaceholderCanvas* placeholder_canvas_of(WebContentClientId, Compositing::CanvasId);
+    RefPtr<Compositing::RegisteredImageFrame> registered_image_frame_of(WebContentClientId, Compositing::ImageFrameResourceId) const;
 
     // What the threads that prepare the messages of WebContent wake the event loop through, to have it resume the
     // connection a message was prepared for.

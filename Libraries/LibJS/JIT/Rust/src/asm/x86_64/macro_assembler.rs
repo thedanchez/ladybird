@@ -769,6 +769,22 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
         self.assembler.neg(W32, dst);
     }
 
+    fn count_leading_zeros32(&mut self, dst: Gpr, src: Gpr) {
+        // NB: Without lzcnt, the assembler counts with bsr.
+        self.assembler.bit_count(BitCount::Lzcnt, W32, dst, src);
+    }
+
+    fn byte_swap32(&mut self, dst: Gpr, src: Gpr) {
+        // NB: The 32-bit bswap zero-extends, like the 32-bit move.
+        self.mov_if_needed(W32, dst, src);
+        self.assembler.bswap(W32, dst);
+    }
+
+    fn byte_swap64(&mut self, dst: Gpr, src: Gpr) {
+        self.mov_if_needed(W64, dst, src);
+        self.assembler.bswap(W64, dst);
+    }
+
     fn shl32(&mut self, dst: Gpr, src: Gpr, amount: Gpr) {
         self.shift_register(ShiftOp::Shl, W32, dst, src, amount);
     }
@@ -1068,6 +1084,16 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
         self.assembler.movq_rx(dst, src);
     }
 
+    fn move_float_bits_to_double(&mut self, dst: Fpr, src: Gpr) {
+        self.assembler.movd_xr(dst, src);
+        self.assembler.cvtss2sd(dst, dst);
+    }
+
+    fn move_double_as_float_bits(&mut self, dst: Gpr, src: Fpr) {
+        self.assembler.cvtsd2ss(FP_SCRATCH, src);
+        self.assembler.movd_rx(dst, FP_SCRATCH);
+    }
+
     fn add_double(&mut self, dst: Fpr, lhs: Fpr, rhs: Fpr) {
         self.double_operation(Assembler::addsd, true, dst, lhs, rhs);
     }
@@ -1102,6 +1128,15 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
 
     fn ceil_double(&mut self, dst: Fpr, src: Fpr) {
         self.assembler.roundsd(dst, src, 0b1010);
+    }
+
+    fn trunc_double(&mut self, dst: Fpr, src: Fpr) {
+        self.assembler.roundsd(dst, src, 0b1011);
+    }
+
+    fn round_double_to_float(&mut self, dst: Fpr, src: Fpr) {
+        self.assembler.cvtsd2ss(dst, src);
+        self.assembler.cvtss2sd(dst, dst);
     }
 
     fn neg_double(&mut self, dst: Fpr, src: Fpr) {

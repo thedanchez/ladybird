@@ -11,6 +11,7 @@ use super::node_data::NodeSlotId;
 use super::{formatting_context, inline_formatting_context, used_values};
 use crate::css::css_pixels::CssPixelRect;
 use crate::css::style::fast_hash::FastSet as HashSet;
+use smallvec::SmallVec;
 
 // Finalized inline output shared by committed fragments, formatting-context caches and painting.
 // Glyph buffers move here from the line builder and own their fonts. No borrowed text or mutable
@@ -37,7 +38,7 @@ pub struct InlineContent {
 }
 
 // NB: Every block container with inline content keeps one of these, and most have no clamped or elided lines.
-const _: () = assert!(size_of::<InlineContent>() == 192);
+const _: () = assert!(size_of::<InlineContent>() == 152);
 
 #[derive(Clone, Default, PartialEq)]
 struct RareInlineContent {
@@ -61,12 +62,12 @@ impl RareInlineContent {
 }
 
 #[derive(Default)]
-pub struct GlyphInkOfLines(std::sync::OnceLock<Box<[CssPixelRect]>>);
+pub struct GlyphInkOfLines(std::sync::OnceLock<SmallVec<[CssPixelRect; 1]>>);
 
 impl GlyphInkOfLines {
     /// The bytes the ink holds on the heap, if it was found.
     pub(crate) fn heap_bytes(&self) -> usize {
-        self.0.get().map_or(0, |ink| size_of_val(&**ink))
+        self.0.get().map_or(0, crate::heap_size::small_vec_bytes)
     }
 }
 
@@ -87,7 +88,7 @@ impl PartialEq for GlyphInkOfLines {
 #[derive(Default)]
 pub struct TextFragmentIndex {
     fragments: std::sync::OnceLock<InlineBoxIndex>,
-    fragmentless_break_lines: std::sync::OnceLock<Box<InlineBoxIndex>>,
+    fragmentless_break_lines: std::sync::OnceLock<InlineBoxIndex>,
 }
 
 impl TextFragmentIndex {
@@ -97,7 +98,7 @@ impl TextFragmentIndex {
             + self
                 .fragmentless_break_lines
                 .get()
-                .map_or(0, |index| size_of::<InlineBoxIndex>() + index.heap_bytes())
+                .map_or(0, InlineBoxIndex::heap_bytes)
     }
 }
 
@@ -116,18 +117,34 @@ impl PartialEq for TextFragmentIndex {
 
 /// The indices of each inline box's pieces in its line root's content, in line order, which painting and geometry
 /// queries look up by box.
+///
+/// OPTIMIZATION: Every line root carries one or two of these, and most index nothing, as most line roots hold no inline
+///               box, so an index is a single pointer, and an empty one holds no allocation.
 #[derive(Clone, Default, PartialEq)]
-pub struct InlineBoxIndex {
+pub struct InlineBoxIndex(Option<Box<InlineBoxIndexParts>>);
+
+#[derive(Clone, PartialEq)]
+struct InlineBoxIndexParts {
     /// Sorted by box.
-    // NB: Boxed slices, as the index never changes once built and every line root carries one or two of these.
+    // NB: Boxed slices, as the index never changes once built.
     boxes: Box<[InlineBoxPieces]>,
     piece_indices: Box<[u32]>,
 }
 
+const _: () = assert!(size_of::<InlineBoxIndex>() == 8);
+
 impl InlineBoxIndex {
     /// The bytes the index holds on the heap.
     pub(crate) fn heap_bytes(&self) -> usize {
-        size_of_val(&*self.boxes) + size_of_val(&*self.piece_indices)
+        self.0.as_deref().map_or(0, |parts| {
+            size_of::<InlineBoxIndexParts>() + size_of_val(&*parts.boxes) + size_of_val(&*parts.piece_indices)
+        })
+    }
+
+    fn boxes_and_piece_indices(&self) -> (&[InlineBoxPieces], &[u32]) {
+        self.0
+            .as_deref()
+            .map_or((&[], &[]), |parts| (&parts.boxes, &parts.piece_indices))
     }
 }
 
@@ -167,30 +184,35 @@ impl InlineBoxIndex {
             }
             piece_indices.push(piece_index);
         }
+        if boxes.is_empty() {
+            return Self::default();
+        }
         // OPTIMIZATION: The index lives as long as the content it indexes, so it doesn't keep the room it grew into.
         //               The indices were reserved exactly, so only the boxes may reallocate here.
-        Self {
+        Self(Some(Box::new(InlineBoxIndexParts {
             boxes: boxes.into_boxed_slice(),
             piece_indices: piece_indices.into_boxed_slice(),
-        }
+        })))
     }
 
     /// The indices of the pieces of `node`, in line order.
     pub(crate) fn piece_indices_of(&self, node: NodeSlotId) -> &[u32] {
-        self.boxes
+        let (boxes, piece_indices) = self.boxes_and_piece_indices();
+        boxes
             .binary_search_by_key(&inline_box_order(node), |pieces| inline_box_order(pieces.node))
             .map_or(&[], |position| {
-                let pieces = self.boxes[position];
-                &self.piece_indices[pieces.first as usize..(pieces.first + pieces.count) as usize]
+                let pieces = boxes[position];
+                &piece_indices[pieces.first as usize..(pieces.first + pieces.count) as usize]
             })
     }
 
     /// Each inline box with pieces, with the indices of its pieces in line order.
     pub(crate) fn boxes(&self) -> impl Iterator<Item = (NodeSlotId, &[u32])> {
-        self.boxes.iter().map(|pieces| {
+        let (boxes, piece_indices) = self.boxes_and_piece_indices();
+        boxes.iter().map(move |pieces| {
             (
                 pieces.node,
-                &self.piece_indices[pieces.first as usize..(pieces.first + pieces.count) as usize],
+                &piece_indices[pieces.first as usize..(pieces.first + pieces.count) as usize],
             )
         })
     }
@@ -304,6 +326,21 @@ impl GlyphRunRecord {
     pub fn cluster_geometry(&self) -> &ClusterGeometry {
         self.cluster_geometry
             .get_or_init(|| Box::new(ClusterGeometry::of(self)))
+    }
+
+    /// Whether the cluster that ends at the code unit `offset` runs right to left, as the run's geometry tells, without
+    /// building the geometry where no query built it yet.
+    pub fn is_rtl_before(&self, offset: usize) -> bool {
+        if let Some(geometry) = self.cluster_geometry.get() {
+            return geometry.is_rtl_before(offset);
+        }
+        self.glyphs
+            .placed()
+            .find(|placed| {
+                let length = placed.glyph.length_in_code_units();
+                length > 0 && placed.cluster_start as usize + length == offset
+            })
+            .is_some_and(|placed| placed.is_rtl)
     }
 
     /// Calls `callback` with the run's geometry, without keeping it for later queries when no query has built it yet.
@@ -577,8 +614,9 @@ pub struct FragmentRecord {
     pub is_text_overflow_ellipsis: bool,
     pub is_atomic_inline: bool,
     pub white_space_collapse: u8,
-    /// Only atomic inlines have these, so they live out of line rather than widen every text fragment.
-    pub(crate) content_baselines: Option<Box<formatting_context::DerivedBaselines>>,
+    /// Only atomic inlines have these, so they live out of line rather than widen every text fragment. Read and write
+    /// them through [`Self::content_baselines`] and [`Self::set_content_baselines`].
+    pub(super) content_baselines: Option<Box<formatting_context::DerivedBaselines>>,
     pub line_index: u32,
     // NB: UTF-16 offsets into a text node, whose length is a u32. Read them through the methods of the same name.
     pub(crate) dom_start_offset_in_node: u32,
@@ -869,7 +907,7 @@ impl InlineContent {
 
     pub(crate) fn glyph_ink_of_lines(&self) -> &[CssPixelRect] {
         self.glyph_ink_of_lines.0.get_or_init(|| {
-            let mut ink = vec![CssPixelRect::default(); self.lines.len()];
+            let mut ink: SmallVec<[_; 1]> = smallvec::smallvec![CssPixelRect::default(); self.lines.len()];
             for fragment in &self.fragments {
                 if let Some(line_ink) = ink.get_mut(fragment.line_index as usize) {
                     line_ink.unite(crate::painting::text_fragment::glyph_ink_rect_in_containing_block(
@@ -877,7 +915,7 @@ impl InlineContent {
                     ));
                 }
             }
-            ink.into_boxed_slice()
+            ink
         })
     }
 
@@ -911,8 +949,30 @@ impl InlineContent {
         self.text_fragments = TextFragmentIndex::default();
     }
 
+    /// Hands `callback` the index of each fragment of `node`, and the fragment, in fragment order, until it answers
+    /// false. Answers whether it went through them all.
+    pub(crate) fn for_each_fragment_of(
+        &self,
+        node: NodeSlotId,
+        mut callback: impl FnMut(u32, &FragmentRecord) -> bool,
+    ) -> bool {
+        // OPTIMIZATION: Up to this many fragments, a scan costs less than building an index would, and the content keeps
+        //               no index for it.
+        const MAX_FRAGMENTS_TO_SCAN: usize = 32;
+        if self.fragments.len() <= MAX_FRAGMENTS_TO_SCAN {
+            return self
+                .fragments
+                .iter()
+                .enumerate()
+                .all(|(index, fragment)| fragment.layout_node != node || callback(index as u32, fragment));
+        }
+        self.fragment_indices_of(node)
+            .iter()
+            .all(|&index| callback(index, &self.fragments[index as usize]))
+    }
+
     /// The indices of the fragments of `node`, in fragment order.
-    pub(crate) fn fragment_indices_of(&self, node: NodeSlotId) -> &[u32] {
+    fn fragment_indices_of(&self, node: NodeSlotId) -> &[u32] {
         self.text_fragments
             .fragments
             .get_or_init(|| InlineBoxIndex::of_nodes(self.fragments.iter().map(|fragment| fragment.layout_node)))
@@ -924,11 +984,11 @@ impl InlineContent {
         self.text_fragments
             .fragmentless_break_lines
             .get_or_init(|| {
-                Box::new(InlineBoxIndex::of_nodes(self.lines.iter().map(|line| {
+                InlineBoxIndex::of_nodes(self.lines.iter().map(|line| {
                     line.forced_break
                         .filter(|_| line.fragment_count == 0)
                         .map_or(NodeSlotId::INVALID, |position| position.node)
-                })))
+                }))
             })
             .piece_indices_of(node)
     }
@@ -1188,6 +1248,20 @@ impl CombinedParts {
 }
 
 impl FragmentRecord {
+    /// The baselines the contents of an atomic inline give it.
+    pub(crate) fn content_baselines(&self) -> formatting_context::DerivedBaselines {
+        self.content_baselines.as_deref().copied().unwrap_or_default()
+    }
+
+    /// Sets the baselines the contents of an atomic inline give it.
+    ///
+    /// OPTIMIZATION: Most atomic inlines, such as images and boxes whose contents give them no baselines, have the
+    ///               default baselines, which take no allocation.
+    pub(crate) fn set_content_baselines(&mut self, baselines: formatting_context::DerivedBaselines) {
+        self.content_baselines =
+            (baselines != formatting_context::DerivedBaselines::default()).then(|| Box::new(baselines));
+    }
+
     pub fn start(&self) -> usize {
         self.start as usize
     }
@@ -1218,13 +1292,8 @@ impl FragmentRecord {
 
     fn finish_text_offsets(&mut self, arena: &LayoutNodeArena) {
         let end = self.start() + self.length_in_code_units();
-        let dom_offset = |offset, boundary| {
-            super::line_box_fragment::code_units_u32(arena.dom_offset_for_rendered_text_offset(
-                self.layout_node,
-                offset,
-                boundary,
-            ))
-        };
+        let map = arena.dom_offset_mapper(self.layout_node);
+        let dom_offset = |offset, boundary| super::line_box_fragment::code_units_u32(map(offset, boundary));
         self.dom_start_offset_in_node = dom_offset(self.start(), super::RenderedTextBoundary::Start);
         self.dom_end_offset_in_node = if self.length_in_code_units() == 0 {
             self.dom_start_offset_in_node

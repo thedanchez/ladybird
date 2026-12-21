@@ -426,7 +426,7 @@ impl<'a> Cv<'a> {
 #[cfg(test)]
 mod tests {
     use super::{Rows, Values};
-    use crate::css::css_tokenizer::{ParserTokenKind, TokenizerInput, tokenize_for_parser};
+    use crate::css::css_tokenizer::{ParserTokenKind, TokenizerInput, filter_code_points, tokenize_for_parser};
     use crate::css::parser::component_value::{ComponentKind, ComponentValue, consume_a_list_of_component_values};
     use std::fmt::Write;
 
@@ -535,6 +535,14 @@ mod tests {
             "",
             " ",
             "a",
+            "inline-FLEX",
+            "x2_y",
+            "a234567890123456",
+            "a2345678901234567",
+            "12px",
+            "--name",
+            "a\\62 c",
+            "a\0b",
             " a ",
             "a b",
             "a/**/b",
@@ -555,7 +563,7 @@ mod tests {
             "{a(b}c",
         ] {
             let tokens = tokenize_for_parser(source.as_bytes());
-            let old = consume_a_list_of_component_values(tokens.as_slice()).unwrap();
+            let old = consume_a_list_of_component_values(tokens).unwrap();
             let mut expected = String::new();
             old_shape(&old, &mut expected);
             for wide in [false, true] {
@@ -565,6 +573,18 @@ mod tests {
                 } else {
                     TokenizerInput::Latin1(source.as_bytes())
                 };
+                let values = crate::css::parser::value_parser::component_values_from_source(input).unwrap();
+                assert_eq!(values.len(), old.len());
+                for (value, original) in values.iter().zip(&old) {
+                    assert_eq!(value.start_position, original.start_position);
+                    assert_eq!(value.end_position, original.end_position);
+                }
+                let mut without_source = String::new();
+                old_shape(&values, &mut without_source);
+                assert_eq!(without_source, expected, "{source:?} without source, wide: {wide}");
+
+                let filtered = filter_code_points(input);
+                let input = filtered.as_input();
                 let mut rows = Rows::default();
                 rows.fill_from(input).unwrap();
                 let mut actual = String::new();
@@ -603,12 +623,14 @@ mod tests {
     fn fails_where_component_values_are_too_deep() {
         let source = "(".repeat(crate::css::parser::component_value::MAXIMUM_COMPONENT_VALUE_NESTING_DEPTH + 1);
         let tokens = tokenize_for_parser(source.as_bytes());
-        assert!(consume_a_list_of_component_values(tokens.as_slice()).is_err());
+        assert!(consume_a_list_of_component_values(tokens).is_err());
+        assert!(crate::css::parser::value_parser::component_values_from_source(source.as_bytes()).is_err());
         let mut rows = Rows::default();
         assert!(rows.fill_from(TokenizerInput::Latin1(source.as_bytes())).is_err());
         let source = &source[1..];
         let tokens = tokenize_for_parser(source.as_bytes());
-        assert!(consume_a_list_of_component_values(tokens.as_slice()).is_ok());
+        assert!(consume_a_list_of_component_values(tokens).is_ok());
+        assert!(crate::css::parser::value_parser::component_values_from_source(source.as_bytes()).is_ok());
         assert!(rows.fill_from(TokenizerInput::Latin1(source.as_bytes())).is_ok());
     }
 }

@@ -50,32 +50,20 @@ struct InitiatorSourceSnapshot {
 
 struct TraverseByDeltaHistoryOperationParameters {
     i32 delta;
-    Optional<HTML::CrossProcessId> initiator_to_check;
-    Optional<HTML::NavigationSourceSnapshot> source_snapshot_params;
-    HTML::UserNavigationInvolvement user_involvement;
+    HTML::CrossProcessId initiator_to_check;
+    HTML::NavigationSourceSnapshot source_snapshot_params;
 };
 
 struct NavigationAPITraverseHistoryOperationParameters {
     HTML::CrossProcessId navigable_id;
     Utf16String key;
     HTML::NavigationSourceSnapshot source_snapshot_params;
-    HTML::UserNavigationInvolvement user_involvement;
 };
 
 struct ResumeTraverseHistoryOperationParameters {
     HTML::CrossProcessId navigable_id;
     i32 target_step;
     HTML::UserNavigationInvolvement user_involvement;
-};
-
-struct NavigableCreationHistoryOperationParameters {
-    HTML::CrossProcessId navigable_id;
-};
-
-struct NavigableDestructionHistoryOperationParameters {
-    HTML::CrossProcessId parent_navigable_id;
-    HTML::CrossProcessId parent_document_state_id;
-    HTML::CrossProcessId navigable_id;
 };
 
 // NB: What made a same-document navigation, which extensions are told of.
@@ -98,9 +86,6 @@ struct FinalizeSameDocumentNavigationHistoryOperationParameters {
     SameDocumentNavigationKind kind;
 };
 
-struct CloseTopLevelTraversableHistoryOperationParameters {
-};
-
 struct FlushSessionHistoryTraversalQueueOperationParameters {
 };
 
@@ -110,10 +95,7 @@ using HistoryOperationParameters = Variant<
     TraverseByDeltaHistoryOperationParameters,
     NavigationAPITraverseHistoryOperationParameters,
     ResumeTraverseHistoryOperationParameters,
-    NavigableCreationHistoryOperationParameters,
-    NavigableDestructionHistoryOperationParameters,
     FinalizeSameDocumentNavigationHistoryOperationParameters,
-    CloseTopLevelTraversableHistoryOperationParameters,
     FlushSessionHistoryTraversalQueueOperationParameters>;
 
 struct NavigationAPITraversalRejected {
@@ -157,24 +139,9 @@ template<>
 WEBCOMMON_API ErrorOr<Web::ResumeTraverseHistoryOperationParameters> decode(Decoder&);
 
 template<>
-WEBCOMMON_API ErrorOr<void> encode(Encoder&, Web::NavigableCreationHistoryOperationParameters const&);
-template<>
-WEBCOMMON_API ErrorOr<Web::NavigableCreationHistoryOperationParameters> decode(Decoder&);
-
-template<>
-WEBCOMMON_API ErrorOr<void> encode(Encoder&, Web::NavigableDestructionHistoryOperationParameters const&);
-template<>
-WEBCOMMON_API ErrorOr<Web::NavigableDestructionHistoryOperationParameters> decode(Decoder&);
-
-template<>
 WEBCOMMON_API ErrorOr<void> encode(Encoder&, Web::FinalizeSameDocumentNavigationHistoryOperationParameters const&);
 template<>
 WEBCOMMON_API ErrorOr<Web::FinalizeSameDocumentNavigationHistoryOperationParameters> decode(Decoder&);
-
-template<>
-WEBCOMMON_API ErrorOr<void> encode(Encoder&, Web::CloseTopLevelTraversableHistoryOperationParameters const&);
-template<>
-WEBCOMMON_API ErrorOr<Web::CloseTopLevelTraversableHistoryOperationParameters> decode(Decoder&);
 
 template<>
 WEBCOMMON_API ErrorOr<void> encode(Encoder&, Web::FlushSessionHistoryTraversalQueueOperationParameters const&);

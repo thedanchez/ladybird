@@ -31,7 +31,7 @@ use ak::ZoneBitSet;
 use ak::ZoneVec;
 
 /// The truthiness of a constant, where it does not depend on the heap.
-fn constant_truthiness(bits: u64, repr: Repr) -> Option<bool> {
+pub(crate) fn constant_truthiness(bits: u64, repr: Repr) -> Option<bool> {
     match repr {
         Repr::Bool => Some(bits != 0),
         Repr::Int32 => Some(bits as u32 != 0),
@@ -297,6 +297,8 @@ fn constant_condition(graph: &Graph, condition: BranchCondition, input: NodeId, 
         | BranchCondition::HoleFillableArray
         | BranchCondition::ArrayIterator
         | BranchCondition::ProxyObject
+        | BranchCondition::Date
+        | BranchCondition::DataView
         | BranchCondition::PlainArrayPrototypeChain
         | BranchCondition::ArrayWithRealmArrayPrototypeAndNoNamedProperties
         | BranchCondition::HoldsValidWatchpointSet

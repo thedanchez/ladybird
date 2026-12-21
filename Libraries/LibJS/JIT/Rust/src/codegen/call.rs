@@ -38,6 +38,7 @@ use crate::asm::Gpr;
 use crate::asm::Label;
 use crate::asm::PortableMacroAssembler;
 use crate::asm::Scale;
+use crate::bytecode::DecodedInstruction;
 use crate::bytecode::Instruction;
 use crate::bytecode::Operand;
 use crate::bytecode::RESERVED_REGISTER_COUNT;
@@ -46,6 +47,7 @@ use crate::code::INLINED_CALL_SITE_BIT;
 use crate::code::JitStatus;
 use crate::code::SiteKind;
 use crate::ir::AccessorPart;
+use crate::ir::ElementsKind;
 use crate::ir::NodeId;
 use crate::ir::Op;
 use crate::ir::value;
@@ -56,6 +58,7 @@ use crate::snapshot::CellId;
 use crate::snapshot::DirectCallTarget;
 use crate::snapshot::EnvironmentTemplateSnapshot;
 use crate::snapshot::InlinedFunctionSnapshot;
+use crate::snapshot::Intrinsic;
 use crate::snapshot::NativeCallTarget;
 use crate::snapshot::RawNativeResult;
 use crate::snapshot::RuntimeOffsets;
@@ -82,9 +85,8 @@ pub(super) enum Field {
 /// take them anywhere and store them to the frame (see `Op::CallDirect`).
 pub const DIRECT_CALL_MAX_INPUTS: usize = 6;
 
-/// The most arguments a `CallWithRestArguments` passes on through the call stub, which takes them on the machine
-/// stack, where the call has room for this many.
-const MAX_REST_ARGUMENTS_ON_STACK: u32 = 16;
+/// Maximum number of arguments to copy onto the stack for a variable-length call.
+const MAX_ARGUMENTS_ON_STACK: u32 = 16;
 
 /// The temps of a `CallDirect` or `CallNative` node with inputs.
 pub const DIRECT_CALL_TEMPS: u8 = 3;
@@ -279,27 +281,187 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         Ok(())
     }
 
-    /// A generic `Call`: through the dynamic call path, calling the `this`
-    /// value directly if the site's single callee is `Function.prototype.call`.
+    /// A generic `Call`, with its operands in their frame slots: of the site's
+    /// single native callee (or the native function `Function.prototype.call`
+    /// forwarded every call to) in a native frame like `CallNative` makes it,
+    /// where the callee is that function, else through the dynamic call path
+    /// (see `CallFeedbackSnapshot::native_call_of_generic_call()`).
     pub(super) fn emit_generic_js_call(&mut self, executable: u32, pc: u32) -> Result<(), CompileFailure> {
         let snapshot = &self.snapshot.executables[executable as usize];
-        let call_function = match self.decoded(executable, pc) {
-            Ok(decoded) => match decoded.instruction {
-                Instruction::Call { call_feedback, .. } => self.snapshot[snapshot.feedback.call]
-                    .get(usize::from(call_feedback))
-                    .and_then(|feedback| feedback.function_prototype_call_target()),
-                _ => None,
-            },
-            Err(_) => None,
+        let decoded = self.decoded(executable, pc)?;
+        let Instruction::Call {
+            call_feedback,
+            dst,
+            callee,
+            this_value,
+            arguments,
+            ..
+        } = decoded.instruction
+        else {
+            return self.emit_dynamic_js_call(executable, pc);
         };
-        self.emit_js_call(executable, pc, None, call_function)
+        let Some((target, call_function)) = self.snapshot[snapshot.feedback.call]
+            .get(usize::from(call_feedback))
+            .and_then(|feedback| feedback.native_call_of_generic_call())
+        else {
+            return self.emit_dynamic_js_call(executable, pc);
+        };
+        let next_pc = decoded.next_pc();
+        let registers = M::ARGUMENT_GPRS;
+        let temps = [registers[1], registers[2], registers[3]];
+        let (dynamic, check, done) = (self.masm.new_label(), self.masm.new_label(), self.masm.new_label());
+        let program_counter = self.frame_field(self.runtime.offsets.execution_context_program_counter);
+        self.masm.store_imm32(&program_counter, pc);
+        let mut argument_operands = self.spare_call_operands.take();
+        argument_operands.clear();
+        self.load_call_operand(temps[1], CallOperand::Slot(callee))?;
+        let this_operand = match call_function {
+            // NB: `call` calls its `this` value with its first argument as the `this` value and the other arguments.
+            Some(call_function) => {
+                self.branch64_value(Condition::NotEqual, temps[1], self.boxed_object(call_function), dynamic);
+                self.load_call_operand(temps[1], CallOperand::Slot(this_value))?;
+                self.branch64_value(
+                    Condition::NotEqual,
+                    temps[1],
+                    self.boxed_object(target.function),
+                    dynamic,
+                );
+                argument_operands.extend(arguments.iter().skip(1).map(|operand| CallOperand::Slot(*operand)));
+                arguments
+                    .first()
+                    .map_or(CallOperand::Undefined, |operand| CallOperand::Slot(*operand))
+            }
+            None => {
+                self.branch64_value(
+                    Condition::NotEqual,
+                    temps[1],
+                    self.boxed_object(target.function),
+                    dynamic,
+                );
+                argument_operands.extend(arguments.iter().map(|operand| CallOperand::Slot(*operand)));
+                CallOperand::Slot(this_value)
+            }
+        };
+        self.emit_native_frame_call(
+            target,
+            this_operand,
+            &argument_operands,
+            next_pc,
+            Some(dst),
+            None,
+            temps,
+            Some(dynamic),
+            [check, done],
+        )?;
+        self.spare_call_operands = argument_operands;
+        self.masm.bind(check);
+        self.emit_continuation_check(next_pc, &[]);
+        self.masm.jump(done);
+        self.masm.bind(dynamic);
+        self.emit_dynamic_js_call(executable, pc)?;
+        self.masm.bind(done);
+        Ok(())
+    }
+
+    /// A generic `Call` through the dynamic call path, calling the `this`
+    /// value directly for `Function.prototype.call` and
+    /// `Function.prototype.apply`, and the target for `Reflect.apply`.
+    fn emit_dynamic_js_call(&mut self, executable: u32, pc: u32) -> Result<(), CompileFailure> {
+        let snapshot = &self.snapshot.executables[executable as usize];
+        let decoded = self.decoded(executable, pc)?;
+        if let Instruction::Call {
+            call_feedback,
+            dst,
+            callee,
+            this_value,
+            arguments,
+            ..
+        } = decoded.instruction
+            && let Some((function, intrinsic)) = self.snapshot[snapshot.feedback.call]
+                .get(usize::from(call_feedback))
+                .and_then(|feedback| feedback.monomorphic_intrinsic())
+        {
+            if intrinsic == Intrinsic::FunctionPrototypeCall {
+                return self.emit_js_call(executable, pc, None, Some(function));
+            }
+            // NB: The runtime constructs the constructor that `Reflect.construct` forwards to directly, which the
+            //     call stub would leave to the builtin.
+            if intrinsic == Intrinsic::ReflectConstruct {
+                let program_counter = self.frame_field(self.runtime.offsets.execution_context_program_counter);
+                self.masm.store_imm32(&program_counter, pc);
+                self.emit_frame_runtime_call(self.runtime.jit_call, pc);
+                self.emit_continuation_check(decoded.next_pc(), &[]);
+                return Ok(());
+            }
+            // NB: `Reflect.apply(target, receiver, list)` calls what `target.apply(receiver, list)` calls where the
+            //     list is an object and the target is callable, which the code checks for it first.
+            let applied = match (intrinsic, arguments) {
+                (Intrinsic::FunctionPrototypeApply, &[receiver, list]) => Some((this_value, receiver, list, false)),
+                (Intrinsic::ReflectApply, &[target, receiver, list]) => Some((target, receiver, list, true)),
+                _ => None,
+            };
+            if let Some((target, receiver, list, check_target)) = applied {
+                let layout = self.runtime.layout;
+                let scratch = self.pinned.scratch;
+                let registers = M::ARGUMENT_GPRS;
+                let (value, count, array) = (registers[1], registers[2], registers[4]);
+                let slow = self.masm.new_label();
+                let program_counter = self.frame_field(self.runtime.offsets.execution_context_program_counter);
+                self.masm.store_imm32(&program_counter, pc);
+                self.load_call_operand(value, CallOperand::Slot(callee))?;
+                self.branch64_value(Condition::NotEqual, value, self.boxed_object(function), slow);
+                if check_target {
+                    self.load_call_operand(value, CallOperand::Slot(target))?;
+                    self.branch_on_tag(Condition::NotEqual, value, value::OBJECT_TAG, scratch, slow);
+                    self.emit_unbox_cell(scratch, value);
+                    self.masm.load16(
+                        scratch,
+                        &Address::new(scratch, self.runtime.offsets.object_flags as i32),
+                    );
+                    self.masm.branch_test32(
+                        Condition::Zero,
+                        scratch,
+                        u32::from(self.runtime.object_flag_is_function),
+                        slow,
+                    );
+                }
+
+                // Reading the length and elements of a packed array cannot run JS.
+                // Until the stub calls the target we can still fall back to the original call.
+                self.load_call_operand(value, CallOperand::Slot(list))?;
+                self.branch_unless_elements_kind(value, array, ElementsKind::Packed, slow);
+                self.masm
+                    .load16(scratch, &Address::new(array, self.runtime.offsets.object_flags as i32));
+                self.masm.branch_test32(
+                    Condition::Zero,
+                    scratch,
+                    u32::from(layout.object_flag_has_magical_length),
+                    slow,
+                );
+                self.masm.load32(
+                    count,
+                    &Address::new(array, layout.object_indexed_array_like_size as i32),
+                );
+                self.masm
+                    .load64(array, &Address::new(array, layout.object_indexed_elements as i32));
+                self.masm.branch_test64(Condition::Zero, array, u64::MAX, slow);
+                self.masm.branch32_memory(
+                    Condition::Below,
+                    &Address::new(array, layout.indexed_elements_capacity),
+                    count,
+                    slow,
+                );
+                return self.emit_argument_list_call(decoded, dst, target, receiver, Address::new(array, 0), slow);
+            }
+        }
+        self.emit_js_call(executable, pc, None, None)
     }
 
     /// A generic `CallWithRestArguments` of an executable that makes no array for its rest parameter (see
     /// `ExecutableSnapshot::rest_parameter_is_only_forwarded`): through the call stub, with the arguments of the
     /// running frame from the rest parameter on, which are what iterating that array gives while the realm's arrays
     /// are iterated in fast array mode (see `try_build_get_iterator()`). Otherwise, and with more arguments than
-    /// `MAX_REST_ARGUMENTS_ON_STACK`, through the runtime's call helper. Returns false, having emitted nothing, if
+    /// `MAX_ARGUMENTS_ON_STACK`, through the runtime's call helper. Returns false, having emitted nothing, if
     /// the realm held no valid watchpoint set for that iteration when the snapshot was taken.
     pub(super) fn emit_rest_arguments_call(&mut self, executable: u32, pc: u32) -> Result<bool, CompileFailure> {
         let runtime = self.runtime;
@@ -310,7 +472,6 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             return Ok(false);
         };
         let decoded = self.decoded(executable, pc)?;
-        let next_pc = decoded.next_pc();
         let Instruction::CallWithRestArguments {
             dst,
             callee,
@@ -329,8 +490,8 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         let registers = M::ARGUMENT_GPRS;
         let scratch = self.pinned.scratch;
         // NB: The count is where the call stub takes it.
-        let [count, index, address] = [registers[2], registers[3], registers[4]];
-        let (slow, check) = (self.masm.new_label(), self.masm.new_label());
+        let (count, address) = (registers[2], registers[4]);
+        let slow = self.masm.new_label();
 
         let program_counter = self.frame_field(runtime.offsets.execution_context_program_counter);
         self.masm.store_imm32(&program_counter, pc);
@@ -349,15 +510,33 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         self.masm.branch64_imm(Condition::GreaterThanOrEqual, count, 0, counted);
         self.masm.move_imm32(count, 0);
         self.masm.bind(counted);
-        self.masm.branch64_imm(
-            Condition::GreaterThan,
-            count,
-            i64::from(MAX_REST_ARGUMENTS_ON_STACK),
-            slow,
-        );
+        self.emit_argument_list_call(decoded, dst, callee, this_value, first_argument, slow)?;
+        Ok(true)
+    }
+
+    /// Calls `callee` with the values at `first_argument`. The count is in the call
+    /// stub's third argument register. Larger lists go through the runtime.
+    fn emit_argument_list_call(
+        &mut self,
+        decoded: DecodedInstruction,
+        dst: Operand,
+        callee: Operand,
+        this_value: Operand,
+        first_argument: Address,
+        slow: Label,
+    ) -> Result<(), CompileFailure> {
+        let runtime = self.runtime;
+        let registers = M::ARGUMENT_GPRS;
+        let (count, index) = (registers[2], registers[3]);
+        let scratch = self.pinned.scratch;
+        let check = self.masm.new_label();
+        let pc = decoded.pc;
+        let next_pc = decoded.next_pc();
+        self.masm
+            .branch64_imm(Condition::GreaterThan, count, i64::from(MAX_ARGUMENTS_ON_STACK), slow);
 
         // The call stub takes the arguments on the machine stack.
-        let argument_bytes = 8 * i64::from(MAX_REST_ARGUMENTS_ON_STACK);
+        let argument_bytes = 8 * i64::from(MAX_ARGUMENTS_ON_STACK);
         self.masm.allocate_stack(argument_bytes);
         let (copy, copied) = (self.masm.new_label(), self.masm.new_label());
         self.masm.move_imm32(index, 0);
@@ -387,7 +566,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         self.emit_frame_runtime_call(runtime.jit_call, pc);
         self.masm.bind(check);
         self.emit_continuation_check(next_pc, &[]);
-        Ok(true)
+        Ok(())
     }
 
     /// A generic `CallConstruct`, `SuperCall` or `SuperCallWithForwardedArguments`:
@@ -1840,12 +2019,13 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
     /// not initialized, and whether its caller waits for it in native code
     /// (and so runs it in JIT code until the runtime finishes it, see
     /// `finish_direct_call`).
-    pub(super) fn new_frame_constants(&self, returns_to_native_caller: bool) -> [ConstantField; 7] {
+    pub(super) fn new_frame_constants(&self, returns_to_native_caller: bool) -> [ConstantField; 8] {
         let offsets = self.runtime.offsets;
         [
             (offsets.execution_context_program_counter, 4, Field::Bits(0)),
             (offsets.execution_context_caller_is_construct, 1, Field::Bits(0)),
             (offsets.execution_context_caller_is_derived_construct, 1, Field::Bits(0)),
+            (offsets.execution_context_returns_promise_to_caller, 1, Field::Bits(0)),
             (offsets.execution_context_frame_initialized, 1, Field::Bits(0)),
             (offsets.execution_context_new_target, 8, Field::Value(value::UNDEFINED)),
             (

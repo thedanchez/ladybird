@@ -864,6 +864,18 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
         self.assembler.neg(W32, dst, src);
     }
 
+    fn count_leading_zeros32(&mut self, dst: Gpr, src: Gpr) {
+        self.assembler.clz(W32, dst, src);
+    }
+
+    fn byte_swap32(&mut self, dst: Gpr, src: Gpr) {
+        self.assembler.rev(W32, dst, src);
+    }
+
+    fn byte_swap64(&mut self, dst: Gpr, src: Gpr) {
+        self.assembler.rev(W64, dst, src);
+    }
+
     fn shl32(&mut self, dst: Gpr, src: Gpr, amount: Gpr) {
         self.assembler.lsl(W32, dst, src, amount);
     }
@@ -952,6 +964,14 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
 
     fn branch64_imm(&mut self, condition: Condition, lhs: Gpr, imm: i64, target: Label) {
         self.branch_compare_imm(W64, condition, lhs, imm, target);
+    }
+
+    fn branch_high16(&mut self, condition: Condition, value: Gpr, imm: u16, _temp: Gpr, target: Label) {
+        // CMP can shift its right operand. Equality is symmetric, so put the constant on the left.
+        assert!(matches!(condition, Condition::Equal | Condition::NotEqual));
+        self.assembler.mov_imm(W32, VALUE_SCRATCH, u64::from(imm));
+        self.assembler.subs(W64, XZR, VALUE_SCRATCH, value, Shift::Lsr, 48);
+        self.assembler.b_cond(condition_code(condition), target);
     }
 
     fn branch64_cell(&mut self, condition: Condition, lhs: Gpr, cell: CellConstant, target: Label) {
@@ -1097,6 +1117,16 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
         self.assembler.fmov_to_gpr(dst, src);
     }
 
+    fn move_float_bits_to_double(&mut self, dst: Fpr, src: Gpr) {
+        self.assembler.fmov_single_from_gpr(dst, src);
+        self.assembler.fcvt_double_from_single(dst, dst);
+    }
+
+    fn move_double_as_float_bits(&mut self, dst: Gpr, src: Fpr) {
+        self.assembler.fcvt_single_from_double(FP_SCRATCH, src);
+        self.assembler.fmov_single_to_gpr(dst, FP_SCRATCH);
+    }
+
     fn add_double(&mut self, dst: Fpr, lhs: Fpr, rhs: Fpr) {
         self.assembler.fadd(dst, lhs, rhs);
     }
@@ -1131,6 +1161,16 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
 
     fn ceil_double(&mut self, dst: Fpr, src: Fpr) {
         self.assembler.frintp(dst, src);
+    }
+
+    fn trunc_double(&mut self, dst: Fpr, src: Fpr) {
+        self.assembler
+            .float_unary(FloatUnary::RoundTowardZero, FloatSize::Double, dst, src);
+    }
+
+    fn round_double_to_float(&mut self, dst: Fpr, src: Fpr) {
+        self.assembler.fcvt_single_from_double(dst, src);
+        self.assembler.fcvt_double_from_single(dst, dst);
     }
 
     fn neg_double(&mut self, dst: Fpr, src: Fpr) {

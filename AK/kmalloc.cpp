@@ -6,6 +6,7 @@
  */
 
 #include <AK/AddOnlyAtomicSet.h>
+#include <AK/AllocationTrace.h>
 #include <AK/Assertions.h>
 #include <AK/Atomic.h>
 #include <AK/FFIHelpers.h>
@@ -39,6 +40,11 @@ void* ak_kcalloc(size_t count, size_t size)
     return calloc(count, size);
 }
 
+void* ak_kcalloc(HeapPartition, size_t count, size_t size)
+{
+    return ak_kcalloc(count, size);
+}
+
 void* ak_kmalloc(size_t size)
 {
     return malloc(size);
@@ -51,6 +57,9 @@ void* ak_kmalloc(HeapPartition, size_t size)
 
 void* ak_kmalloc_aligned(size_t size, size_t alignment)
 {
+    // Rust layouts can request an alignment smaller than posix_memalign accepts.
+    if (alignment <= alignof(void*) && is_power_of_two(alignment))
+        return ak_kmalloc(max(size, alignment));
     void* ptr = nullptr;
     if (posix_memalign(&ptr, alignment, size) != 0)
         return nullptr;
@@ -104,6 +113,8 @@ extern "C" void ladybird_did_end_short_lived_thread()
 
 #else
 
+namespace Trace = AK::AllocationTrace;
+
 #    if defined(AK_OS_LINUX) || defined(AK_OS_MACOS) || defined(AK_OS_WINDOWS)
 static struct MimallocConfiguration {
     MimallocConfiguration()
@@ -128,52 +139,138 @@ static struct MimallocConfiguration {
 
 void* ak_kcalloc(size_t count, size_t size)
 {
-    return mi_calloc(count, size);
+    auto* ptr = mi_calloc(count, size);
+#    ifdef ENABLE_ALLOCATION_TRACING
+    Trace::record(Trace::Operation::Calloc, HeapPartition::General, ptr, size, count);
+#    endif
+    return ptr;
 }
 
 void* ak_kmalloc(size_t size)
 {
-    return mi_malloc(size);
+    auto* ptr = mi_malloc(size);
+#    ifdef ENABLE_ALLOCATION_TRACING
+    Trace::record(Trace::Operation::Allocate, HeapPartition::General, ptr, size);
+#    endif
+    return ptr;
 }
 
 // A mimalloc heap belongs to the thread that made it: only that thread may allocate from it, but any thread may free
 // its memory. When the thread exits, mimalloc deletes its heaps, and what is still allocated stays valid until freed.
-static constexpr size_t PARTITION_COUNT = to_underlying(HeapPartition::String) + 1;
+static constexpr size_t PARTITION_COUNT = to_underlying(HeapPartition::Count);
 AK_TLS_INITIAL_EXEC static thread_local constinit mi_heap_t* s_partition_heaps[PARTITION_COUNT] {};
+
+static thread_local bool s_partition_heap_cleanup_has_run = false;
+
+struct PartitionHeapCleanup {
+    void register_for_thread() { }
+
+    ~PartitionHeapCleanup()
+    {
+        // C++ thread-local destructors run before mimalloc's pthread key
+        // destructor. Free the cached heaps before mimalloc tears them down.
+        for (auto*& heap : s_partition_heaps) {
+            if (heap) {
+                mi_heap_delete(heap);
+                heap = nullptr;
+            }
+        }
+        s_partition_heap_cleanup_has_run = true;
+    }
+};
+
+// A destructor is required here because mimalloc deletes heaps at thread exit.
+#    if defined(__clang__)
+#        pragma clang diagnostic push
+#        pragma clang diagnostic ignored "-Wexit-time-destructors"
+#    endif
+AK_TLS_INITIAL_EXEC static thread_local PartitionHeapCleanup s_partition_heap_cleanup;
+#    if defined(__clang__)
+#        pragma clang diagnostic pop
+#    endif
 
 static mi_heap_t* heap_for_partition(HeapPartition partition)
 {
     if (partition == HeapPartition::General)
         return mi_heap_get_default();
+    VERIFY(static_cast<size_t>(partition) < PARTITION_COUNT);
+    if (!s_partition_heap_cleanup_has_run)
+        s_partition_heap_cleanup.register_for_thread();
     auto*& heap = s_partition_heaps[to_underlying(partition)];
     if (!heap) [[unlikely]]
         heap = mi_heap_new();
     return heap;
 }
 
+void* ak_kcalloc(HeapPartition partition, size_t count, size_t size)
+{
+    AK::Checked<size_t> bytes = count;
+    bytes *= size;
+    auto* heap = bytes.has_overflow() ? nullptr : heap_for_partition(partition);
+    auto* ptr = heap ? mi_heap_zalloc(heap, bytes.value()) : nullptr;
+#    ifdef ENABLE_ALLOCATION_TRACING
+    Trace::record(Trace::Operation::Calloc, partition, ptr, size, count);
+#    endif
+    return ptr;
+}
+
 void* ak_kmalloc(HeapPartition partition, size_t size)
 {
-    return mi_heap_malloc(heap_for_partition(partition), size);
+    auto* heap = heap_for_partition(partition);
+    auto* ptr = heap ? mi_heap_malloc(heap, size) : nullptr;
+#    ifdef ENABLE_ALLOCATION_TRACING
+    Trace::record(Trace::Operation::Allocate, partition, ptr, size);
+#    endif
+    return ptr;
 }
 
 void* ak_kmalloc_aligned(size_t size, size_t alignment)
 {
-    return mi_malloc_aligned(size, alignment);
+    auto* ptr = mi_malloc_aligned(size, alignment);
+#    ifdef ENABLE_ALLOCATION_TRACING
+    Trace::record(Trace::Operation::Aligned, HeapPartition::General, ptr, size, alignment);
+#    endif
+    return ptr;
+}
+
+static void* allocate_aligned(HeapPartition partition, size_t size, size_t alignment, [[maybe_unused]] Trace::Origin origin)
+{
+    auto* heap = heap_for_partition(partition);
+    void* ptr = nullptr;
+    if (heap) {
+        if (alignment <= alignof(void*) && is_power_of_two(alignment))
+            ptr = mi_heap_malloc(heap, max(size, alignment));
+        else
+            ptr = mi_heap_malloc_aligned(heap, size, alignment);
+    }
+#    ifdef ENABLE_ALLOCATION_TRACING
+    Trace::record(Trace::Operation::Aligned, partition, ptr, size, alignment, origin);
+#    endif
+    return ptr;
 }
 
 void* ak_kmalloc_aligned(HeapPartition partition, size_t size, size_t alignment)
 {
-    return mi_heap_malloc_aligned(heap_for_partition(partition), size, alignment);
+    return allocate_aligned(partition, size, alignment, Trace::Origin::AK);
 }
 
 void* ak_krealloc(void* ptr, size_t size)
 {
+#    ifdef ENABLE_ALLOCATION_TRACING
+    return Trace::reallocate(HeapPartition::General, ptr, size, mi_heap_get_default());
+#    else
     return mi_realloc(ptr, size);
+#    endif
 }
 
 void* ak_krealloc(HeapPartition partition, void* ptr, size_t size)
 {
-    return mi_heap_realloc(heap_for_partition(partition), ptr, size);
+#    ifdef ENABLE_ALLOCATION_TRACING
+    return Trace::reallocate(partition, ptr, size, heap_for_partition(partition));
+#    else
+    auto* heap = heap_for_partition(partition);
+    return heap ? mi_heap_realloc(heap, ptr, size) : nullptr;
+#    endif
 }
 
 size_t ak_kmalloc_usable_size(void const* ptr)
@@ -183,6 +280,10 @@ size_t ak_kmalloc_usable_size(void const* ptr)
 
 void ak_kfree(void* ptr)
 {
+#    ifdef ENABLE_ALLOCATION_TRACING
+    if (ptr)
+        Trace::record(Trace::Operation::Free, HeapPartition::General, ptr, 0);
+#    endif
     mi_free(ptr);
 }
 
@@ -195,6 +296,9 @@ void ak_kmalloc_collect()
     }
 
     mi_collect(true);
+#    ifdef ENABLE_ALLOCATION_TRACING
+    Trace::record(Trace::Operation::Collect, HeapPartition::General, nullptr, 0);
+#    endif
 }
 
 void ak_kmalloc_did_fork()
@@ -230,6 +334,35 @@ extern "C" void ladybird_did_end_short_lived_thread()
 }
 
 #endif
+
+extern "C" void* ladybird_heap_alloc(u8 domain, size_t size, size_t alignment)
+{
+    if (domain >= to_underlying(HeapPartition::Count) || !is_power_of_two(alignment))
+        return nullptr;
+    auto partition = static_cast<HeapPartition>(domain);
+#ifdef AK_USE_SYSTEM_ALLOCATOR_INSTRUMENTED
+    return ak_kmalloc_aligned(partition, size, alignment);
+#else
+    return allocate_aligned(partition, size, alignment, Trace::Origin::Rust);
+#endif
+}
+
+extern "C" void* ladybird_heap_realloc(u8 domain, void* pointer, size_t size)
+{
+    if (domain >= to_underlying(HeapPartition::Count))
+        return nullptr;
+    auto partition = static_cast<HeapPartition>(domain);
+#ifdef ENABLE_ALLOCATION_TRACING
+    return Trace::reallocate(partition, pointer, size, heap_for_partition(partition), Trace::Origin::Rust);
+#else
+    return ak_krealloc(partition, pointer, size);
+#endif
+}
+
+extern "C" void ladybird_heap_free(void* pointer)
+{
+    ak_kfree(pointer);
+}
 
 // NB: Each library that links a Rust crate with a per-thread pool has a copy of that pool, and each copy adds its own
 //     release function.

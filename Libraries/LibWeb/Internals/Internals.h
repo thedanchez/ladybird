@@ -262,6 +262,9 @@ public:
     GC::Ref<WebIDL::Promise> flush_session_history_traversal_queue();
     void exhaust_navigation_rate_limit();
     bool html_parser_body_is_exhausted(DOM::Document&);
+    Utf16String document_source(DOM::Document& document) { return document.source(); }
+    String highlighted_source(DOM::Document const&) const;
+    Vector<Utf16String> debugger_sources(DOM::Document const&) const;
     bool has_html_parser_end_state(DOM::Document& document) { return document.has_html_parser_end_state(); }
 
     bool has_shadow_root(GC::Ref<DOM::Element>);
@@ -287,6 +290,7 @@ public:
     WebIDL::ExceptionOr<GC::Ref<WebIDL::Promise>> request_permission(Utf16String const& name);
     GC::Ref<WebIDL::Promise> set_permission(Utf16String const& name, Utf16String const& state);
     bool audio_capture_is_pending();
+    void deliver_audio_frames(MediaCapture::MediaStreamTrack&, u32 sample_rate, Vector<float> const& samples, u32 channels);
     WebIDL::ExceptionOr<GC::Ref<MediaCapture::MediaStreamTrack>> create_encoded_video_track(ErrorOr<ByteBuffer> media);
     GC::Ref<WebIDL::Promise> advance_permission_clock(WebIDL::UnsignedLongLong milliseconds);
     Vector<String> permission_cache_origins();

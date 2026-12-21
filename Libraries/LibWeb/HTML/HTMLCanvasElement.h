@@ -52,9 +52,6 @@ public:
     WebIDL::UnsignedLong width() const;
     WebIDL::UnsignedLong height() const;
 
-    WebIDL::ExceptionOr<void> set_width(WebIDL::UnsignedLong);
-    WebIDL::ExceptionOr<void> set_height(WebIDL::UnsignedLong);
-
     bool is_placeholder() const { return m_is_placeholder; }
 
     // Sets the canvas context mode to placeholder, and links the canvas element to a new canvas in the Compositor that
@@ -64,7 +61,7 @@ public:
     WEB_API static void placeholder_frame_committed(Compositing::CanvasId, Gfx::IntSize, bool origin_clean);
     virtual void attribute_changed(Utf16FlyString const& local_name, Optional<Utf16String> const& old_value, Optional<Utf16String> const& value, Optional<Utf16FlyString> const& namespace_) override;
 
-    WebIDL::ExceptionOr<GC::Ref<MediaCapture::MediaStream>> capture_stream(Optional<double> frame_request_rate);
+    GC::Ref<MediaCapture::MediaStream> capture_stream(Optional<double> frame_request_rate);
 
     void prepare_for_compositing();
     bool has_unpresented_content() const { return m_canvas_content_dirty; }
@@ -78,6 +75,7 @@ public:
     }
 
     Optional<Compositing::CanvasId> canvas_id() const;
+    Compositor::CompositorConnection* canvas_compositor() const;
 
     Optional<Gfx::IntSize> canvas_surface_content_size() const;
 
@@ -95,6 +93,7 @@ private:
     void did_commit_placeholder_frame(Gfx::IntSize, bool origin_clean);
 
     RenderingContext m_context;
+    Optional<u64> m_canvas_connection_serial;
     bool m_canvas_content_dirty { false };
 
     void notify_capture_sources_about_changed_content();

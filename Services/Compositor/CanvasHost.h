@@ -79,6 +79,7 @@ public:
     Compositing::CanvasSurfaceOwnerId canvas_surface_owner_id() const { return m_canvas_surface_owner_id; }
 
     OpenGLContext& webgl_context(Compositing::CanvasId);
+    Optional<Gfx::IntSize> webgl_drawing_buffer_size(Compositing::CanvasId);
     RustFFI::PresentOutcome present_webgl_context(Compositing::CanvasId, bool preserve_drawing_buffer, bool show_presented_frame);
     Optional<Gfx::IntSize> read_back_webgl_drawing_buffer(Compositing::CanvasId, bool from_presented_frame, Gfx::IntRect, Bytes pixels);
     Optional<RetainedVideoFrame> held_video_frame(Media::VideoSinkHandle, u64 generation) const;
@@ -92,6 +93,8 @@ public:
 
     static Gfx::ShareableBitmap read_back_surface(Gfx::PaintingSurface&, Gfx::IntRect, Gfx::AlphaType = Gfx::AlphaType::Premultiplied, Gfx::ColorSpace const& = {});
     static Optional<Gfx::IntSize> read_back_surface_into(Gfx::PaintingSurface&, Gfx::IntRect, Gfx::AlphaType, Gfx::ColorSpace const&, Bytes pixels);
+    // The pixels come back premultiplied, in sRGB, as BGRA8888 rows of the frame's width.
+    static Optional<Gfx::IntSize> read_image_frame_into(Gfx::DecodedImageFrame const&, Bytes pixels);
 
 private:
     struct Canvas2DContext {

@@ -8,12 +8,13 @@ use crate::callback_slot::CallbackSlot;
 use crate::client::{Client, media_server_gone_error};
 use crate::ipc_types::media_server;
 use crate::promise::Promise;
+use crate::remote_live_audio_source::RemoteLiveAudioSource;
+use crate::remote_live_picture_source::RemoteLivePictureSource;
 use crate::remote_playback_manager::RemotePlaybackManager;
 use ak::time::MonotonicTime;
 use libipc_rust::wire::Utf16String;
 use libmedia_rust::codec_id::CodecID;
 use libmedia_rust::decoder_error::{DecoderError, DecoderErrorCategory};
-use libmedia_rust::gfx::IntSize;
 use libmedia_rust::track::Track;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -35,7 +36,7 @@ pub struct RemoteLiveSource {
 }
 
 impl RemoteLiveSource {
-    fn create(playback_manager: &RemotePlaybackManager) -> Rc<Self> {
+    pub fn create(playback_manager: &RemotePlaybackManager) -> Rc<Self> {
         let client = playback_manager.client();
         let id = client.as_ref().map_or(0, |client| client.allocate_id());
         let source = Rc::new(Self::new(client, playback_manager.session_id(), id));
@@ -44,26 +45,6 @@ impl RemoteLiveSource {
             return source;
         }
         playback_manager.add_live_source(Rc::clone(&source));
-        source
-    }
-
-    // Audio is given as whole frames of interleaved 32-bit float samples in this format.
-    pub fn create_for_audio(
-        playback_manager: &RemotePlaybackManager,
-        sample_rate: u32,
-        channel_count: u8,
-        label: Utf16String,
-    ) -> Rc<Self> {
-        let source = Self::create(playback_manager);
-        if source.can_send() {
-            source.send(media_server::messages::AddLiveAudioSource {
-                session_id: source.session_id,
-                source_id: source.id,
-                sample_rate,
-                channel_count,
-                label,
-            });
-        }
         source
     }
 
@@ -114,18 +95,6 @@ impl RemoteLiveSource {
         }
     }
 
-    // The first frame of the audio was captured at the given time.
-    pub fn push_audio(&self, captured_at: MonotonicTime, interleaved_samples: &[u8]) {
-        if self.can_send() {
-            self.send(media_server::messages::AddToLiveAudioSource {
-                session_id: self.session_id,
-                source_id: self.id,
-                captured_at,
-                interleaved_samples: interleaved_samples.to_vec(),
-            });
-        }
-    }
-
     pub fn push_video_frame(&self, codec_id: CodecID, is_keyframe: bool, captured_at: MonotonicTime, data: &[u8]) {
         if self.can_send() {
             self.send(media_server::messages::AddToLiveVideoSource {
@@ -135,6 +104,45 @@ impl RemoteLiveSource {
                 is_keyframe,
                 captured_at,
                 data: data.to_vec(),
+            });
+        }
+    }
+
+    pub fn play_audio_source(
+        &self,
+        source: &RemoteLiveAudioSource,
+        sample_rate: u32,
+        channel_count: u8,
+        label: Utf16String,
+    ) {
+        if self
+            .client
+            .borrow()
+            .as_ref()
+            .is_some_and(|client| Rc::ptr_eq(client, &source.client))
+        {
+            self.send(media_server::messages::PlayLiveAudioSource {
+                session_id: self.session_id,
+                source_id: self.id,
+                audio_source_id: source.id,
+                sample_rate,
+                channel_count,
+                label,
+            });
+        }
+    }
+
+    pub fn play_picture_source(&self, source: &RemoteLivePictureSource) {
+        if self
+            .client
+            .borrow()
+            .as_ref()
+            .is_some_and(|client| Rc::ptr_eq(client, &source.client))
+        {
+            self.send(media_server::messages::PlayLivePictureSource {
+                session_id: self.session_id,
+                source_id: self.id,
+                picture_source_id: source.id,
             });
         }
     }
@@ -149,15 +157,13 @@ impl RemoteLiveSource {
         }
     }
 
-    // A disabled video track shows black instead of what it is given, at the size of its pictures, which its keyframes
-    // say, or which comes with this for a source that gives no frames while disabled.
-    pub fn set_enabled(&self, enabled: bool, picture_size: Option<IntSize>) {
+    // A disabled video track shows black instead of what it is given, at the size of what it is given.
+    pub fn set_enabled(&self, enabled: bool) {
         if self.can_send() {
             self.send(media_server::messages::SetLiveSourceEnabled {
                 session_id: self.session_id,
                 source_id: self.id,
                 enabled,
-                picture_size,
             });
         }
     }

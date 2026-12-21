@@ -4,11 +4,14 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+use crate::audio_encoder::AudioEncoder;
 use crate::decode_audio_stream::decode_entire_audio_stream;
 use crate::decoders::registry::decoder_capabilities;
 use crate::ipc_types::media_client::messages as client_messages;
 use crate::ipc_types::media_server::{self, messages};
 use crate::ipc_types::{media_client, media_server as media_server_endpoint};
+use crate::live_audio_source::LiveAudioSource;
+use crate::live_picture_source::LivePictureSource;
 use crate::media_source_extensions::source_buffer_processor::{Command, commands};
 use crate::media_support::{file_media_support, trim_whitespace};
 use crate::playback_manager::{PlaybackManager, PlaybackManagerVideoEdgeRegistry};
@@ -16,10 +19,12 @@ use crate::playback_session::PlaybackSession;
 use crate::query_workers::query_workers;
 use crate::sinks::audio_output_factory::AudioOutputFactory;
 use crate::thread_pool;
+use crate::video_encoder::VideoEncoder;
 use crate::video_presentation::video_presentation_server_connection::VideoPresentationServerConnection;
 use ak::error::ErrorOr;
 use ak::time::Duration;
 use libaudio_rust::channel_map::ChannelMap;
+use libaudio_rust::limits::audio_sample_rate_is_outside_limits;
 use libaudio_rust::output_session::OutputSession;
 use libaudio_rust::sample_specification::SampleSpecification;
 use libcore_rust::anonymous_buffer::{AnonymousBuffer, SharedMemoryMapping, WritableSharedMemoryMapping};
@@ -84,6 +89,10 @@ pub struct ConnectionFromClient {
     video_presentation_connection: RefCell<Option<VideoPresentationChannel>>,
     media_streams: RefCell<HashMap<u64, Arc<IncrementallyPopulatedStream>>>,
     playback_sessions: RefCell<HashMap<u64, Rc<PlaybackSession>>>,
+    audio_encoders: RefCell<HashMap<u64, Rc<AudioEncoder>>>,
+    audio_sources: RefCell<HashMap<u64, LiveAudioSource>>,
+    picture_sources: RefCell<HashMap<u64, Rc<LivePictureSource>>>,
+    video_encoders: RefCell<HashMap<u64, Rc<VideoEncoder>>>,
 
     thread_pool_work_limit: thread_pool::WorkLimit,
 
@@ -116,8 +125,8 @@ struct DemuxedVideoFrames {
     frame_data: AnonymousBuffer,
 }
 
-const MAXIMUM_LIVE_AUDIO_SAMPLE_RATE: u32 = 384_000;
-const MAXIMUM_LIVE_AUDIO_BYTES_PER_MESSAGE: usize = 1024 * 1024;
+const MAXIMUM_AUDIO_SOURCES_PER_CLIENT: usize = 256;
+const MAXIMUM_AUDIO_ENCODERS_PER_CLIENT: usize = 64;
 const MAXIMUM_LIVE_VIDEO_FRAME_BYTES: usize = 32 * 1024 * 1024;
 
 // The audio decodes and video frame demuxes that a client may have queued or running at once.
@@ -125,6 +134,8 @@ const MAXIMUM_THREAD_POOL_WORK_PER_CLIENT: usize = 64;
 
 const MAXIMUM_PLAYBACK_SESSIONS_PER_CLIENT: usize = 1024;
 const MAXIMUM_MEDIA_STREAMS_PER_CLIENT: usize = 1024;
+const MAXIMUM_PICTURE_SOURCES_PER_CLIENT: usize = 256;
+const MAXIMUM_VIDEO_ENCODERS_PER_CLIENT: usize = 64;
 
 impl ConnectionFromClient {
     // The messages of the connection are dispatched on the event loop, whose thread this must be.
@@ -149,6 +160,10 @@ impl ConnectionFromClient {
                 dispatcher,
                 thread_pool_work_limit: thread_pool::WorkLimit::new(MAXIMUM_THREAD_POOL_WORK_PER_CLIENT),
                 playback_sessions: RefCell::new(HashMap::new()),
+                audio_encoders: RefCell::default(),
+                audio_sources: RefCell::new(HashMap::new()),
+                picture_sources: RefCell::new(HashMap::new()),
+                video_encoders: RefCell::new(HashMap::new()),
                 media_streams: RefCell::new(HashMap::new()),
                 video_presentation_connection: RefCell::new(None),
                 next_video_presentation_channel_id: Cell::new(0),
@@ -171,7 +186,22 @@ impl ConnectionFromClient {
         self.dispatcher.dispatch_arrived(&mut handler);
     }
 
+    fn refuse_audio_encoder(&self, encoder_id: u64) {
+        let _ = self
+            .connection
+            .post(client_messages::AudioEncoderRefused { encoder_id });
+    }
+
+    pub(crate) fn audio_encoder_failed(&self, encoder_id: u64) {
+        self.audio_encoders.borrow_mut().remove(&encoder_id);
+        self.refuse_audio_encoder(encoder_id);
+    }
+
     fn die(&self) {
+        self.video_encoders.borrow_mut().clear();
+        self.audio_encoders.borrow_mut().clear();
+        self.audio_sources.borrow_mut().clear();
+        self.picture_sources.borrow_mut().clear();
         let connection = CONNECTIONS.with_borrow_mut(|connections| connections.remove(&self.client_id));
         // A renderer can be connected while the previous one is going away, and the server must stay up for it.
         let a_renderer_remains = CONNECTIONS.with_borrow(|connections| !connections.is_empty());
@@ -444,6 +474,18 @@ fn try_collect<T>(values: impl ExactSizeIterator<Item = T>) -> DecoderErrorOr<Ve
     libmedia_rust::decoder_try_alloc!(collected.try_reserve_exact(values.len()));
     collected.extend(values);
     Ok(collected)
+}
+
+fn live_audio_format(sample_rate: u32, channel_count: u8) -> Result<SampleSpecification, Misbehavior> {
+    if audio_sample_rate_is_outside_limits(u64::from(sample_rate)) {
+        return Err(Misbehavior("Invalid live audio sample rate"));
+    }
+    let channels = match channel_count {
+        1 => ChannelMap::mono(),
+        2 => ChannelMap::stereo(),
+        _ => return Err(Misbehavior("Invalid live audio channel count")),
+    };
+    Ok(SampleSpecification::new(sample_rate, channels))
 }
 
 impl media_server::Handler for Rc<ConnectionFromClient> {
@@ -847,29 +889,6 @@ impl media_server::Handler for Rc<ConnectionFromClient> {
         Ok(())
     }
 
-    fn add_live_audio_source(&mut self, message: messages::AddLiveAudioSource) -> Result<(), Misbehavior> {
-        if message.sample_rate == 0
-            || message.sample_rate > MAXIMUM_LIVE_AUDIO_SAMPLE_RATE
-            || message.channel_count == 0
-            || message.channel_count > 2
-        {
-            return Err(Misbehavior("Invalid live audio format"));
-        }
-        let Some(session) = self.find_playback_session(message.session_id) else {
-            return Ok(());
-        };
-        let channel_map = if message.channel_count == 1 {
-            ChannelMap::mono()
-        } else {
-            ChannelMap::stereo()
-        };
-        session.add_live_audio_source(
-            message.source_id,
-            SampleSpecification::new(message.sample_rate, channel_map),
-            message.label,
-        )
-    }
-
     fn add_live_video_source(&mut self, message: messages::AddLiveVideoSource) -> Result<(), Misbehavior> {
         if let Some(session) = self.find_playback_session(message.session_id) {
             session.add_live_video_source(message.source_id, message.label)?;
@@ -877,18 +896,8 @@ impl media_server::Handler for Rc<ConnectionFromClient> {
         Ok(())
     }
 
-    fn add_to_live_audio_source(&mut self, message: messages::AddToLiveAudioSource) -> Result<(), Misbehavior> {
-        if message.interleaved_samples.len() > MAXIMUM_LIVE_AUDIO_BYTES_PER_MESSAGE {
-            return Err(Misbehavior("Oversized live audio"));
-        }
-        if let Some(session) = self.find_playback_session(message.session_id) {
-            session.add_to_live_audio_source(message.source_id, message.captured_at, &message.interleaved_samples);
-        }
-        Ok(())
-    }
-
     fn add_to_live_video_source(&mut self, message: messages::AddToLiveVideoSource) -> Result<(), Misbehavior> {
-        // Raw video is only made in the media server, for a disabled track.
+        // Raw video comes as pictures in shared memory instead.
         if !ALL_CODEC_IDS.contains(&message.codec_id)
             || track_type_from_codec_id(message.codec_id) != TrackType::Video
             || message.codec_id == CodecID::RawYUV
@@ -910,6 +919,18 @@ impl media_server::Handler for Rc<ConnectionFromClient> {
         Ok(())
     }
 
+    fn play_live_picture_source(&mut self, message: messages::PlayLivePictureSource) -> Result<(), Misbehavior> {
+        let playback = self
+            .find_playback_session(message.session_id)
+            .and_then(|session| session.live_video_source(message.source_id));
+        if let Some(playback) = playback
+            && let Some(source) = self.picture_sources.borrow().get(&message.picture_source_id)
+        {
+            source.add_playback(&playback);
+        }
+        Ok(())
+    }
+
     fn end_live_source(&mut self, message: messages::EndLiveSource) -> Result<(), Misbehavior> {
         if let Some(session) = self.find_playback_session(message.session_id) {
             session.end_live_source(message.source_id);
@@ -918,13 +939,8 @@ impl media_server::Handler for Rc<ConnectionFromClient> {
     }
 
     fn set_live_source_enabled(&mut self, message: messages::SetLiveSourceEnabled) -> Result<(), Misbehavior> {
-        if let Some(size) = message.picture_size
-            && (size.is_empty() || video_frame_exceeds_limits(size.width() as u64, size.height() as u64))
-        {
-            return Err(Misbehavior("Invalid live source picture size"));
-        }
         if let Some(session) = self.find_playback_session(message.session_id) {
-            session.set_live_source_enabled(message.source_id, message.enabled, message.picture_size);
+            session.set_live_source_enabled(message.source_id, message.enabled);
         }
         Ok(())
     }
@@ -932,6 +948,181 @@ impl media_server::Handler for Rc<ConnectionFromClient> {
     fn remove_live_source(&mut self, message: messages::RemoveLiveSource) -> Result<(), Misbehavior> {
         if let Some(session) = self.find_playback_session(message.session_id) {
             session.remove_live_source(message.seek_request_id, message.source_id);
+        }
+        Ok(())
+    }
+
+    fn create_live_audio_source(&mut self, message: messages::CreateLiveAudioSource) -> Result<(), Misbehavior> {
+        let mut sources = self.audio_sources.borrow_mut();
+        if sources.contains_key(&message.audio_source_id) {
+            return Err(Misbehavior("Duplicate live audio source ID"));
+        }
+        if sources.len() >= MAXIMUM_AUDIO_SOURCES_PER_CLIENT {
+            // Each subscription to an unavailable source receives its own refusal.
+            return Ok(());
+        }
+        sources.insert(message.audio_source_id, LiveAudioSource::default());
+        Ok(())
+    }
+
+    fn destroy_live_audio_source(&mut self, message: messages::DestroyLiveAudioSource) -> Result<(), Misbehavior> {
+        self.audio_sources.borrow_mut().remove(&message.audio_source_id);
+        Ok(())
+    }
+
+    fn add_samples_to_live_audio_source(
+        &mut self,
+        message: messages::AddSamplesToLiveAudioSource,
+    ) -> Result<(), Misbehavior> {
+        let frame_size = usize::from(message.channel_count).wrapping_mul(size_of::<f32>());
+        let size = message.interleaved_samples.len();
+        if audio_sample_rate_is_outside_limits(u64::from(message.sample_rate))
+            || !(1..=32).contains(&message.channel_count)
+            || size == 0
+            || !size.is_multiple_of(frame_size)
+            || size > frame_size.wrapping_mul(message.sample_rate as usize)
+            || message.start_time_ns < 0
+        {
+            return Err(Misbehavior("Invalid live audio block"));
+        }
+        if let Some(source) = self.audio_sources.borrow_mut().get_mut(&message.audio_source_id) {
+            source.add_samples(
+                message.captured_at,
+                Duration::from_nanoseconds(message.start_time_ns),
+                message.sample_rate,
+                message.channel_count,
+                &message.interleaved_samples,
+            );
+        }
+        let _ = self.connection.post(client_messages::LiveAudioSamplesTaken {
+            audio_source_id: message.audio_source_id,
+        });
+        Ok(())
+    }
+
+    fn play_live_audio_source(&mut self, message: messages::PlayLiveAudioSource) -> Result<(), Misbehavior> {
+        let format = live_audio_format(message.sample_rate, message.channel_count)?;
+        if let Some(session) = self.find_playback_session(message.session_id) {
+            let mut sources = self.audio_sources.borrow_mut();
+            session.play_live_audio_source(
+                message.source_id,
+                sources.get_mut(&message.audio_source_id),
+                format,
+                message.label,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn create_live_picture_source(&mut self, message: messages::CreateLivePictureSource) -> Result<(), Misbehavior> {
+        let mut sources = self.picture_sources.borrow_mut();
+        if sources.contains_key(&message.picture_source_id) {
+            return Err(Misbehavior("Duplicate live picture source ID"));
+        }
+        if sources.len() >= MAXIMUM_PICTURE_SOURCES_PER_CLIENT {
+            return Err(Misbehavior("Too many live picture sources"));
+        }
+        sources.insert(
+            message.picture_source_id,
+            LivePictureSource::new(self.event_loop.clone()),
+        );
+        Ok(())
+    }
+
+    fn set_live_picture_source_feed(&mut self, message: messages::SetLivePictureSourceFeed) -> Result<(), Misbehavior> {
+        if let Some(source) = self.picture_sources.borrow().get(&message.picture_source_id) {
+            source.set_feed(self.event_loop.clone(), message.pictures);
+        }
+        Ok(())
+    }
+
+    fn destroy_live_picture_source(&mut self, message: messages::DestroyLivePictureSource) -> Result<(), Misbehavior> {
+        self.picture_sources.borrow_mut().remove(&message.picture_source_id);
+        Ok(())
+    }
+
+    fn add_black_picture_to_live_picture_source(
+        &mut self,
+        message: messages::AddBlackPictureToLivePictureSource,
+    ) -> Result<(), Misbehavior> {
+        let size = message.size;
+        if size.is_empty() || video_frame_exceeds_limits(size.width() as u64, size.height() as u64) {
+            return Err(Misbehavior("Invalid black picture size"));
+        }
+        if let Some(source) = self.picture_sources.borrow().get(&message.picture_source_id) {
+            source.add_black_picture(size);
+        }
+        Ok(())
+    }
+
+    fn create_audio_encoder(&mut self, message: messages::CreateAudioEncoder) -> Result<(), Misbehavior> {
+        let mut encoders = self.audio_encoders.borrow_mut();
+        if encoders.contains_key(&message.encoder_id) {
+            return Err(Misbehavior("Duplicate audio encoder ID"));
+        }
+        if message.codec_id != CodecID::Opus {
+            return Err(Misbehavior("Unsupported audio encoder codec"));
+        }
+        if encoders.len() < MAXIMUM_AUDIO_ENCODERS_PER_CLIENT
+            && let Some(source) = self.audio_sources.borrow_mut().get_mut(&message.audio_source_id)
+            && let Some(encoder) =
+                AudioEncoder::try_create(message.encoder_id, self.connection.clone(), self.weak_self.clone())
+        {
+            source.add_encoder(&encoder);
+            encoders.insert(message.encoder_id, encoder);
+        } else {
+            self.refuse_audio_encoder(message.encoder_id);
+        }
+        Ok(())
+    }
+
+    fn destroy_audio_encoder(&mut self, message: messages::DestroyAudioEncoder) -> Result<(), Misbehavior> {
+        self.audio_encoders.borrow_mut().remove(&message.encoder_id);
+        Ok(())
+    }
+
+    fn audio_frame_taken(&mut self, message: messages::AudioFrameTaken) -> Result<(), Misbehavior> {
+        if let Some(encoder) = self.audio_encoders.borrow().get(&message.encoder_id) {
+            encoder.frame_taken();
+        }
+        Ok(())
+    }
+
+    fn create_video_encoder(&mut self, message: messages::CreateVideoEncoder) -> Result<(), Misbehavior> {
+        let mut encoders = self.video_encoders.borrow_mut();
+        if encoders.contains_key(&message.encoder_id) {
+            return Err(Misbehavior("Duplicate video encoder ID"));
+        }
+        if encoders.len() >= MAXIMUM_VIDEO_ENCODERS_PER_CLIENT {
+            return Err(Misbehavior("Too many video encoders"));
+        }
+        if message.codec_id != CodecID::VP8 {
+            return Err(Misbehavior("Unsupported video encoder codec"));
+        }
+        let sources = self.picture_sources.borrow();
+        let source = sources.get(&message.picture_source_id);
+        let encoder = VideoEncoder::new(
+            message.encoder_id,
+            message.codec_id,
+            source,
+            self.connection.clone(),
+            self.event_loop.clone(),
+        );
+        encoders.insert(message.encoder_id, encoder);
+        Ok(())
+    }
+
+    fn destroy_video_encoder(&mut self, message: messages::DestroyVideoEncoder) -> Result<(), Misbehavior> {
+        self.video_encoders.borrow_mut().remove(&message.encoder_id);
+        Ok(())
+    }
+
+    fn request_video_encoder_keyframe(
+        &mut self,
+        message: messages::RequestVideoEncoderKeyframe,
+    ) -> Result<(), Misbehavior> {
+        if let Some(encoder) = self.video_encoders.borrow().get(&message.encoder_id) {
+            encoder.request_keyframe();
         }
         Ok(())
     }

@@ -22,6 +22,7 @@ pub(crate) mod counters;
 pub(crate) mod fc_run_cache;
 pub(crate) mod first_paint_text;
 pub(crate) mod flex_formatting_context;
+pub(crate) mod float_shapes;
 pub mod formatting_context;
 pub(crate) mod fragment_overflow;
 pub(crate) mod fragment_tree;
@@ -116,7 +117,7 @@ pub(crate) use geometry::{
 };
 pub(crate) use host_tables::{ArenaHandle, HostTables};
 pub(crate) use layout_node_arena::HeldNode as ArenaHeldNode;
-pub(crate) use layout_node_arena::{ElementInstall, StyledRows};
+pub(crate) use layout_node_arena::StyledRows;
 pub(crate) use layout_pass::LayoutPass;
 pub(crate) use node_facts::NodeFacts;
 pub(crate) use rendered_text::{PublishedTextSlot, RenderedText, RenderedTextBoundary, TextFragments};

@@ -9,6 +9,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/AllocationTrace.h>
 #include <AK/Debug.h>
 #include <AK/JsonArray.h>
 #include <AK/JsonObject.h>
@@ -71,6 +72,7 @@
 #include <LibWeb/HTML/LocalTraversableNavigable.h>
 #include <LibWeb/HTML/NavigableContainer.h>
 #include <LibWeb/HTML/RemoteNavigable.h>
+#include <LibWeb/HTML/Scripting/DevToolsConsole.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
 #include <LibWeb/HTML/SessionHistoryEntry.h>
@@ -173,6 +175,8 @@ void ConnectionFromClient::did_destroy_compositor_context(Web::CompositorContext
 
 void ConnectionFromClient::die()
 {
+    // Immediate termination skips atexit handlers.
+    AK::AllocationTrace::finish();
     Core::Process::terminate_immediately(0);
 }
 
@@ -369,15 +373,6 @@ void ConnectionFromClient::navigate_to_a_javascript_url(Web::PageId page_id, Web
         return;
     }
     async_did_fail_navigation_population(page_id, navigable_id, move(navigation_id), Web::HTML::ResponseBodyAdopted::No);
-}
-
-void ConnectionFromClient::run_navigation_unload_check(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id, Web::HTML::UnloadPromptShown unload_prompt_shown)
-{
-    if (auto page = this->page(page_id); page.has_value()) {
-        page->run_navigation_unload_check(navigable_id, navigation_id, unload_prompt_shown);
-        return;
-    }
-    async_did_complete_navigation_unload_check(page_id, navigable_id, move(navigation_id), false);
 }
 
 void ConnectionFromClient::navigation_ended(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id)
@@ -770,25 +765,19 @@ void ConnectionFromClient::stop_loading(Web::PageId page_id)
         page->page().local_traversable()->stop_loading();
 }
 
-void ConnectionFromClient::run_beforeunload_check(Web::PageId page_id, Web::HTML::CrossProcessId check_id, Vector<Web::HTML::CrossProcessId> navigable_ids, Optional<Web::HTML::SessionHistoryEntryDescriptor> target_entry, Optional<Web::HTML::UserNavigationInvolvement> user_involvement_for_navigate_event, Web::HTML::UnloadPromptShown unload_prompt_shown)
+void ConnectionFromClient::run_beforeunload_check(Web::PageId page_id, Web::HTML::CrossProcessId check_id, Vector<Web::HTML::CrossProcessId> document_ids, Optional<Utf16String> navigation_id, Optional<Web::HTML::SessionHistoryEntryDescriptor> target_entry, Optional<Web::HTML::UserNavigationInvolvement> user_involvement_for_navigate_event, Web::HTML::UnloadPromptShown unload_prompt_shown)
 {
     auto page = this->page(page_id);
     if (!page.has_value()) {
-        async_beforeunload_check_result(page_id, check_id, Web::HTML::CheckIfUnloadingIsCanceledResult::Continue, unload_prompt_shown);
+        async_beforeunload_check_result(page_id, check_id, navigation_id.has_value() ? Web::HTML::CheckIfUnloadingIsCanceledResult::CanceledByNavigate : Web::HTML::CheckIfUnloadingIsCanceledResult::Continue, unload_prompt_shown);
         return;
     }
 
-    page->page().history_executor().run_ui_beforeunload_check(move(navigable_ids), move(target_entry), user_involvement_for_navigate_event, unload_prompt_shown, GC::create_function(Web::HTML::main_thread_event_loop().heap(), GC::captures(make_weak_ptr<ConnectionFromClient>(), page_id, check_id), [](auto& connection, auto& page_id, auto& check_id, Web::HTML::CheckIfUnloadingIsCanceledResult result, Web::HTML::UnloadPromptShown unload_prompt_shown) {
+    page->page().history_executor().run_ui_beforeunload_check(check_id, move(document_ids), move(navigation_id), move(target_entry), user_involvement_for_navigate_event, unload_prompt_shown, GC::create_function(Web::HTML::main_thread_event_loop().heap(), GC::captures(make_weak_ptr<ConnectionFromClient>(), page_id, check_id), [](auto& connection, auto& page_id, auto& check_id, Web::HTML::CheckIfUnloadingIsCanceledResult result, Web::HTML::UnloadPromptShown unload_prompt_shown) {
         if (!connection)
             return;
         connection->async_beforeunload_check_result(page_id, check_id, result, unload_prompt_shown);
     }));
-}
-
-void ConnectionFromClient::unload_check_result(Web::PageId page_id, Web::HTML::CrossProcessId check_id, Web::HTML::CheckIfUnloadingIsCanceledResult result)
-{
-    if (auto page = this->page(page_id); page.has_value())
-        page->did_receive_unload_check_result(check_id, result);
 }
 
 void ConnectionFromClient::discard_embedded_page(Web::PageId page_id)
@@ -850,7 +839,7 @@ void ConnectionFromClient::populate_history_entry_document(Web::PageId page_id, 
         }));
 }
 
-void ConnectionFromClient::run_changing_navigable_history_job(Web::PageId page_id, Web::HTML::CrossProcessId operation_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::SessionHistoryEntryDescriptor target_entry, Web::HTML::UserNavigationInvolvement user_involvement, Optional<Web::Bindings::NavigationType> navigation_type, Optional<Utf16String> finalized_navigation_id, bool ongoing_navigation_is_traversal, bool needs_population)
+void ConnectionFromClient::run_changing_navigable_history_job(Web::PageId page_id, Web::HTML::CrossProcessId operation_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::SessionHistoryEntryDescriptor target_entry, Web::HTML::UserNavigationInvolvement user_involvement, Optional<Web::Bindings::NavigationType> navigation_type, Optional<Utf16String> finalized_navigation_id, bool ongoing_navigation_is_traversal, Web::HTML::HistoryStepPopulation population)
 {
     auto page = this->page(page_id);
     if (!page.has_value()) {
@@ -858,7 +847,7 @@ void ConnectionFromClient::run_changing_navigable_history_job(Web::PageId page_i
         return;
     }
 
-    page->page().history_executor().run_ui_changing_navigable_history_job(operation_id, navigable_id, move(target_entry), user_involvement, navigation_type, move(finalized_navigation_id), ongoing_navigation_is_traversal, needs_population, GC::create_function(Web::HTML::main_thread_event_loop().heap(), GC::captures(make_weak_ptr<ConnectionFromClient>(), page_id, operation_id, navigable_id), [](auto& connection, auto& page_id, auto& operation_id, auto& navigable_id, Web::HTML::ChangingNavigableHistoryStepJobDisposition disposition, bool update_only) {
+    page->page().history_executor().run_ui_changing_navigable_history_job(operation_id, navigable_id, move(target_entry), user_involvement, navigation_type, move(finalized_navigation_id), ongoing_navigation_is_traversal, population, GC::create_function(Web::HTML::main_thread_event_loop().heap(), GC::captures(make_weak_ptr<ConnectionFromClient>(), page_id, operation_id, navigable_id), [](auto& connection, auto& page_id, auto& operation_id, auto& navigable_id, Web::HTML::ChangingNavigableHistoryStepJobDisposition disposition, bool update_only) {
         if (!connection)
             return;
         connection->async_changing_navigable_history_job_ready(page_id, operation_id, navigable_id, disposition, update_only);
@@ -1031,7 +1020,7 @@ void ConnectionFromClient::unfullscreen_navigable_container(Web::PageId page_id,
 
     // 12.6. If container's iframe fullscreen flag is set, break.
     auto* iframe = container ? as_if<Web::HTML::HTMLIFrameElement>(*container) : nullptr;
-    if (!container || (iframe && iframe->iframe_fullscreen_flag()) || !container->document().is_fully_active() || !container->document().fullscreen_element()) {
+    if (!container || (iframe && Web::HTML::iframe_fullscreen_flag(*iframe)) || !container->document().is_fully_active() || !container->document().fullscreen_element()) {
         // The collection ends here, and the requesting process finishes its exit with the documents it holds.
         async_navigable_container_unfullscreen_complete(page_id, navigable_id);
         return;
@@ -2674,6 +2663,16 @@ void ConnectionFromClient::start_sending_console_output(Web::PageId page_id, boo
 {
     if (auto page = this->page(page_id); page.has_value())
         page->start_sending_console_output(messages, errors);
+}
+
+void ConnectionFromClient::log_console_warning(Web::PageId page_id, Web::HTML::CrossProcessId document_id, String message)
+{
+    auto page = this->page(page_id);
+    if (!page.has_value() || !page->page().has_local_traversable())
+        return;
+    auto document = page->page().local_traversable()->active_document();
+    if (document && document->id() == document_id)
+        Web::HTML::log_console_warning(*document, move(message));
 }
 
 void ConnectionFromClient::get_dom_node_inner_html(Web::PageId page_id, Web::UniqueNodeID node_id)
@@ -4381,32 +4380,19 @@ void ConnectionFromClient::request_close(Web::PageId page_id)
     }
 }
 
-void ConnectionFromClient::request_close_preflight(Web::PageId page_id, u64 request_id)
-{
-    auto page = this->page(page_id);
-    if (!page.has_value()) {
-        async_did_complete_close_preflight(page_id, request_id, false);
-        return;
-    }
-
-    auto* traversable = as_if<Web::HTML::LocalTraversableNavigable>(page->page().top_level_traversable().ptr());
-    if (!traversable) {
-        async_did_complete_close_preflight(page_id, request_id, true);
-        return;
-    }
-
-    traversable->request_close_preflight(GC::create_function(GC::Heap::the(), GC::captures(make_weak_ptr<ConnectionFromClient>(), page_id, request_id), [](auto& connection, auto& page_id, auto& request_id, bool approved) {
-        if (!connection)
-            return;
-        connection->async_did_complete_close_preflight(page_id, request_id, approved);
-    }));
-}
-
 void ConnectionFromClient::request_close_without_prompting(Web::PageId page_id)
 {
     if (auto page = this->page(page_id); page.has_value()) {
         if (auto* traversable = as_if<Web::HTML::LocalTraversableNavigable>(page->page().top_level_traversable().ptr()))
             traversable->close_top_level_traversable(Web::HTML::LocalTraversableNavigable::PromptToUnload::No);
+    }
+}
+
+void ConnectionFromClient::traversable_close_canceled(Web::PageId page_id)
+{
+    if (auto page = this->page(page_id); page.has_value()) {
+        if (auto* traversable = as_if<Web::HTML::LocalTraversableNavigable>(page->page().top_level_traversable().ptr()))
+            traversable->did_cancel_close();
     }
 }
 

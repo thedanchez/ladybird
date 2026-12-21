@@ -5,6 +5,7 @@
  */
 
 use core::cell::RefCell;
+use liballocator::Vector;
 use std::collections::HashSet;
 
 use ak::Utf16String;
@@ -123,11 +124,18 @@ fn clamp(value: f64, min: f64, max: f64) -> f64 {
     value
 }
 
-/// The native functions of Array.prototype.push, shift, slice and splice, which JIT code knows.
+/// The native functions of Array.prototype.concat, pop, push, shift, slice and splice, which JIT code knows.
+pub(crate) static CONCAT_FUNCTION: RawNativeFunctionPointer = raw_native!(ArrayPrototype::concat);
+pub(crate) static POP_FUNCTION: RawNativeFunctionPointer = raw_native!(ArrayPrototype::pop);
 pub(crate) static PUSH_FUNCTION: RawNativeFunctionPointer = raw_native!(ArrayPrototype::push);
 pub(crate) static SHIFT_FUNCTION: RawNativeFunctionPointer = raw_native!(ArrayPrototype::shift);
 pub(crate) static SLICE_FUNCTION: RawNativeFunctionPointer = raw_native!(ArrayPrototype::slice);
 pub(crate) static SPLICE_FUNCTION: RawNativeFunctionPointer = raw_native!(ArrayPrototype::splice);
+/// %Array.prototype.entries%, %Array.prototype.keys%, and %Array.prototype.values%, which is also
+/// %Array.prototype%[@@iterator], which JIT code calls through runtime helpers.
+pub(crate) static ENTRIES_FUNCTION: RawNativeFunctionPointer = raw_native!(ArrayPrototype::entries);
+pub(crate) static KEYS_FUNCTION: RawNativeFunctionPointer = raw_native!(ArrayPrototype::keys);
+pub(crate) static VALUES_FUNCTION: RawNativeFunctionPointer = raw_native!(ArrayPrototype::values);
 
 impl ArrayPrototype {
     pub fn create(vm: &Vm, realm: Gc<Realm>) -> Gc<ArrayPrototype> {
@@ -149,9 +157,9 @@ impl ArrayPrototype {
             };
 
         define_native_function(&names.at, raw_native!(ArrayPrototype::at), 1);
-        define_native_function(&names.concat, raw_native!(ArrayPrototype::concat), 1);
+        define_native_function(&names.concat, CONCAT_FUNCTION, 1);
         define_native_function(&names.copyWithin, raw_native!(ArrayPrototype::copy_within), 2);
-        define_native_function(&names.entries, raw_native!(ArrayPrototype::entries), 0);
+        define_native_function(&names.entries, ENTRIES_FUNCTION, 0);
         define_native_javascript_backed_function(&names.every, intrinsics.every_array_prototype_function(vm));
         define_native_function(&names.fill, raw_native!(ArrayPrototype::fill), 1);
         define_native_javascript_backed_function(&names.filter, intrinsics.filter_array_prototype_function(vm));
@@ -168,10 +176,10 @@ impl ArrayPrototype {
         define_native_function(&names.includes, raw_native!(ArrayPrototype::includes), 1);
         define_native_function(&names.indexOf, raw_native!(ArrayPrototype::index_of), 1);
         define_native_function(&names.join, raw_native!(ArrayPrototype::join), 1);
-        define_native_function(&names.keys, raw_native!(ArrayPrototype::keys), 0);
+        define_native_function(&names.keys, KEYS_FUNCTION, 0);
         define_native_function(&names.lastIndexOf, raw_native!(ArrayPrototype::last_index_of), 1);
         define_native_javascript_backed_function(&names.map, intrinsics.map_array_prototype_function(vm));
-        define_native_function(&names.pop, raw_native!(ArrayPrototype::pop), 0);
+        define_native_function(&names.pop, POP_FUNCTION, 0);
         define_native_function(&names.push, PUSH_FUNCTION, 1);
         define_native_javascript_backed_function(&names.reduce, intrinsics.reduce_array_prototype_function(vm));
         define_native_javascript_backed_function(
@@ -190,7 +198,7 @@ impl ArrayPrototype {
         define_native_function(&names.toSpliced, raw_native!(ArrayPrototype::to_spliced), 2);
         define_native_function(&names.toString, raw_native!(ArrayPrototype::to_string), 0);
         define_native_function(&names.unshift, raw_native!(ArrayPrototype::unshift), 1);
-        define_native_function(&names.values, raw_native!(ArrayPrototype::values), 0);
+        define_native_function(&names.values, VALUES_FUNCTION, 0);
         define_native_function(&names.with, raw_native!(ArrayPrototype::with), 2);
 
         // Use define_direct_property here instead of define_native_function so that
@@ -258,6 +266,12 @@ impl ArrayPrototype {
 
     // 23.1.3.2 Array.prototype.concat ( ...items ), https://tc39.es/ecma262/#sec-array.prototype.concat
     fn concat(vm: &Vm) -> ThrowCompletionOr<Value> {
+        if vm.argument_count() == 1
+            && let Some(result) = try_concat_arrays(vm, vm.this_value(), vm.argument(0))
+        {
+            return Ok(result);
+        }
+
         let this_object = vm.this_value().to_object(vm)?;
 
         let result = array_species_create_result(vm, &this_object, 0)?;
@@ -509,6 +523,22 @@ impl ArrayPrototype {
         } else {
             min(relative_end, length as f64)
         } as u64;
+
+        // OPTIMIZATION: A whole-array fill can allocate its final storage once and dirty the cards of
+        //               existing storage in one go. Check after coercing the bounds, which can run JavaScript.
+        // NB: A holey array can have billions of elements without any backing storage. Limit the amount
+        //     we allocate up front for it to 128 MiB of values.
+        const MAX_FILL_CAPACITY: u64 = 1 << 24;
+        if from == 0
+            && to == length
+            && (1..=MAX_FILL_CAPACITY).contains(&length)
+            && let Some(array) = this_object.downcast::<Array>()
+            && u64::from(array.indexed_array_like_size()) == length
+            && can_write_array_elements_directly(&array)
+        {
+            array.fill_indexed_elements(vm.argument(0));
+            return Ok(Value::from_object(this_object));
+        }
 
         for i in from..to {
             this_object.set(vm, &property_key(i), vm.argument(0), ShouldThrowExceptions::Yes)?;
@@ -1405,7 +1435,7 @@ impl ArrayPrototype {
         let separator = Utf16View::Ascii(b",");
 
         // 4. Let R be the empty String.
-        let mut builder = Vec::new();
+        let mut builder = Vector::new();
 
         // 5. Let k be 0.
         // 6. Repeat, while k < len,
@@ -1929,10 +1959,39 @@ fn can_spread_in_concat(vm: &Vm, array: &Array, concat_spreadable_key: &Property
         && (shape.property_count() == 0 || shape.lookup(concat_spreadable_key).is_none())
 }
 
+/// Concatenate two packed or empty arrays without invoking user code. The initial shape
+/// rules out own constructor and @@isConcatSpreadable properties and gives both arrays
+/// the current realm's %Array.prototype%.
+pub(crate) fn try_concat_arrays(vm: &Vm, receiver: Value, argument: Value) -> Option<Value> {
+    if !receiver.is_object() || !argument.is_object() {
+        return None;
+    }
+    let realm = vm.current_realm()?;
+    let shape = realm.intrinsics().new_array_shape_if_created()?;
+    let packed = |array: &Gc<Array>| array.shape() == shape && is_simple_packed_or_empty_array(array);
+    let left = receiver.as_object().downcast::<Array>().filter(packed)?;
+    let right = argument.as_object().downcast::<Array>().filter(packed)?;
+    left.indexed_array_like_size()
+        .checked_add(right.indexed_array_like_size())?;
+    if !realm_watchpoints::array_species_is_unchanged(vm, realm)
+        || !realm_watchpoints::array_prototypes_have_no_is_concat_spreadable(vm, realm)
+    {
+        return None;
+    }
+
+    let result = Array::create(vm, realm, 0, None).must();
+    for source in [left, right] {
+        if source.indexed_storage_kind() == IndexedStorageKind::Packed {
+            result.indexed_append_packed_elements_of(&source);
+        }
+    }
+    Some(Value::from_object(result))
+}
+
 /// Shift an array without invoking user code, or decline before changing anything.
 pub(crate) fn try_shift_array(object: Gc<Object>) -> Option<Value> {
     let array = object.downcast::<Array>()?;
-    if !can_use_packed_shift_fast_path(&array) && !can_use_holey_shift_fast_path(&array) {
+    if !array.length_is_writable() || !can_write_array_elements_directly(&array) {
         return None;
     }
     if array.indexed_array_like_size() == 0 {
@@ -1942,22 +2001,15 @@ pub(crate) fn try_shift_array(object: Gc<Object>) -> Option<Value> {
     Some(if first.is_empty() { Value::UNDEFINED } else { first })
 }
 
-fn can_use_packed_shift_fast_path(array: &Array) -> bool {
-    // Packed: every index in [0, size) is an own property, so memmove semantics match the spec even if the prototype
-    // chain has indexed properties (HasProperty never escapes to the proto) and even if the array is non-extensible
-    // (no new own properties are created).
-    array.is_simple_packed_array() && array.length_is_writable()
-}
-
-fn can_use_holey_shift_fast_path(array: &Array) -> bool {
-    // Holey: the spec path uses HasProperty + Get on every index, so a poisoned prototype changes the outcome on holes.
-    // A set() on a hole slot also creates a new own property, which a non-extensible array rejects with TypeError.
-    !array.is_proxy_target()
-        && !array.may_interfere_with_indexed_property_access()
-        && array.indexed_storage_kind() == IndexedStorageKind::Holey
-        && array.default_prototype_chain_intact()
-        && array.extensible()
-        && array.length_is_writable()
+/// A packed array already has an own data property at every index below its length.
+/// Writing into a hole can invoke an inherited setter or fail on a non-extensible array.
+fn can_write_array_elements_directly(array: &Array) -> bool {
+    array.is_simple_packed_array()
+        || (array.indexed_storage_kind() == IndexedStorageKind::Holey
+            && !array.is_proxy_target()
+            && !array.may_interfere_with_indexed_property_access()
+            && array.extensible()
+            && array.default_prototype_chain_intact())
 }
 
 fn fast_array_species_result(object: Gc<Object>) -> Option<Gc<Array>> {

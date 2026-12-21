@@ -306,6 +306,7 @@ interface Internals {
     undefined setAccessibilityFocusTarget(Element element);
     undefined setAccessibilityInterested();
     undefined setListenForDOMMutations();
+    [ImplementedIn=Rust] DOMString getEchoServerHostname();
     unsigned short getEchoServerPort();
     unsigned short getHttpsEchoServerPort();
 
@@ -361,6 +362,7 @@ interface Internals {
     boolean canvasHasUnpresentedContent(HTMLCanvasElement canvas);
     [ImplementedIn=Rust] undefined crashRemoteFrameProcesses();
     [ImplementedIn=Rust] long webContentProcessId();
+    [ImplementedIn=Rust] boolean isWindowInThisProcess(WindowProxy window);
     // The URLs of the documents this process has not collected yet, whether or not they are still displayed.
     sequence<USVString> documentsInThisProcess();
     // Whether the object lives in the realm of a window whose document has been destroyed, which the object keeps alive.
@@ -378,6 +380,10 @@ interface Internals {
     // Uses up this navigable's navigations and history updates until the state reset between tests, as if the page had
     // just made as many as the rate limit allows.
     undefined exhaustNavigationRateLimit();
+
+    DOMString documentSource(Document document);
+    USVString highlightedSource(Document document);
+    sequence<DOMString> debuggerSources(Document document);
 
     boolean hasHTMLParserEndState(Document document);
     boolean htmlParserBodyIsExhausted(Document document);
@@ -405,6 +411,8 @@ interface Internals {
     [ImplementedIn=Rust] DOMString cameraState();
     // Whether this process has a capture waiting on the AudioServer for its device.
     boolean audioCaptureIsPending();
+    // Supply interleaved PCM to a track with an idle producer.
+    undefined deliverAudioFrames(MediaStreamTrack track, unsigned long sampleRate, sequence<float> samples, optional unsigned long channels = 1);
     // A live video track that keeps delivering the encoded frames of the media's first video track, the way a track
     // received from a peer does.
     MediaStreamTrack createEncodedVideoTrack(BufferSource media);

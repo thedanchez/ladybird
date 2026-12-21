@@ -241,6 +241,7 @@ endpoint HubServer
     pip_did_resize(u64 view_id, Gfx::IntSize size) =|
     pip_did_close(u64 view_id, bool video_keeps_playing) =|
     extension_sidebar_opened(u64 view_id) =|
+    extension_command_activated(u64 view_id, String shortcut) =|
     extension_action_clicked(u64 owner_view_id, String extension_id, bool sidebar) =|
     // The items of the extension for the menu of its toolbar button, which a click names as those of a context menu.
     extension_button_menu_items(u64 owner_view_id, String extension_id) => (Vector<WebView::ExtensionMenu> menus)
@@ -319,6 +320,7 @@ endpoint HubServer
     view_enqueue_drag_event(u64 view_id, u64 input_id, Web::DragEvent event) =|
     view_enqueue_pinch_event(u64 view_id, Web::PinchEvent event) =|
     view_load(u64 view_id, Optional<URL::URL> url, Web::Bindings::NavigationHistoryBehavior history_behavior) =|
+    view_check_single_word_search(u64 view_id, u64 lookup_id, String input) =|
     view_load_html(u64 view_id, ByteString html) =|
     view_find_in_page(u64 view_id, Utf16String query, AK::CaseSensitivity case_sensitivity) =|
     view_set_window_position(u64 view_id, Gfx::IntPoint position) =|
@@ -377,6 +379,8 @@ endpoint HubServer
     view_alert_closed(u64 view_id) =|
     view_confirm_closed(u64 view_id, bool accepted) =|
     view_prompt_closed(u64 view_id, Optional<Utf16String> response) =|
+    // username: nothing if the user gave no credentials.
+    view_authentication_closed(u64 view_id, u64 request_id, Optional<Utf16String> username, Utf16String password) =|
     view_color_picker_update(u64 view_id, Optional<Color> picked_color, Web::HTML::ColorPickerUpdateState state) =|
     view_date_picker_closed(u64 view_id, Optional<Utf16String> picked_value) =|
     view_select_dropdown_closed(u64 view_id, u64 request_id, Optional<u32> selected_item_id) =|

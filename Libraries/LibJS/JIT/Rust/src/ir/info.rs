@@ -50,12 +50,14 @@ impl NodeProperties {
         let call = intrinsic
             .helper_call()
             .expect("intrinsics called through a helper have one");
-        // NB: Helpers that answer with a number or a boolean make no
-        //     cells.
+        // NB: Helpers that answer with a number or a boolean, and lookups,
+        //     make no cells. Objects leave their shapes where a helper writes
+        //     shapes, which may invalidate the code.
         Self {
             allocates: matches!(call.result, HelperResult::String | HelperResult::Value),
             reads: call.reads,
             writes: call.writes,
+            runs_code: call.writes.intersects(Locations::SHAPES),
             ..Self::CALL
         }
     }
@@ -377,6 +379,9 @@ impl Op<'_> {
             }
             Op::CheckTypedArray => OpInfo::check(ExitKind::BadElements, I::TAGGED),
             Op::CheckArray => OpInfo::check(ExitKind::BadType, I::TAGGED),
+            // NB: The class of an object never changes.
+            Op::CheckDate => OpInfo::check(ExitKind::BadType, I::TAGGED),
+            Op::LoadDateValue => OpInfo::pure(I::POINTER).with_properties(P::reading(Locations::DATES)),
             Op::CheckPropertyAbsenceCacheable => OpInfo::check(ExitKind::BadShape, I::TAGGED),
             Op::CheckNonNegativeInt32 => OpInfo::check(ExitKind::Overflow, I::INT32),
             Op::CheckUint32IsInt32 => OpInfo::check(ExitKind::NotInt32, I::INT32),
@@ -404,6 +409,20 @@ impl Op<'_> {
                         I::Exactly(&[Repr::Pointer, Repr::Int32, Repr::Int32, Repr::Pointer])
                     }
                     _ => I::Exactly(&[Repr::Pointer, Repr::Int32, Repr::Tagged]),
+                };
+                OpInfo::pure(inputs).with_properties(P::writing(Locations::ELEMENTS))
+            }
+            // NB: DataViews and typed arrays may share their buffers, whose
+            //     bytes are all ELEMENTS.
+            Op::LoadDataViewValue { .. } => {
+                OpInfo::pure(I::Exactly(&[Repr::Pointer, Repr::Int32, Repr::Int32, Repr::Pointer]))
+                    .with_properties(P::reading(Locations::ELEMENTS))
+            }
+            Op::StoreDataViewValue { element } => {
+                let inputs = if element.is_float() {
+                    I::Exactly(&[Repr::Pointer, Repr::Int32, Repr::Float64, Repr::Int32, Repr::Pointer])
+                } else {
+                    I::Exactly(&[Repr::Pointer, Repr::Int32, Repr::Int32, Repr::Int32, Repr::Pointer])
                 };
                 OpInfo::pure(inputs).with_properties(P::writing(Locations::ELEMENTS))
             }
@@ -548,7 +567,7 @@ impl Op<'_> {
                 ..P::PURE
             }),
             Op::UnboxInt32 | Op::UnboxDouble => OpInfo::pure(I::TAGGED),
-            Op::Int32Abs | Op::Int32ToFloat64 => OpInfo::pure(I::INT32),
+            Op::Int32Abs | Op::Int32CountLeadingZeros | Op::Int32ToFloat64 => OpInfo::pure(I::INT32),
             Op::Int32Min | Op::Int32Max | Op::Uint32Min | Op::Uint32ShiftRight => OpInfo::pure(I::INT32_2),
             Op::BoolToInt32 => OpInfo::pure(I::BOOL),
             Op::BoxFloat64 => OpInfo::pure(I::FLOAT64).never_empty(),
@@ -559,13 +578,23 @@ impl Op<'_> {
             Op::CallFloat64Function { function } => {
                 let inputs = match function {
                     Float64Function::Random => I::POINTER,
-                    Float64Function::Pow => I::FLOAT64_2,
+                    Float64Function::DateNow => I::NONE,
+                    Float64Function::Pow | Float64Function::Atan2 => I::FLOAT64_2,
                     _ => I::FLOAT64,
                 };
                 let properties = match function {
                     Float64Function::Random => P {
                         reads: Locations::RANDOM_GENERATOR,
                         writes: Locations::RANDOM_GENERATOR,
+                        ..P::CALL
+                    },
+                    Float64Function::DateNow => P {
+                        reads: Locations::HOST_TIME,
+                        writes: Locations::HOST_TIME,
+                        ..P::CALL
+                    },
+                    Float64Function::DateGetter(getter) if getter.is_local() => P {
+                        reads: Locations::DATES,
                         ..P::CALL
                     },
                     _ => P::CALL,
@@ -596,6 +625,11 @@ impl Op<'_> {
             Op::LoadElementsLength | Op::LoadElementsCapacity => {
                 OpInfo::pure(I::POINTER).with_properties(P::reading(Locations::ELEMENT_COUNTS))
             }
+            Op::PopElement => OpInfo::pure(I::Exactly(&[Repr::Pointer, Repr::Int32])).with_properties(P {
+                reads: Locations::ELEMENTS_AND_COUNTS,
+                writes: Locations::ELEMENTS_AND_COUNTS,
+                ..P::PURE
+            }),
             Op::AppendElement => {
                 OpInfo::pure(I::Exactly(&[Repr::Pointer, Repr::Int32, Repr::Tagged])).with_properties(P {
                     reads: Locations::ELEMENTS_AND_COUNTS,
@@ -696,6 +730,21 @@ impl Op<'_> {
     pub fn never_empty(&self) -> bool {
         self.info().never_empty
     }
+
+    /// Whether the node accesses the storage of a typed array or a DataView
+    /// at its `TypedArrayDataAddress`, input 0, and takes the address of the
+    /// view as its last input, which keeps the view alive.
+    pub fn accesses_view_storage(&self) -> bool {
+        matches!(
+            self,
+            Op::LoadElementAt {
+                kind: ElementsKind::TypedArray(_),
+            } | Op::StoreElementAt {
+                kind: ElementsKind::TypedArray(_),
+            } | Op::LoadDataViewValue { .. }
+                | Op::StoreDataViewValue { .. }
+        )
+    }
 }
 
 impl BranchCondition {
@@ -712,6 +761,7 @@ impl BranchCondition {
             | BranchCondition::Int32OrBoolean
             | BranchCondition::Double
             | BranchCondition::String
+            | BranchCondition::Date
             | BranchCondition::Builtin(_) => &[Repr::Tagged],
             BranchCondition::IndexInBounds | BranchCondition::Int32(_) => &[Repr::Int32, Repr::Int32],
             BranchCondition::MagicalLength
@@ -720,6 +770,7 @@ impl BranchCondition {
             | BranchCondition::HoleFillableArray
             | BranchCondition::ArrayIterator
             | BranchCondition::ProxyObject
+            | BranchCondition::DataView
             | BranchCondition::PlainArrayPrototypeChain
             | BranchCondition::ArrayWithRealmArrayPrototypeAndNoNamedProperties
             | BranchCondition::HoldsValidWatchpointSet

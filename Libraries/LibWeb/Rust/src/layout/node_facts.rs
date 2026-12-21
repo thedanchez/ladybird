@@ -595,14 +595,12 @@ pub(crate) fn node_can_position_leading_abspos_children(data: &impl NodeShape) -
 
 /// The tree builder can leave inline-level abspos boxes before the first block.
 /// Their markers still form the first line for static positioning and propagation.
-pub(super) fn node_is_leading_static_position_marker(
-    parent: &impl NodeShape,
-    style: Option<ComputedValuesView<'_>>,
-) -> bool {
-    style.is_some_and(|style| {
-        style.is_absolutely_positioned() && style.display_before_box_type_transformation().is_inline_outside()
-    }) && !has_flag(parent, NodeFlag::ChildrenAreInline)
-        && node_can_position_leading_abspos_children(parent)
+pub(super) fn node_positions_leading_static_markers(parent: &impl NodeShape) -> bool {
+    !has_flag(parent, NodeFlag::ChildrenAreInline) && node_can_position_leading_abspos_children(parent)
+}
+
+pub(super) fn style_is_inline_level_abspos(style: ComputedValuesView<'_>) -> bool {
+    style.is_absolutely_positioned() && style.display_before_box_type_transformation().is_inline_outside()
 }
 
 pub(crate) fn node_can_have_children(data: &impl NodeShape) -> bool {
@@ -1090,12 +1088,24 @@ impl<'pass> NodeFacts<'pass> {
         }
     }
 
+    pub(super) fn node(&self) -> Node {
+        self.node
+    }
+
     pub(super) fn data(&self) -> &'pass NodeData {
         self.data
     }
 
     pub(super) fn style_view(&self) -> Option<ComputedValuesView<'pass>> {
         self.style
+    }
+
+    pub(super) fn insets_use_anchor_functions(&self) -> bool {
+        // The row describes the installed style. A position option can supply different insets.
+        if self.pass.lays_out_with_position_option() {
+            return self.style.is_some_and(style_insets_use_anchor_functions);
+        }
+        has_flag(self.data(), NodeFlag::InsetsUseAnchorFunctions)
     }
 
     /// The writing mode of the box's parent box, which it lays out its contents in if it has another one.
@@ -1401,8 +1411,8 @@ impl<'pass> NodeFacts<'pass> {
     }
 
     pub(super) fn is_leading_static_position_marker(&self) -> bool {
-        self.parent_data()
-            .is_some_and(|parent| node_is_leading_static_position_marker(parent, self.style))
+        self.style.is_some_and(style_is_inline_level_abspos)
+            && self.parent_data().is_some_and(node_positions_leading_static_markers)
     }
 
     pub(crate) fn is_fixed_position(&self) -> bool {
@@ -1457,10 +1467,12 @@ impl<'pass> NodeFacts<'pass> {
             return false;
         }
         let data = self.data();
-        let Some(parent) = self.parent_data() else {
+        let parent = data.parent.get();
+        if parent.is_invalid() {
             return false;
-        };
-        let parent_is_inline_flow = self.parent_computed_values_view_if_styled().is_some_and(|style| {
+        }
+        let (parent, parent_style) = self.pass.row_and_style(parent);
+        let parent_is_inline_flow = parent_style.is_some_and(|style| {
             let display = style.display();
             display.is_inline_outside() && display.is_flow_inside()
         });
@@ -1547,7 +1559,7 @@ impl<'pass> NodeFacts<'pass> {
     }
 
     pub(crate) fn is_anchor_candidate(&self) -> bool {
-        self.pass.arena().node_is_anchor_candidate(self.node)
+        self.pass.arena().node_is_anchor_candidate(self.node, self.data())
     }
 
     pub(crate) fn can_have_children(&self) -> bool {
@@ -2061,6 +2073,14 @@ mod node_facts_tests {
         };
         let checkbox = super::replaced_content_facts(NodeKind::BlockContainer, primitive_style, checkbox_input);
         assert!(checkbox.default_preferred_width.is_none());
+        for kind in [NodeKind::CheckBox, NodeKind::RadioButton, NodeKind::BlockContainer] {
+            for style in [horizontal_style(), primitive_style] {
+                assert_eq!(
+                    super::replaced_content_facts(kind, style, checkbox_input),
+                    super::replaced_content_facts(kind, style, ReplacedContentInput::None),
+                );
+            }
+        }
     }
 
     #[test]

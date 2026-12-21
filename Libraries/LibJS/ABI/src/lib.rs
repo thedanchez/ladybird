@@ -50,6 +50,12 @@ pub mod value {
     pub const TRUE_VALUE: u64 = SHIFTED_BOOLEAN_TAG | 1;
 }
 
+/// Number values whose meaning the runtime's builtins and the JIT's inline versions of them share.
+pub mod number {
+    /// 2^53 - 1, `Number.MAX_SAFE_INTEGER`: the largest magnitude that `Number.isSafeInteger` accepts.
+    pub const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
+}
+
 /// The reserved registers at the start of every frame.
 pub mod register {
     pub const ACCUMULATOR: u32 = 0;
@@ -93,6 +99,25 @@ define_builtins! {
     MathSin,
     MathCos,
     MathTan,
+    MathAcos,
+    MathAcosh,
+    MathAsin,
+    MathAsinh,
+    MathAtan,
+    MathAtanh,
+    MathAtan2,
+    MathCbrt,
+    MathCosh,
+    MathExpm1,
+    MathLog1p,
+    MathLog10,
+    MathLog2,
+    MathSinh,
+    MathTanh,
+    MathTrunc,
+    MathSign,
+    MathClz32,
+    MathFround,
     RegExpPrototypeExec,
     RegExpPrototypeReplace,
     RegExpPrototypeSplit,
@@ -101,10 +126,35 @@ define_builtins! {
     MapIteratorPrototypeNext,
     SetIteratorPrototypeNext,
     StringIteratorPrototypeNext,
+    NumberPrototypeToString,
     StringFromCharCode,
+    StringFromCodePoint,
     StringPrototypeCharCodeAt,
     StringPrototypeCharAt,
     StringPrototypeCodePointAt,
+    StringPrototypeAt,
+    DataViewPrototypeGetBigInt64,
+    DataViewPrototypeGetBigUint64,
+    DataViewPrototypeGetFloat16,
+    DataViewPrototypeGetFloat32,
+    DataViewPrototypeGetFloat64,
+    DataViewPrototypeGetInt8,
+    DataViewPrototypeGetInt16,
+    DataViewPrototypeGetInt32,
+    DataViewPrototypeGetUint8,
+    DataViewPrototypeGetUint16,
+    DataViewPrototypeGetUint32,
+    DataViewPrototypeSetBigInt64,
+    DataViewPrototypeSetBigUint64,
+    DataViewPrototypeSetFloat16,
+    DataViewPrototypeSetFloat32,
+    DataViewPrototypeSetFloat64,
+    DataViewPrototypeSetInt8,
+    DataViewPrototypeSetInt16,
+    DataViewPrototypeSetInt32,
+    DataViewPrototypeSetUint8,
+    DataViewPrototypeSetUint16,
+    DataViewPrototypeSetUint32,
 }
 
 /// How a property is being set.

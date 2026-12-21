@@ -58,10 +58,10 @@ use crate::html::form_controls::is_disabled_form_control;
 use crate::html::form_controls::is_submit_button;
 use crate::html::form_owner::form_owner;
 use crate::html::form_owner::is_form_associated_custom_element;
+use crate::html::navigable::UserNavigationInvolvement;
 use crate::html::option;
 use crate::html::option::first_ancestor_of_class;
 use crate::html::presentational_hints::attribute;
-use crate::html::presentational_hints::equals_ignoring_case;
 use crate::html::radio_button_group;
 use crate::html::select::for_each_option;
 use crate::stage::MainThread;
@@ -418,7 +418,7 @@ fn append_entries_of_field(
     }
     // 9. Otherwise, if the field element is an input element whose type attribute is in the Hidden state and name is
     //    an ASCII case-insensitive match for "_charset_":
-    else if input_type == Some(INPUT_TYPE_STATE_HIDDEN) && equals_ignoring_case(name.as_units(), "_charset_") {
+    else if input_type == Some(INPUT_TYPE_STATE_HIDDEN) && name.as_units().eq_ignore_ascii_case("_charset_") {
         // 1. Let charset be the name of encoding if encoding is given, and "UTF-8" otherwise.
         let charset = encoding.cloned().unwrap_or_else(|| Utf16String::from_ascii(b"UTF-8"));
 
@@ -550,7 +550,7 @@ struct Submission<'a> {
     encoding: &'a Utf16String,
     target_navigable: NonNull<c_void>,
     replace: bool,
-    user_involvement: u8,
+    user_involvement: UserNavigationInvolvement,
 }
 
 /// Takes the steps of submitting `form`, whose node document was `form_document` as submission started, from
@@ -568,7 +568,7 @@ pub(crate) fn submit_entry_list(
     method: u8,
     encoding_type: u8,
     encoding: &Utf16String,
-    user_involvement: u8,
+    user_involvement: UserNavigationInvolvement,
 ) {
     // 14. Let parsed action be the result of encoding-parsing a URL given action, relative to submitter's node
     //     document.

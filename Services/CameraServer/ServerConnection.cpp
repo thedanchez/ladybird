@@ -35,7 +35,7 @@ void ServerConnection::close_streams()
 
 void ServerConnection::stream_gone(Stream& stream)
 {
-    // Disable session callbacks before closing the camera.
+    // The session lets go of the reader and says nothing more before the camera closes.
     if (stream.session)
         stream.session->close();
     stream.camera = nullptr;
@@ -145,26 +145,19 @@ void ServerConnection::capture_permission_decided(u64 stream_id, u64 generation,
 
     // The client hears of the stream once the camera says what it gives, and of a camera that fails before that as one
     // that would not open.
-    auto session = CaptureSession::create({
-                                              .on_ready = [weak_self, stream_id](u32 width, u32 height, u32 frame_rate, Vector<Core::AnonymousBuffer> const& buffers) {
-            auto self = weak_self.strong_ref();
-            if (!self)
-                return;
-            auto stream = self->m_streams.get(stream_id);
-            if (!stream.has_value())
-                return;
-            stream->is_open = true;
-            self->async_capture_stream_created(stream_id, width, height, frame_rate, buffers); },
-                                              .on_frame = [weak_self, stream_id](u32 buffer_index, MonotonicTime captured_at) {
-            auto self = weak_self.strong_ref();
-            if (self && self->m_streams.contains(stream_id))
-                self->async_frame_captured(stream_id, buffer_index, captured_at); },
-                                              .on_ended = [fail](auto reason) { fail(reason); },
-                                          },
-        request);
-    stream->session = session;
+    auto on_ready = [weak_self, stream_id](u32 width, u32 height, u32 frame_rate) {
+        auto self = weak_self.strong_ref();
+        if (!self)
+            return;
+        auto stream = self->m_streams.get(stream_id);
+        if (!stream.has_value())
+            return;
+        stream->is_open = true;
+        self->async_capture_stream_created(stream_id, width, height, frame_rate);
+    };
+    stream->session = CaptureSession::create({ .on_ready = move(on_ready), .on_ended = [fail](auto reason) { fail(reason); } }, request);
 
-    auto camera = m_backend.open(device_id, request, session);
+    auto camera = m_backend.open(device_id, request, stream->session->listener());
     if (camera.is_error()) {
         warnln("CameraServer: Unable to open a camera: {}", camera.error());
         fail(Camera::CaptureFailure::DeviceUnavailable);
@@ -173,17 +166,18 @@ void ServerConnection::capture_permission_decided(u64 stream_id, u64 generation,
     stream->camera = camera.release_value();
 }
 
+void ServerConnection::attach_capture_stream_reader(u64 stream_id, IPC::TransportHandle reader)
+{
+    auto stream = m_streams.get(stream_id);
+    if (!stream.has_value() || !stream->is_open)
+        return;
+    stream->session->attach_reader(reader);
+}
+
 void ServerConnection::destroy_capture_stream(u64 stream_id)
 {
     if (auto stream = m_streams.take(stream_id); stream.has_value())
         stream_gone(*stream);
-}
-
-void ServerConnection::release_frame(u64 stream_id, u32 buffer_index)
-{
-    auto stream = m_streams.get(stream_id);
-    if (stream.has_value() && stream->session)
-        stream->session->release_frame(buffer_index);
 }
 
 }

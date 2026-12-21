@@ -4,8 +4,8 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! The legacy factory function and the decode() method of HTMLImageElement, which the Rust bindings of the interface
-//! run, https://html.spec.whatwg.org/multipage/embedded-content.html#htmlimageelement
+//! The legacy factory function, the decode() method and the attributes of HTMLImageElement, which the Rust bindings of
+//! the interface run, https://html.spec.whatwg.org/multipage/embedded-content.html#htmlimageelement
 
 use core::ffi::c_void;
 use core::ptr::NonNull;
@@ -13,12 +13,13 @@ use libweb_rust::dom::bindings::OnMainThreadByContract;
 
 use ak::Utf16String;
 use libjs_rust::api::{EmbedderCell, EmbedderClass, EmbedderValue, Gc, Realm, Trace, Value, Vm};
-use libweb_rust::dom::bindings as dom_bindings;
+use libweb_rust::dom::bindings::{self as dom_bindings, ReflectedAttribute};
 use libweb_rust::dom::cssom_view::LayoutMetric;
 use libweb_rust::dom::hooks::{IMAGE_CONTINUATION_DELAYS_LOAD_EVENT, ImageContinuation, ImageContinuationState};
 use libweb_rust::dom::node::NodeCell;
 use libweb_rust::html::image::{ImageCore, continue_image};
 
+use crate::bindings::conversions::UsvString;
 use crate::bindings::cpp_cell::CppCell;
 use crate::bindings::dom_node::{
     DomNode, HTMLElementLocalName, create_an_html_element, current_global_object_associated_document,
@@ -37,6 +38,7 @@ use crate::dom::element::long_layout_metric;
 use crate::dom::node::node_of;
 use crate::html::custom_element_algorithms::document_relevant_realm;
 use crate::html::shared_resource_request::{RequestRef, add_callbacks, request_from_cell};
+use crate::streams::cpp::CppSteps;
 
 /// The state of an image request: https://html.spec.whatwg.org/multipage/images.html#img-req-state
 const IMAGE_REQUEST_STATE_COMPLETELY_AVAILABLE: u8 = 2;
@@ -93,19 +95,13 @@ unsafe extern "C" {
         for_environment: bool,
     );
 
-    /// Creates the request that fetches the image of `selected_source` as web_html_image_element_fetch() does, and sets
-    /// the lazy load resumption steps of the img element to steps that stop intersection-observing it in `document`,
-    /// run `resume` with the cell, fetch the image with the request if that returned true, and then settle the decode()
-    /// calls that waited for them. Then starts intersection-observing the img element in its node document.
-    fn web_html_image_element_defer_fetch(
+    /// Returns a new GC::Function<void()> that fetches the image if nothing else did by then.
+    fn web_html_image_element_create_deferred_fetch(
         image: *mut c_void,
-        document: *mut c_void,
         shared_resource_request: NonNull<c_void>,
         selected_source: usize,
         flags: u8,
-        cell: *mut c_void,
-        resume: unsafe extern "C" fn(*mut c_void) -> bool,
-    );
+    ) -> NonNull<c_void>;
 
     /// Has the img element keep `waiter` until its lazy load resumption steps run or are superseded, at which point it
     /// calls web_rust_html_image_element_settle_decode() with it.
@@ -499,6 +495,37 @@ impl EmbedderValue for ImageContinuationCaptures {
     const CLASS: &'static EmbedderClass<Self> = &IMAGE_CONTINUATION_CLASS;
 }
 
+/// https://html.spec.whatwg.org/multipage/urls-and-fetching.html#lazy-load-resumption-steps
+#[derive(Trace)]
+struct LazyLoadResumptionSteps {
+    captures: ImageContinuationCaptures,
+    fetch_the_image: CppSteps,
+}
+
+static LAZY_LOAD_RESUMPTION_STEPS_CLASS: EmbedderClass<LazyLoadResumptionSteps> =
+    EmbedderClass::new("LazyLoadResumptionSteps");
+
+impl EmbedderValue for LazyLoadResumptionSteps {
+    const CLASS: &'static EmbedderClass<Self> = &LAZY_LOAD_RESUMPTION_STEPS_CLASS;
+}
+
+/// Returns whether `steps` resumed fetching the image.
+///
+/// # Safety
+///
+/// `steps` must be the live cell of the lazy load resumption steps of an img element, and the call must be made on the
+/// main thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn web_rust_html_image_invoke_lazy_load_resumption_steps(steps: NonNull<c_void>) -> bool {
+    // SAFETY: Guaranteed by the caller.
+    let steps = unsafe { Gc::<EmbedderCell<LazyLoadResumptionSteps>>::from_non_null(steps.cast()) };
+    let resumes = steps.captures.run();
+    if resumes {
+        steps.fetch_the_image.call();
+    }
+    resumes
+}
+
 /// Queues a microtask with the node document of the img element that continues with the captures.
 fn queue_image_microtask(vm: &Vm, captures: ImageContinuationCaptures) {
     let image = captures.image;
@@ -600,36 +627,23 @@ pub unsafe extern "C" fn web_rust_html_image_queue_continuation(
             id
         }
         ImageContinuation::DeferFetchingTheImage => {
-            unsafe extern "C" fn resume(cell: *mut c_void) -> bool {
-                // SAFETY: The img element passes the cell it was given, which its lazy load resumption steps keep
-                //         alive.
-                let captures = unsafe {
-                    Gc::<EmbedderCell<ImageContinuationCaptures>>::from_non_null(NonNull::new_unchecked(cell.cast()))
-                };
-                captures.run()
-            }
-            let shared_resource_request = captures.shared_resource_request().as_non_null().cast();
-            let document = captures
-                .document
-                .map_or(core::ptr::null_mut(), |document| document.as_ptr());
-            let selected_source = captures.selected_source.clone();
-            let flags = captures.flags;
-            let cell = IMAGE_CONTINUATION_CLASS.allocate(vm, |_| ImageContinuationCaptures {
-                selected_source: Utf16String::default(),
-                ..captures.at(ImageContinuation::LazyLoadResumption)
-            });
-            // SAFETY: The img element, the document, the shared resource request, the string and the cell are live.
-            unsafe {
-                web_html_image_element_defer_fetch(
+            // SAFETY: The img element, the shared resource request and the string are live.
+            let fetch_the_image = unsafe {
+                CppSteps::from_raw(web_html_image_element_create_deferred_fetch(
                     image.as_ptr(),
-                    document,
-                    shared_resource_request,
-                    selected_source.raw_identity(),
-                    flags,
-                    cell.as_ptr().cast(),
-                    resume,
-                );
-            }
+                    captures.shared_resource_request().as_non_null().cast(),
+                    captures.selected_source.raw_identity(),
+                    captures.flags,
+                ))
+            };
+            let steps = LAZY_LOAD_RESUMPTION_STEPS_CLASS.allocate(vm, |_| LazyLoadResumptionSteps {
+                captures: ImageContinuationCaptures {
+                    selected_source: Utf16String::default(),
+                    ..captures.at(ImageContinuation::LazyLoadResumption)
+                },
+                fetch_the_image,
+            });
+            core.lazy_load_resumption_steps.set(steps.as_ptr().cast());
             0
         }
         ImageContinuation::FetchTheImageForEnvironment => {
@@ -688,9 +702,59 @@ fn await_the_fetch(vm: &Vm, captures: &ImageContinuationCaptures) -> u64 {
     )
 }
 
+/// https://html.spec.whatwg.org/multipage/embedded-content.html#dom-img-width
+pub(crate) fn width(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<u32> {
+    Ok(dom_bindings::image_width(cx, this.cell()))
+}
+
+/// https://html.spec.whatwg.org/multipage/embedded-content.html#dom-img-width
+pub(crate) fn set_width(this: &DomNode, cx: &BrandedCallContext<'_>, value: u32) -> WebIdlResult<()> {
+    const WIDTH: ReflectedAttribute = ReflectedAttribute::new("width");
+
+    // https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#xattr-reflectsetter
+    // NB: width is [ReflectSetter], whose setter steps are those of a reflected unsigned long.
+    let value = if value > 2147483647 { 0 } else { value };
+    dom_bindings::set_reflected_attribute(cx, this.cell(), WIDTH, Utf16String::from_utf8(&value.to_string()));
+    Ok(())
+}
+
+/// https://html.spec.whatwg.org/multipage/embedded-content.html#dom-img-height
+pub(crate) fn height(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<u32> {
+    Ok(dom_bindings::image_height(cx, this.cell()))
+}
+
+/// https://html.spec.whatwg.org/multipage/embedded-content.html#dom-img-height
+pub(crate) fn set_height(this: &DomNode, cx: &BrandedCallContext<'_>, value: u32) -> WebIdlResult<()> {
+    const HEIGHT: ReflectedAttribute = ReflectedAttribute::new("height");
+
+    // https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#xattr-reflectsetter
+    // NB: height is [ReflectSetter], whose setter steps are those of a reflected unsigned long.
+    let value = if value > 2147483647 { 0 } else { value };
+    dom_bindings::set_reflected_attribute(cx, this.cell(), HEIGHT, Utf16String::from_utf8(&value.to_string()));
+    Ok(())
+}
+
+/// https://html.spec.whatwg.org/multipage/embedded-content.html#dom-img-naturalwidth
+pub(crate) fn natural_width(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<u32> {
+    Ok(dom_bindings::image_natural_width(cx, this.cell()))
+}
+
+/// https://html.spec.whatwg.org/multipage/embedded-content.html#dom-img-naturalheight
+pub(crate) fn natural_height(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<u32> {
+    Ok(dom_bindings::image_natural_height(cx, this.cell()))
+}
+
 /// https://html.spec.whatwg.org/multipage/embedded-content.html#dom-img-complete
 pub(crate) fn complete(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<bool> {
     Ok(dom_bindings::image_complete(cx, this.cell()))
+}
+
+/// https://html.spec.whatwg.org/multipage/embedded-content.html#dom-img-currentsrc
+pub(crate) fn current_src(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<UsvString> {
+    Ok(UsvString::from_utf16_string(&dom_bindings::image_current_src(
+        cx,
+        this.cell(),
+    )))
 }
 
 /// https://drafts.csswg.org/cssom-view/#dom-htmlimageelement-x

@@ -4,6 +4,7 @@ set(SOURCES
     ApplyHistoryStep.cpp
     AudioServerActivity.cpp
     AudioServerControlClient.cpp
+    AuthenticationStore.cpp
     Authenticator.cpp
     AuthenticatorManager.cpp
     BluetoothAdvertScanner.cpp
@@ -64,6 +65,7 @@ set(SOURCES
     HelperProcess.cpp
     HistoryDebug.cpp
     HistoryStore.cpp
+    HostDisplay.cpp
     HybridSession.cpp
     HSTSStore.cpp
     ImageDecoderControlClient.cpp
@@ -167,7 +169,7 @@ if (APPLE)
     )
     set_source_files_properties(BluetoothAdvertScannerMacOS.mm MediaSessionPlatformBackendMacOS.mm NotificationBackendMacOS.mm PlatformAuthenticatorBackendMacOS.mm QuarantineMacOS.mm StringConversionsMacOS.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
 elseif (LINUX)
-    list(APPEND SOURCES AudioDaemonSocket.cpp BluetoothAdvertScannerLinux.cpp CameraDaemonSocket.cpp CrashReportPOSIX.cpp FidoHIDDeviceLinux.cpp PlatformAuthenticatorBackendLinux.cpp)
+    list(APPEND SOURCES AudioDaemonSocket.cpp BluetoothAdvertScannerLinux.cpp CameraDaemonSocket.cpp CrashReportPOSIX.cpp CrashSymbolizerClient.cpp FidoHIDDeviceLinux.cpp PlatformAuthenticatorBackendLinux.cpp)
 endif()
 
 if (NOT WIN32)

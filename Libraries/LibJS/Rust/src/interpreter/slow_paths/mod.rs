@@ -171,6 +171,10 @@ pub(crate) fn helper_enter_jit_code_after_catch(vm: u64, pc: u64) -> u64 {
     crate::jit::entry_exit::helper_enter_jit_code_after_catch(vm_from_helper_argument(vm), pc as u32) as u64
 }
 
+pub(crate) fn helper_single_digit_string(vm: u64, digit: u64) -> u64 {
+    crate::runtime::number_prototype::NumberPrototype::single_digit_string(vm_from_helper_argument(vm), digit as u32).0
+}
+
 pub(crate) fn helper_single_ascii_character_string(vm: u64, encoded_value: u64) -> u64 {
     operators::helper_single_ascii_character_string(vm_from_helper_argument(vm), encoded_value)
 }
@@ -205,6 +209,11 @@ pub(crate) fn try_get_by_id_cache(encoded_base: u64, cache_address: u64) -> u64 
     // SAFETY: The interpreter passes the address of one of the running executable's property lookup caches.
     let cache = unsafe { &*core::ptr::with_exposed_provenance::<PropertyLookupCache>(cache_address as usize) };
     property_access::try_get_by_id_cache(Value::from_bits(encoded_base), cache).0
+}
+
+pub(crate) fn helper_return_promise_to_caller(vm: u64, encoded_value: u64) -> u64 {
+    let vm = vm_from_helper_argument(vm);
+    control::return_promise_to_caller(vm, Value::from_bits(encoded_value)).0 as u64
 }
 
 pub(crate) fn helper_handle_raw_native_exception(vm: u64, encoded_exception: u64) -> u64 {

@@ -650,7 +650,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         let property = self.cached_property_address(&registers, object);
         self.masm.load64(entry, &property);
         self.branch_on_tag(Condition::Equal, entry, value::ACCESSOR_TAG, entry, probe);
-        self.masm.store64(&property, source);
+        self.store_value_in_cell(&property, source);
         self.masm.jump(stored);
         self.masm.bind(no_data_write);
         self.masm.branch32_memory_imm(
@@ -781,10 +781,11 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         );
 
         self.masm.bind(has_room);
-        self.emit_store_compressed_cell(&Address::new(object, offsets.object_shape as i32), shape, shape);
+        let shape_field = Address::new(object, offsets.object_shape as i32);
+        self.emit_store_compressed_cell(&shape_field, shape, shape);
+        self.dirty_card(&shape_field);
         self.masm.load32(scratch, &Address::new(entry, fields.property_offset));
-        self.masm
-            .store64(&Address::indexed(storage, scratch, Scale::Eight, 0), source);
+        self.store_value_in_cell(&Address::indexed(storage, scratch, Scale::Eight, 0), source);
     }
 
     /// Where an entry of a property lookup cache keeps the parts of an
@@ -880,7 +881,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
 
         let arguments = M::ARGUMENT_GPRS;
         let saved = slow_path_saved_registers::<M>().iter().collect::<RegisterList<_>>();
-        self.emit_save_registers(&saved);
+        self.emit_save_across_call(node, &saved);
         let base = self.input(node, 0);
         if base != arguments[1] {
             self.masm.move64(arguments[1], base);
@@ -889,7 +890,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         self.masm.move_imm64(arguments[3], name);
         self.masm.move64(arguments[0], self.pinned.vm);
         self.masm.call_absolute(self.runtime.remember_vm_cache_get);
-        self.emit_restore_registers(&saved, None);
+        self.emit_restore_after_call(node, &saved);
         self.masm.jump(done);
         Ok(())
     }
@@ -932,7 +933,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             saved = saved.without(output);
         }
         let saved = saved.iter().collect::<RegisterList<_>>();
-        self.emit_save_registers(&saved);
+        self.emit_save_across_call(node, &saved);
 
         let hit = self.masm.new_label();
         let base = self.input(node, 0);
@@ -1000,10 +1001,10 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         }
 
         // A miss restores the registers and takes the slow path.
-        self.emit_restore_registers(&saved, None);
+        self.emit_restore_after_call(node, &saved);
         self.masm.jump(slow);
         self.masm.bind(hit);
-        self.emit_restore_registers(&saved, None);
+        self.emit_restore_after_call(node, &saved);
         self.masm.jump(resume);
         Ok(())
     }

@@ -598,7 +598,7 @@ void EventLoop::process_input_events() const
             if (auto const* mouse_event = event.event.get_pointer<Web::MouseEvent>(); mouse_event && (!mouse_event->pointer_data.ptr() || mouse_event->pointer_data.ptr()->pointer_type == PointerType::Mouse)) {
                 auto document = root->active_document();
                 auto* arena = document ? document->layout_node_arena_if_created() : nullptr;
-                input_is_outdated = arena && Layout::RustFFI::document_host_mouse_event_is_outdated(arena->host(), mouse_event->id);
+                input_is_outdated = arena && Layout::RustFFI::document_host_mouse_event_is_outdated(arena->host(), mouse_event->id, mouse_event->type == Web::MouseEvent::Type::MouseWheel);
                 // A move with a button held is a drag's, whose script hears every move: it is handled, as outdated.
                 if (input_is_outdated && mouse_event->buttons == 0 && first_is_one_of(mouse_event->type, Web::MouseEvent::Type::MouseMove, Web::MouseEvent::Type::MouseLeave)) {
                     finish_handling_coalesced_input_events(event);
@@ -1548,7 +1548,7 @@ void EventLoop::update_the_rendering_after_style_and_layout(Vector<GC::Root<DOM:
     // AD-HOC: Any scroll or layout of a document between a navigable container and its local root moves the rect the
     //         UI process routes input over the container's content navigable by. Report the rects of the containers
     //         in docs, whose layout is up to date along with that of every document above them.
-    for (auto* container : NavigableContainer::all_instances()) {
+    for (auto container : NavigableContainer::all_instances()) {
         if (any_of(docs, [&](auto const& document) { return document.ptr() == &container->document(); })) {
             // The container's box is the rendering update's own read of its document's render state.
             Layout::ForcedReadScope read { container->document() };

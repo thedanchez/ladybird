@@ -139,8 +139,7 @@ BrowsingContext::BrowsingContextAndDocument BrowsingContext::create_a_new_browsi
             return relevant_settings_object(*embedder).top_level_creation_url.value();
 
         // 2. If creator is non-null, then return creator's relevant settings object's top-level creation URL.
-        if (creator)
-            return creator->relevant_settings_object().top_level_creation_url.value();
+        // AD-HOC: A popup does not take its creator's top-level creation URL: https://github.com/whatwg/html/pull/13110
 
         // 3. Return about:blank.
         return URL::about_blank();
@@ -473,10 +472,8 @@ SandboxingFlagSet determine_the_creation_sandboxing_flags(BrowsingContext const&
         sandboxing_flags |= browsing_context.popup_sandboxing_flag_set();
     } else {
         // - If embedder is an element, then: the flags set on embedder's iframe sandboxing flag set.
-        if (is<HTMLIFrameElement>(embedder.ptr())) {
-            auto const& iframe_element = static_cast<HTMLIFrameElement const&>(*embedder);
-            sandboxing_flags |= iframe_element.iframe_sandboxing_flag_set();
-        }
+        if (auto const* iframe = as_if<HTMLIFrameElement>(*embedder))
+            sandboxing_flags |= iframe_sandboxing_flag_set(*iframe);
 
         // - If embedder is an element, then: the flags set on embedder's node document's active sandboxing flag set.
         sandboxing_flags |= embedder->document().active_sandboxing_flag_set();

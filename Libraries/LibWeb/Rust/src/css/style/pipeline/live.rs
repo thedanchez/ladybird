@@ -30,8 +30,8 @@ use super::rule_changes::Restyled;
 use super::rule_store::RuleChanges;
 use super::rules::{IndexChanges, RuleIndex};
 use super::traversal::{
-    self, CONTAINERS_MOVED, DIRTY_DESCENDANTS, HintBits, InitialStyle, MATCH_DESCENDANTS, MATCH_SELF, PARENT_CHANGED,
-    PassContext, RECOMPUTE_SELF, RESTYLE_DESCENDANTS, RESTYLE_PSEUDO_ELEMENTS, RESTYLE_SELF, RESTYLES_SELF,
+    self, CONTAINERS_MOVED, DIRTY_DESCENDANTS, HintBits, InitialStyle, MATCH_SELF, PARENT_CHANGED, PassContext,
+    RECOMPUTE_SELF, REMATCH_SUBTREE, RESTYLE_DESCENDANTS, RESTYLE_PSEUDO_ELEMENTS, RESTYLE_SELF, RESTYLES_SELF,
     STYLES_SOMETHING,
 };
 use crate::cow_column::CowColumn;
@@ -177,8 +177,6 @@ struct LiveScratch {
     invalidate: InvalidateScratch,
     /// The records the last pass replaced.
     replaced: Replaced,
-    /// The elements whose records the last pass kept.
-    kept: Vec<StyleNodeID>,
     /// What the last installation worked in.
     install: super::install_scratch::InstallScratch,
 }
@@ -479,7 +477,6 @@ impl Live {
         self.scratch.invalidate = InvalidateScratch::default();
         self.scratch.install = Default::default();
         self.scratch.replaced = Default::default();
-        self.scratch.kept = Vec::new();
     }
 
     /// The matched declarations cache the passes keep for the next.
@@ -529,8 +526,7 @@ impl Live {
             vec_bytes(&self.uninstalled)
                 + vec_bytes(&self.plans_owed)
                 + vec_bytes(&self.compositions_owed)
-                + vec_bytes(&self.kept_hidden)
-                + vec_bytes(&self.scratch.kept),
+                + vec_bytes(&self.kept_hidden),
         );
         self.scratch.matched_declarations.report_memory(report);
         for cache in self.scratch.groups.made() {
@@ -2333,7 +2329,7 @@ impl Live {
             self.kept_hidden_records
                 .note_rule_index_update(state, &self.index, &self.records, &changes);
             if hinted && !changes.is_empty() {
-                let roots = rule_change_roots(state, root, &changes.scopes, &self.records);
+                let roots = rule_change_roots(state, root, &changes.scopes, &self.records, &self.hints);
                 let hints = &mut self.hints;
                 // NB: Entries numbered anew leave no entry to rematch an element for alone.
                 let renumbers_entries = self.index.wants_compaction() || changes.user_agent_moved;
@@ -2519,13 +2515,12 @@ impl Live {
         if let Some(roots) = roots {
             self.hints.topmost = roots;
         }
-        let mut kept = std::mem::take(&mut self.scratch.kept);
-        kept.extend(statistics.styled.iter().chain(&statistics.moved_custom_properties));
+        let kept = statistics.styled.iter().chain(&statistics.moved_custom_properties);
         let changed_start = self.uninstalled.len();
         let scratch = &mut *self.scratch;
         self.records.absorb(
             &mut scratch.cells,
-            &kept,
+            kept.clone(),
             Some(&mut self.uninstalled),
             &mut scratch.replaced,
         );
@@ -2537,21 +2532,42 @@ impl Live {
         );
         // absorb queued changed records in the order it saw them, starting with the styled
         // elements. Only check for a missing installation where it did not queue the element.
-        let mut next_changed = changed_start;
         let changed_end = self.uninstalled.len();
-        for &node in &statistics.styled {
-            if next_changed < changed_end && self.uninstalled[next_changed] == node {
-                next_changed += 1;
-                continue;
-            }
-            // NB: A record holding what the one it replaces does gives way to it where that one is
-            //     installed, which it is not for an element that arrived in the place of another. Nor
-            //     is it for one whose style the host cleared below an undisplayed element, and which a
-            //     move in the flat tree, such as to another slot, displays again with that record.
-            if state.computed_group_sets.assigned_style_record(node).is_none()
-                || !state.held_style_records.contains(node)
-            {
-                self.uninstalled.push(node);
+        if changed_end - changed_start != statistics.styled.len() + statistics.moved_custom_properties.len() {
+            let mut next_changed = changed_start;
+            for (index, &node) in kept.enumerate() {
+                if next_changed < changed_end && self.uninstalled[next_changed] == node {
+                    next_changed += 1;
+                    continue;
+                }
+                // NB: A record holding what the one it replaces does gives way to it where that one is
+                //     installed, which it is not for an element that arrived in the place of another. Nor
+                //     is it for one whose style the host cleared below an undisplayed element, and which a
+                //     move in the flat tree, such as to another slot, displays again with that record.
+                if index < statistics.styled.len()
+                    && (state.computed_group_sets.assigned_style_record(node).is_none()
+                        || !state.held_style_records.contains(node))
+                {
+                    self.uninstalled.push(node);
+                    continue;
+                }
+                // A read may have had the host install the record of a pseudo-element that generates no box,
+                // which no pass keeps: it goes once its element is restyled, for the next read to demand
+                // anew.
+                let holds_demanded = state.held_pseudo_style_records.get(&node).is_some_and(|held| {
+                    held.iter().any(|&(target, record)| {
+                        record != 0
+                            && super::PSEUDO_ELEMENT_KINDS.contains(&target.kind)
+                            && !self
+                                .records
+                                .pseudo_element_records(node)
+                                .iter()
+                                .any(|(generated, _)| *generated == target)
+                    })
+                });
+                if holds_demanded {
+                    self.uninstalled.push(node);
+                }
             }
         }
         // NB: An element moved out from below an undisplayed one may hold what it held before it moved there.
@@ -2562,27 +2578,6 @@ impl Live {
                 }
             }
         }
-        // A read may have had the host install the record of a pseudo-element that generates no box,
-        // which no pass keeps: it goes once its element is restyled, for the next read to demand
-        // anew.
-        for &node in &kept {
-            let holds_demanded = state.held_pseudo_style_records.get(&node).is_some_and(|held| {
-                held.iter().any(|&(target, record)| {
-                    record != 0
-                        && super::PSEUDO_ELEMENT_KINDS.contains(&target.kind)
-                        && !self
-                            .records
-                            .pseudo_element_records(node)
-                            .iter()
-                            .any(|(generated, _)| *generated == target)
-                })
-            });
-            if holds_demanded {
-                self.uninstalled.push(node);
-            }
-        }
-        recycle(&mut kept);
-        self.scratch.kept = kept;
         // The host clears the styles of the descendants of an element that is not displayed, but
         // for those SVG resources read: the descendants of one displayed again install the
         // records they hold anew, which the host takes as first records, whether or not the pass
@@ -2603,17 +2598,17 @@ impl Live {
         // The computed keyframes of an element's animations resolve against its context, which
         // the inputs that restyled it may have moved however its record did: the host composes
         // the animations of every element with animations the pass styled again.
-        let pseudo_element_restyles: HashSet<StyleNodeID> =
-            statistics.restyled_for_pseudo_elements.iter().copied().collect();
-        for &node in &statistics.styled {
-            if state.projection.adjustment_facts(node) & bridge::element_adjustment_fact::HAS_ANIMATIONS != 0
-                && self.records.get(node).is_some()
-                && !pseudo_element_restyles.contains(&node)
-            {
-                self.compositions_owed.push(node);
-                self.uninstalled.push(node);
+        if !statistics.styled_with_animations.is_empty() {
+            let pseudo_element_restyles: HashSet<StyleNodeID> =
+                statistics.restyled_for_pseudo_elements.iter().copied().collect();
+            for &node in &statistics.styled_with_animations {
+                if self.records.get(node).is_some() && !pseudo_element_restyles.contains(&node) {
+                    self.compositions_owed.push(node);
+                    self.uninstalled.push(node);
+                }
             }
         }
+
         // Dropping what a pass replaced need not hold up the next, where it is enough to be
         // worth a task of the pool. The scratch keeps no room for that much.
         let replaced = &mut self.scratch.replaced;
@@ -2672,7 +2667,7 @@ enum RestyleScope {
     Everything,
 }
 
-/// The roots of the flat subtrees holding every element the rules of `scopes` can match: the
+/// The roots of the flat subtrees to check for changed matches of the rules of `scopes`: the
 /// document under `root`, or the hosts of the shadow trees. A shadow tree's rules reach out of it
 /// only through `:host`, `::slotted()` and `::part()`, to the host and the elements slotted into it.
 fn rule_change_roots(
@@ -2680,6 +2675,7 @@ fn rule_change_roots(
     root: StyleNodeID,
     scopes: &[TreeScopeID],
     records: &RetainedRecords,
+    hints: &Hints,
 ) -> Vec<StyleNodeID> {
     if scopes.contains(&TreeScopeID::DOCUMENT) {
         return vec![root];
@@ -2691,6 +2687,8 @@ fn rule_change_roots(
         .iter()
         .filter_map(|&scope| state.scope_root(scope).and_then(|scope_root| tree.host_of(scope_root)))
         .filter(|&host| tree.is_live(host))
+        // A full rematch covers even a newly slotted element that retained its old style.
+        .filter(|&host| hints.get(host) & REMATCH_SUBTREE != REMATCH_SUBTREE)
         // A newly connected shadow tree can adopt sheets with many others.
         // Only retained styles can need a rematch. Check descendants too, as
         // a new host can have an already styled node slotted into it.
@@ -3141,14 +3139,7 @@ impl Hints {
     /// Note `bits` in the hint of `node`, rematching it, and its descendants where they are
     /// restyled, against the whole rule index.
     fn add(&mut self, node: StyleNodeID, bits: HintBits) {
-        let mut bits = bits;
-        if bits & RESTYLE_SELF != 0 {
-            bits |= MATCH_SELF;
-        }
-        if bits & RESTYLE_DESCENDANTS != 0 {
-            bits |= MATCH_DESCENDANTS;
-        }
-        self.mark(node, bits);
+        self.mark(node, traversal::rematched_in_full(bits));
     }
 
     fn mark(&mut self, node: StyleNodeID, bits: HintBits) {

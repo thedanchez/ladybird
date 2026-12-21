@@ -21,7 +21,7 @@ use super::*;
 ///     A new such read must be added here.
 #[derive(Clone, PartialEq)]
 pub(super) struct ContainerKey {
-    pub(super) child_input: LayoutInput,
+    pub(super) child_space: block_formatting_context::ChildSpace,
     pub(super) containing_block_inline_size: CssPixels,
     /// What a table cell that the container is, or is an anonymous box in, has a child resolve percentages against.
     pub(super) table_cell_basis: Option<block_formatting_context::TableCellBasis>,
@@ -49,7 +49,7 @@ impl ContainerKey {
     pub(super) fn new(
         run: &FormattingContextRun<'_>,
         container: &block_formatting_context::BlockContainer,
-        child_input: LayoutInput,
+        child_space: block_formatting_context::ChildSpace,
         table_cell_basis: Option<block_formatting_context::TableCellBasis>,
         lays_out_content_against_its_own_block_size: bool,
     ) -> Self {
@@ -80,9 +80,9 @@ impl ContainerKey {
             keeps_stretch_fit_block_margins: sizing_context::containing_block_keeps_stretch_fit_block_margins(
                 &run.pass,
                 container.node,
-                child_input.containing_block_constraints.inline_basis(),
+                child_space.constraints.inline_basis(),
             ),
-            child_input,
+            child_space,
         }
     }
 }
@@ -152,7 +152,7 @@ struct RareFlowMemo {
     margins_before_box: block_formatting_context::CollapsedMargins,
     floats_in_reach: smallvec::SmallVec<[block_formatting_context::FloatInReach; 2]>,
     /// The floats the child's contents placed, relative to the child's content box.
-    floats_placed: Vec<block_formatting_context::FloatingBox>,
+    floats_placed: Vec<block_formatting_context::PlacedFloat>,
     /// The mirror shifts of the first and last baselines, where the lines that give them are mirrored.
     baseline_mirror_shifts: Option<(CssPixels, CssPixels, CssPixels)>,
 }
@@ -246,7 +246,7 @@ pub(super) struct FlowMemoParts {
     pub(super) baselines_from_content_top: formatting_context::DerivedBaselines,
     pub(super) margins_left_by_contents: block_formatting_context::BlockMarginState,
     pub(super) floats_read_by_contents: FloatsReadByContents,
-    pub(super) floats_placed_by_contents: Vec<block_formatting_context::FloatingBox>,
+    pub(super) floats_placed_by_contents: Vec<block_formatting_context::PlacedFloat>,
     pub(super) outgoing_outside_marker_line: Option<block_formatting_context::OutsideMarkerLine>,
 }
 
@@ -449,7 +449,7 @@ impl FlowMemo {
     }
 
     /// The floats the child's contents placed, relative to the child's content box.
-    pub(super) fn floats_placed_by_contents(&self) -> &[block_formatting_context::FloatingBox] {
+    pub(super) fn floats_placed_by_contents(&self) -> &[block_formatting_context::PlacedFloat] {
         self.rare.as_ref().map_or(&[], |rare| &rare.floats_placed)
     }
 
@@ -513,7 +513,12 @@ struct FlowMemoSlot {
 }
 
 /// The keys of the latest two walks of a container over its children, with their stamps.
-type ChildrenKeys = [Option<(ContainerKey, u32)>; 2];
+#[derive(Clone)]
+struct ChildrenKeys {
+    latest: (ContainerKey, u32),
+    // Only a container walked with different inputs, such as a table cell, needs a second key.
+    previous: Option<Box<(ContainerKey, u32)>>,
+}
 
 /// The latest memo kept of a box, and the one whose layout the box committed.
 pub(super) type KeptMemos = [Option<Box<FlowMemo>>; 2];
@@ -532,13 +537,14 @@ impl InFlowBlockCacheStore {
     /// The bytes of the slots and of the memos and keys they hold.
     pub(crate) fn heap_size(&self, sizer: &mut crate::heap_size::HeapSizer) -> usize {
         self.entries.heap_size(|slot| {
-            slot.children_keys.as_deref().map_or(0, size_of_val)
-                + slot
-                    .memos
-                    .iter()
-                    .flatten()
-                    .map(|memo| size_of::<FlowMemo>() + crate::heap_size::HeapSize::heap_size(&**memo, sizer))
-                    .sum::<usize>()
+            slot.children_keys.as_deref().map_or(0, |keys| {
+                size_of_val(keys) + keys.previous.as_deref().map_or(0, size_of_val)
+            }) + slot
+                .memos
+                .iter()
+                .flatten()
+                .map(|memo| size_of::<FlowMemo>() + crate::heap_size::HeapSize::heap_size(&**memo, sizer))
+                .sum::<usize>()
         })
     }
 
@@ -564,15 +570,11 @@ impl InFlowBlockCacheStore {
     pub(super) fn stamp_for(&self, container: Node, key: ContainerKey) -> Option<u32> {
         let slot = container.slot_index() as usize;
         let kept = self.entries.with_row(slot, |row| {
-            row?.children_keys
-                .as_deref()?
-                .iter()
+            let keys = row?.children_keys.as_deref()?;
+            std::iter::once(&keys.latest)
+                .chain(keys.previous.as_deref())
                 .enumerate()
-                .find_map(|(index, kept)| {
-                    kept.as_ref()
-                        .filter(|(kept, _)| *kept == key)
-                        .map(|(_, stamp)| (index, *stamp))
-                })
+                .find_map(|(index, (kept, stamp))| (*kept == key).then_some((index, *stamp)))
         });
         let stamp = match kept {
             Some((0, stamp)) => return Some(stamp),
@@ -589,10 +591,17 @@ impl InFlowBlockCacheStore {
             }
         };
         self.entries.with_row_mut(slot, |row| {
-            let keys = row.children_keys.get_or_insert_default();
-            keys.swap(0, 1);
-            if kept.is_none() {
-                keys[0] = Some((key, stamp));
+            let latest = (key, stamp);
+            let Some(keys) = &mut row.children_keys else {
+                row.children_keys = Some(Box::new(ChildrenKeys { latest, previous: None }));
+                return;
+            };
+
+            // Whether we found a stamp or issued one, the former latest key now comes second.
+            let previous = std::mem::replace(&mut keys.latest, latest);
+            match &mut keys.previous {
+                Some(older) => **older = previous,
+                empty => *empty = Some(Box::new(previous)),
             }
         });
         Some(stamp)

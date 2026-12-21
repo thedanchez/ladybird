@@ -118,6 +118,20 @@ pub(crate) struct MediaTrackConstraints {
     pub(crate) advanced: Option<Vec<MediaTrackConstraintSet>>,
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "the bindings make one for each media type of a call, which lives on the stack"
+)]
+pub(crate) enum BooleanOrMediaTrackConstraints {
+    Boolean(bool),
+    MediaTrackConstraints(MediaTrackConstraints),
+}
+
+pub(crate) struct MediaStreamConstraints {
+    pub(crate) audio: BooleanOrMediaTrackConstraints,
+    pub(crate) video: BooleanOrMediaTrackConstraints,
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct MediaTrackCapabilities {
     pub(crate) aspect_ratio: Option<DoubleRange>,
@@ -136,6 +150,25 @@ pub(crate) struct MediaTrackCapabilities {
     pub(crate) sample_rate: Option<ULongRange>,
     pub(crate) sample_size: Option<ULongRange>,
     pub(crate) width: Option<ULongRange>,
+}
+
+pub(crate) struct MediaTrackSupportedConstraints {
+    pub(crate) aspect_ratio: bool,
+    pub(crate) auto_gain_control: bool,
+    pub(crate) background_blur: bool,
+    pub(crate) channel_count: bool,
+    pub(crate) device_id: bool,
+    pub(crate) echo_cancellation: bool,
+    pub(crate) facing_mode: bool,
+    pub(crate) frame_rate: bool,
+    pub(crate) group_id: bool,
+    pub(crate) height: bool,
+    pub(crate) latency: bool,
+    pub(crate) noise_suppression: bool,
+    pub(crate) resize_mode: bool,
+    pub(crate) sample_rate: bool,
+    pub(crate) sample_size: bool,
+    pub(crate) width: bool,
 }
 
 #[derive(Clone, Default)]

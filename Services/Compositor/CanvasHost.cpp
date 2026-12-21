@@ -376,6 +376,14 @@ void CanvasHost::forget_video_sink(Media::VideoSinkHandle handle)
     m_video_frame_images.remove(handle);
 }
 
+Optional<Gfx::IntSize> CanvasHost::webgl_drawing_buffer_size(Compositing::CanvasId canvas_id)
+{
+    auto* context = this->context(canvas_id);
+    if (!context || !context->has<WebGLContext>())
+        return {};
+    return context->get<WebGLContext>()->size();
+}
+
 OpenGLContext& CanvasHost::webgl_context(Compositing::CanvasId canvas_id)
 {
     auto* context = this->context(canvas_id);
@@ -495,6 +503,21 @@ Optional<Gfx::IntSize> CanvasHost::read_back_surface_into(Gfx::PaintingSurface& 
     surface.flush();
     surface.read_into_bitmap(*bitmap.value(), clipped_rect.location(), color_space);
     return clipped_rect.size();
+}
+
+Optional<Gfx::IntSize> CanvasHost::read_image_frame_into(Gfx::DecodedImageFrame const& frame, Bytes pixels)
+{
+    auto size = frame.size();
+    if (size.is_empty())
+        return {};
+    auto pitch = static_cast<size_t>(size.width()) * sizeof(u32);
+    if (pitch * static_cast<size_t>(size.height()) > pixels.size())
+        return {};
+    auto image = image_of_canvas_image_frame(frame, nullptr);
+    auto image_info = SkImageInfo::Make(size.width(), size.height(), kBGRA_8888_SkColorType, kPremul_SkAlphaType, SkColorSpace::MakeSRGB());
+    if (!image || !image->readPixels(nullptr, image_info, pixels.data(), pitch, 0, 0))
+        return {};
+    return size;
 }
 
 RefPtr<Gfx::PaintingSurface> CanvasHost::presented_surface(Compositing::CanvasId canvas_id)

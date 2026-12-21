@@ -85,6 +85,7 @@
 #include <LibWebView/Forward.h>
 #include <LibWebView/HistoryVisitTransition.h>
 #include <LibWebView/PageBackingStores.h>
+#include <LibWebView/PageCoverHold.h>
 #include <LibWebView/PasskeyPrompts.h>
 #include <LibWebView/PermissionManager.h>
 #include <LibWebView/SessionHistory.h>
@@ -298,6 +299,9 @@ public:
     void set_presents_from_cpu_memory(bool);
     bool presents_from_cpu_memory() const { return m_presents_from_cpu_memory; }
 
+    String const& echo_server_hostname() const { return m_echo_server_hostname; }
+    void set_echo_server_hostname(String hostname) { m_echo_server_hostname = move(hostname); }
+
     // Whether a test turned on the disk cache for the navigations the UI process fetches for this view.
     bool disk_cache_enabled_for_navigations_for_testing() const { return m_disk_cache_enabled_for_navigations_for_testing; }
     void set_disk_cache_enabled_for_navigations_for_testing(bool enabled) { m_disk_cache_enabled_for_navigations_for_testing = enabled; }
@@ -362,14 +366,8 @@ public:
         URL::URL url;
     };
     static Web::UIEvents::KeyModifier history_traversal_key_modifier();
-    void traverse_the_history_by_delta(
-        int delta,
-        CheckForCancelation = CheckForCancelation::Yes,
-        Function<void()> on_ready = nullptr);
-    void traverse_the_history_to_step(
-        i32 step,
-        CheckForCancelation = CheckForCancelation::Yes,
-        Function<void()> on_ready = nullptr);
+    void traverse_the_history_by_delta(int delta, Function<void()> on_ready = nullptr);
+    void traverse_the_history_to_step(i32 step, Function<void()> on_ready = nullptr);
     [[nodiscard]] Vector<SessionHistoryTraversalItem> session_history_traversal_items(int direction) const;
 
     [[nodiscard]] SessionHistorySnapshot session_history_snapshot() const;
@@ -616,6 +614,24 @@ public:
     void before_unload_closed(bool accepted);
     void confirm_closed(bool accepted);
     void prompt_closed(Optional<Utf16String> const& response);
+
+    // Asks the user for the credentials that the server at the URL challenges a navigation in the view for. The UI
+    // shows one request at a time. Returns nothing if there is no UI to ask with, and the steps do not run then.
+    enum class NavigatesTopLevelTraversable : u8 {
+        No,
+        Yes,
+    };
+    // The user gave credentials for a request that this one waited behind, which may be those that this one needs.
+    struct CredentialsOfAnotherRequest { };
+    // Nothing if the user gave no credentials.
+    using AuthenticationResult = Variant<Empty, AuthenticationStore::Credentials, CredentialsOfAnotherRequest>;
+    using AuthenticationRequestId = u64;
+    Optional<AuthenticationRequestId> request_authentication(URL::URL const&, NavigatesTopLevelTraversable, Function<void(AuthenticationResult)> on_complete);
+    // The steps of a cancelled request do not run.
+    void cancel_authentication_request(AuthenticationRequestId);
+    void authentication_closed(AuthenticationRequestId, Optional<AuthenticationStore::Credentials>);
+    // Nothing unless the page is covered, which it stays for as long as anything keeps this.
+    RefPtr<PageCoverHold> page_cover_hold() const { return m_page_cover_hold.strong_ref(); }
     void color_picker_update(Optional<Color> picked_color, Web::HTML::ColorPickerUpdateState state);
     void date_picker_closed(Optional<Utf16String> picked_value);
     void file_picker_closed(Vector<Web::HTML::SelectedFile> selected_files);
@@ -725,7 +741,6 @@ public:
 
     void request_close();
     void request_close_preflight(Function<void(bool)> on_complete);
-    void did_complete_close_preflight(Badge<WebContentPage>, u64 request_id, bool approved);
     Function<void()> prepare_for_close_without_prompting();
     void force_close();
     void prepare_for_immediate_close();
@@ -773,6 +788,9 @@ public:
     Function<void(Utf16String const& message)> on_request_confirm;
     Function<void(Utf16String const& message, Utf16String const& default_)> on_request_prompt;
     Function<void(Utf16String const& message)> on_request_set_prompt_text;
+    Function<void(AuthenticationRequestId, URL::URL const&, NavigatesTopLevelTraversable)> on_request_authentication;
+    Function<void(AuthenticationRequestId)> on_cancel_authentication_request;
+    Function<void(bool is_covered)> on_page_cover_change;
     Function<void()> on_before_browser_initiated_navigation;
     Function<void(URL::URL const&, URL::Origin const&, ExternalURLHandler const&, Function<void(bool)>)> on_request_external_url_confirmation;
     Function<void()> on_request_accept_dialog;
@@ -827,7 +845,7 @@ public:
     Function<void(WebContentPage& requesting_page, u64 request_id, Web::HTML::CrossProcessId document_id)> on_start_geolocation_position_watch;
     Function<void(WebContentPage& requesting_page, u64 request_id)> on_stop_geolocation_position_watch;
     Function<void(PermissionPromptRequest const&, PermissionPromptCallback)> on_request_permission;
-    Function<void(PermissionPromptRequest const&)> on_cancel_permission_prompt;
+    Function<void(ReadonlySpan<PermissionPromptRequest>)> on_cancel_permission_prompts;
     Function<void(Function<void(bool)>)> on_request_paste_confirmation;
     Function<void()> on_cancel_paste_confirmation;
     // Asks the user to choose among the options of a WebAuthn ceremony for the Relying Party: the accounts of the
@@ -894,6 +912,9 @@ public:
 
     // Something the UI shows about this view may have changed, like whether it can undo or show its source.
     virtual void did_change_state() { }
+
+    // The browsing context has closed. The frontend may still own the view until it handles on_close.
+    virtual void did_unregister_view_id() { }
 
     // Whether the UI can discard the view, and how it is asked to.
     virtual bool supports_discarding() const { return false; }
@@ -1111,6 +1132,7 @@ protected:
     Optional<BrowserUILoad> m_browser_ui_load;
     URL::URL m_displayed_url { URL::about_blank() };
     bool m_text_fragment_indication_is_visible { false };
+    String m_echo_server_hostname;
     bool m_disk_cache_enabled_for_navigations_for_testing { false };
     // RequestServer request ids count up from 0 for each client, and DevTools sends ids as i64, so the requests the UI
     // process reports to DevTools take ids from 2^62 up.
@@ -1300,6 +1322,23 @@ protected:
     Optional<CertificateWarning> m_certificate_warning;
     Optional<Web::HTML::CrossProcessId> m_error_document_to_retry_after_certificate_settings_change;
     Optional<BrowsingSession::CertificateException> m_declined_certificate;
+
+    struct AuthenticationRequest {
+        AuthenticationRequestId id { 0 };
+        URL::URL url;
+        NavigatesTopLevelTraversable navigates_top_level_traversable { NavigatesTopLevelTraversable::No };
+        Function<void(AuthenticationResult)> on_complete;
+    };
+    void show_the_next_authentication_request();
+    void cover_the_page_for_the_shown_authentication_request(URL::URL const&);
+
+    // The requests in the order they were made. The UI shows the first one.
+    Vector<AuthenticationRequest> m_authentication_requests;
+    Optional<AuthenticationRequestId> m_shown_authentication_request;
+    AuthenticationRequestId m_next_authentication_request_id { 1 };
+    WeakPtr<PageCoverHold> m_page_cover_hold;
+    Optional<URL::URL> m_url_of_the_navigation_that_covers_the_page;
+    RefPtr<PageCoverHold> m_page_cover_hold_of_the_shown_authentication_request;
 
     // A view that shows the source of a page offers no source of its own to view: Each view of the source of a source
     // page would wrap the one before in another layer of markup, without end. The source is the document of one

@@ -34,6 +34,7 @@
 #include <LibWebCommon/UIEvents/PhysicalKey.h>
 #include <LibWebView/Application.h>
 #include <LibWebView/CrashReport.h>
+#include <LibWebView/ExtensionActions.h>
 #include <LibWebView/Utilities.h>
 #include <LibWebView/WebCompatReport.h>
 #include <LibWebView/WebContentClient.h>
@@ -41,6 +42,7 @@
 #include <UI/Qt/ChromeStyle.h>
 #include <UI/Qt/ContextMenus.h>
 #include <UI/Qt/CrashReportReviewWidget.h>
+#include <UI/Qt/FindInPageWidget.h>
 #include <UI/Qt/Icon.h>
 #include <UI/Qt/ReportReview.h>
 #include <UI/Qt/ScreenshotViewer.h>
@@ -717,6 +719,13 @@ static Web::UIEvents::KeyCode get_keycode_from_qt_key(Qt::Key key)
         { Qt::Key_F10, Web::UIEvents::Key_F10 },
         { Qt::Key_F11, Web::UIEvents::Key_F11 },
         { Qt::Key_F12, Web::UIEvents::Key_F12 },
+        { Qt::Key_F13, Web::UIEvents::Key_F13 },
+        { Qt::Key_F14, Web::UIEvents::Key_F14 },
+        { Qt::Key_F15, Web::UIEvents::Key_F15 },
+        { Qt::Key_F16, Web::UIEvents::Key_F16 },
+        { Qt::Key_F17, Web::UIEvents::Key_F17 },
+        { Qt::Key_F18, Web::UIEvents::Key_F18 },
+        { Qt::Key_F19, Web::UIEvents::Key_F19 },
         { Qt::Key_F2, Web::UIEvents::Key_F2 },
         { Qt::Key_F3, Web::UIEvents::Key_F3 },
         { Qt::Key_F4, Web::UIEvents::Key_F4 },
@@ -860,7 +869,7 @@ static bool is_browser_reserved_shortcut(QKeyEvent const& event, QWidget const& 
     }
 
 #if defined(AK_OS_MACOS)
-    if (modifiers == Qt::ControlModifier && key == Qt::Key_H)
+    if (QKeyCombination(modifiers, static_cast<Qt::Key>(key)) == hide_application_shortcut)
         return true;
 
     if (modifiers == Qt::MetaModifier && key == Qt::Key_Tab)
@@ -893,6 +902,15 @@ static bool is_browser_reserved_shortcut(QKeyEvent const& event, QWidget const& 
     return false;
 }
 
+FindInPageWidget* WebContentView::visible_find_bar() const
+{
+    for (auto const& floating : m_floating_surfaces) {
+        if (auto* bar = qobject_cast<FindInPageWidget*>(floating.surface.data()); bar && bar->isVisible())
+            return bar;
+    }
+    return nullptr;
+}
+
 void WebContentView::keyPressEvent(QKeyEvent* event)
 {
     // NB: Escape is the default unlock gesture of a locked pointer, which the view takes ahead of the shortcuts below.
@@ -919,7 +937,7 @@ void WebContentView::keyPressEvent(QKeyEvent* event)
         return;
     }
 
-    if (event->key() == Qt::Key_Escape && event->modifiers() == Qt::NoModifier && is_loading()) {
+    if (event->key() == Qt::Key_Escape && event->modifiers() == Qt::NoModifier && is_loading() && !visible_find_bar()) {
         stop_loading();
         event->accept();
         return;
@@ -2334,6 +2352,15 @@ void WebContentView::set_page_dim(qreal dim)
 #endif
 }
 
+void WebContentView::set_page_cover_color(Optional<QColor> cover_color)
+{
+    m_page_cover_color = cover_color;
+#ifdef LADYBIRD_QT_USE_IOSURFACE_LAYER
+    if (is_shown_by_page_host())
+        m_page_host->update_page_dim();
+#endif
+}
+
 #ifndef LADYBIRD_HAS_WAYLAND_GPU_QUERY
 bool WebContentView::show_image_over_page(QImage const&, QPoint)
 {
@@ -3446,6 +3473,7 @@ struct KeyData : Web::BrowserInputData {
     }
 
     NonnullOwnPtr<QKeyEvent> event;
+    Optional<u64> find_bar_session_id;
 };
 
 static Web::UIEvents::KeyCode get_physical_key_from_qt_key_event(QKeyEvent const& event)
@@ -3482,6 +3510,21 @@ static Web::UIEvents::KeyCode get_unmodified_key_from_qt_key_event(QKeyEvent con
     return Web::UIEvents::Key_Invalid;
 }
 
+String extension_digit_shortcut(QKeyEvent const& event)
+{
+    using namespace Web::UIEvents;
+    auto key = get_keycode_from_qt_key_event(event);
+    auto physical_key = get_physical_key_from_qt_key_event(event);
+    if (!(physical_key >= Key_0 && physical_key <= Key_9) && !(key >= Key_0 && key <= Key_9))
+        return {};
+    return WebView::ExtensionActions::command_shortcut({
+        .type = Web::KeyEvent::Type::KeyDown,
+        .key = key,
+        .modifiers = get_modifiers_from_qt_key_event(event),
+        .physical_key = physical_key,
+    });
+}
+
 void WebContentView::enqueue_native_event(Web::KeyEvent::Type type, QKeyEvent const& event)
 {
     auto keycode = get_keycode_from_qt_key_event(event);
@@ -3502,7 +3545,12 @@ void WebContentView::enqueue_native_event(Web::KeyEvent::Type type, QKeyEvent co
             return { type, Web::UIEvents::KeyCode::Key_Return, modifiers, '\n', event.isAutoRepeat(), should_insert_text, make<KeyData>(event) };
         }
 
-        return { type, keycode, modifiers, code_point, event.isAutoRepeat(), should_insert_text, make<KeyData>(event) };
+        auto key_data = make<KeyData>(event);
+        if (type == Web::KeyEvent::Type::KeyDown && event.key() == Qt::Key_Escape && event.modifiers() == Qt::NoModifier) {
+            if (auto* bar = visible_find_bar())
+                key_data->find_bar_session_id = bar->session_id();
+        }
+        return { type, keycode, modifiers, code_point, event.isAutoRepeat(), should_insert_text, AK::move(key_data) };
     };
 
     auto web_event = to_web_event();
@@ -3525,6 +3573,12 @@ void WebContentView::finish_handling_key_event(Web::KeyEvent const& key_event)
 
     switch (key_event.type) {
     case Web::KeyEvent::Type::KeyDown:
+        if (browser_data.find_bar_session_id.has_value() && hasFocus()) {
+            if (auto* bar = visible_find_bar(); bar && bar->session_id() == browser_data.find_bar_session_id.value()) {
+                bar->close_bar();
+                return;
+            }
+        }
         WebContentViewBase::keyPressEvent(&event);
         break;
     case Web::KeyEvent::Type::KeyUp:

@@ -47,6 +47,7 @@ if (NOT WIN32)
     set(rust_test_env
         "CARGO_TARGET_${rust_target_upper}_RUSTFLAGS=${RUSTC_TARGET_FLAGS}"
         "LLVM_LIBC_INCLUDE_DIR=${LLVM_LIBC_INCLUDE_DIR}/llvm-libc"
+        "LADYBIRD_PYTHON=${Python3_EXECUTABLE}"
     )
     # Test binaries link OpenSSL themselves where libcrypto_rust is asked to; see its build script.
     if (OPENSSL_CRYPTO_LIBRARY)
@@ -60,6 +61,8 @@ if (NOT WIN32)
     if (SQLite3_LIBRARY)
         list(APPEND rust_test_env "LADYBIRD_SQLITE_LIBRARY=${SQLite3_LIBRARY}")
     endif()
+    # And libyuv where cameraserver_service converts frames; see its build script.
+    list(APPEND rust_test_env "LADYBIRD_LIBYUV_LIBRARY=$<TARGET_LINKER_FILE:yuv>")
 
     # The unit tests of the RequestServer crate run the service in-process, and so link the C++ libraries that it
     # calls into. A test binary has no sanitizer runtime for libraries that are built with one.

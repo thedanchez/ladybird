@@ -14,7 +14,6 @@
 #include <LibWeb/CSS/ElementBoxKind.h>
 #include <LibWeb/CSS/Parser/Parser.h>
 #include <LibWeb/CSS/PropertyID.h>
-#include <LibWeb/CSS/Sizing.h>
 #include <LibWeb/CSS/StyleComputer.h>
 #include <LibWeb/CSS/StyleEngineInput.h>
 #include <LibWeb/DOM/Document.h>
@@ -58,7 +57,7 @@
 namespace Web::HTML {
 
 #if defined(AK_OS_LINUX)
-static_assert(sizeof(HTMLImageElement) == 400);
+static_assert(sizeof(HTMLImageElement) == 392);
 #endif
 
 extern "C" {
@@ -68,7 +67,7 @@ void web_html_image_element_when_fully_active(HTMLImageElement&, GC::Cell*, void
 void web_html_image_element_queue_microtask(HTMLImageElement&, GC::Cell*, void (*steps)(void*));
 void web_html_image_element_queue_task(DOM::Document*, GC::Cell*, void (*steps)(void*));
 void web_html_image_element_fetch(HTMLImageElement&, SharedResourceRequest&, FlatPtr selected_source, u8 flags, bool for_environment);
-void web_html_image_element_defer_fetch(HTMLImageElement&, DOM::Document&, SharedResourceRequest&, FlatPtr selected_source, u8 flags, GC::Cell*, bool (*resume)(void*));
+GC::Function<void()>* web_html_image_element_create_deferred_fetch(HTMLImageElement&, SharedResourceRequest&, FlatPtr selected_source, u8 flags);
 }
 
 static void queue_image_task(GC::Ptr<DOM::Document const> document, GC::Ref<GC::Function<void()>> steps)
@@ -112,7 +111,7 @@ HTMLImageElement::HTMLImageElement(DOM::RustMadePrefix prefix)
     : HTMLElement(prefix)
 {
     // NB: libweb_rust reads the core of an img element at this offset, see IMAGE_CORE_OFFSET in Rust/src/html/image.rs.
-    static_assert(offsetof(HTMLImageElement, m_image_core) == sizeof(DOM::RustFFI::HTMLElementPrefix) + 3 * sizeof(void*));
+    static_assert(offsetof(HTMLImageElement, m_image_core) == sizeof(DOM::RustFFI::HTMLElementPrefix) + sizeof(void*));
     document().register_viewport_client(*this);
 }
 
@@ -283,7 +282,7 @@ void HTMLImageElement::visit_edges(Cell::Visitor& visitor)
     // NB: libweb_rust keeps the map element the img element was found to be associated with, which it keeps alive.
     visitor.visit(m_image_core.associated_map);
     visitor.visit(m_decodes_waiting_for_lazy_load);
-    visit_lazy_loading_element(visitor);
+    visitor.visit(static_cast<GC::Cell*>(m_image_core.lazy_load_resumption_steps));
 }
 
 // https://html.spec.whatwg.org/multipage/embedded-content.html#concept-img-dimension-attribute-source
@@ -390,80 +389,6 @@ void HTMLImageElement::prepare_for_style_computation()
         create_alt_text_shadow_tree();
 }
 
-// https://html.spec.whatwg.org/multipage/embedded-content.html#img-dimensions
-HTMLImageElement::Dimensions HTMLImageElement::dimensions(DOM::UpdateLayoutReason update_layout_reason) const
-{
-    // 1. Let naturalDimensions be null.
-    Optional<CSSPixelSize> natural_dimensions;
-
-    // 2. If image is available, then set naturalDimensions to image's density-corrected natural width and height.
-    if (current_request_is_available())
-        natural_dimensions = density_corrected_natural_width_and_height();
-
-    // 3. Return the result of determining the dimensions of image given naturalDimensions.
-    return determine_the_dimensions(natural_dimensions, update_layout_reason);
-}
-
-// https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#determine-dimensions
-HTMLImageElement::Dimensions HTMLImageElement::determine_the_dimensions(Optional<CSSPixelSize> natural_dimensions, DOM::UpdateLayoutReason update_layout_reason) const
-{
-    Layout::ForcedReadScope read { document() };
-    const_cast<DOM::Document&>(document()).update_layout_if_needed_for_node(*this, update_layout_reason);
-
-    // 1. If element is being rendered, then return the width and height of element's content box, in CSS pixels. [CSS]
-    if (auto const* layout_node = this->layout_node(read); layout_node && Painting::has_committed_box(*layout_node)) {
-        auto content_size = Painting::content_size(*layout_node);
-        return { content_size.width().to_double(), content_size.height().to_double() };
-    }
-
-    // 2. Let width and height be 0.
-    // NB: These are doubles, as attribute values can exceed the range of CSSPixels.
-    double width = 0;
-    double height = 0;
-
-    // 3. If naturalDimensions is not null, then set width to naturalDimensions's width and height to naturalDimensions's
-    //    height.
-    if (natural_dimensions.has_value()) {
-        width = natural_dimensions->width().to_double();
-        height = natural_dimensions->height().to_double();
-    }
-
-    // 4. If element has a width attribute:
-    // 5. If element has a height attribute:
-    DOM::RustFFI::rust_html_image_apply_dimension_attributes(this, &width, &height);
-
-    // 6. Return a width of width and a height of height, in CSS pixels.
-    return { width, height };
-}
-
-// https://html.spec.whatwg.org/multipage/embedded-content.html#dom-img-width
-WebIDL::UnsignedLong HTMLImageElement::width() const
-{
-    // The width getter steps are to return the width of this's dimensions.
-    return static_cast<WebIDL::UnsignedLong>(dimensions(DOM::UpdateLayoutReason::HTMLImageElementWidth).width);
-}
-
-void HTMLImageElement::set_width(WebIDL::UnsignedLong width)
-{
-    if (width > 2147483647)
-        width = 0;
-    set_attribute_value(HTML::AttributeNames::width, Utf16String::number(width));
-}
-
-// https://html.spec.whatwg.org/multipage/embedded-content.html#dom-img-height
-WebIDL::UnsignedLong HTMLImageElement::height() const
-{
-    // The height getter steps are to return the height of this's dimensions.
-    return static_cast<WebIDL::UnsignedLong>(dimensions(DOM::UpdateLayoutReason::HTMLImageElementHeight).height);
-}
-
-void HTMLImageElement::set_height(WebIDL::UnsignedLong height)
-{
-    if (height > 2147483647)
-        height = 0;
-    set_attribute_value(HTML::AttributeNames::height, Utf16String::number(height));
-}
-
 // NB: Before the img element has its current request, it has one with the initial state.
 static DOM::RustFFI::ImageRequestFacts const s_initial_request {
     .image_data = nullptr,
@@ -497,48 +422,30 @@ GC::Ptr<SharedResourceRequest> HTMLImageElement::current_shared_resource_request
 // https://html.spec.whatwg.org/multipage/images.html#density-corrected-intrinsic-width-and-height
 CSSPixelSize HTMLImageElement::density_corrected_natural_width_and_height() const
 {
-    // 1. Let density be img's current request's current pixel density.
-    // 2. Let dimensions be img's current request's preferred density-corrected dimensions.
-    // 3. If dimensions is not null, then return a struct with its width set to dimensions's width divided by density
-    //    and its height set to dimensions's height divided by density.
-    // 4. Let intrinsicWidth, intrinsicHeight, and intrinsicRatio be img's intrinsic width, intrinsic height, and
-    //    intrinsic aspect ratio, if any, respectively.
-    // 5. If intrinsicWidth is not absent, then set intrinsicWidth to intrinsicWidth divided by density.
-    // 6. If intrinsicHeight is not absent, then set intrinsicHeight to intrinsicHeight divided by density.
-    // NB: The image an img element shows is corrected for the current pixel density, see shown_image_of().
-    auto [intrinsic_width, intrinsic_height, intrinsic_ratio] = shown_image_of(*this)->natural_size;
-
-    // 7. Return the result of applying the default sizing algorithm with intrinsicWidth, intrinsicHeight, and
-    //    intrinsicRatio, using a default object size of 300 by 150.
-    return CSS::run_default_sizing_algorithm({}, {}, { intrinsic_width, intrinsic_height, intrinsic_ratio }, { 300, 150 });
+    // NB: libweb_rust runs the algorithm, see Rust/src/html/image.rs.
+    CSSPixelSize size;
+    DOM::RustFFI::rust_html_image_density_corrected_natural_width_and_height(this, &size);
+    return size;
 }
 
 // https://html.spec.whatwg.org/multipage/embedded-content.html#dom-img-naturalwidth
 unsigned HTMLImageElement::natural_width() const
 {
-    // 1. If the image is not available, then return 0.
-    if (!current_request_is_available())
-        return 0;
-
-    // 2. Return the respective component of the image's density-corrected natural width and height, in CSS pixels. [CSS]
-    return density_corrected_natural_width_and_height().width().to_int();
+    // NB: libweb_rust runs the algorithm, see Rust/src/html/image.rs.
+    return DOM::RustFFI::rust_html_image_natural_width(this);
 }
 
 // https://html.spec.whatwg.org/multipage/embedded-content.html#dom-img-naturalheight
 unsigned HTMLImageElement::natural_height() const
 {
-    // 1. If the image is not available, then return 0.
-    if (!current_request_is_available())
-        return 0;
-
-    // 2. Return the respective component of the image's density-corrected natural width and height, in CSS pixels. [CSS]
-    return density_corrected_natural_width_and_height().height().to_int();
+    // NB: libweb_rust runs the algorithm, see Rust/src/html/image.rs.
+    return DOM::RustFFI::rust_html_image_natural_height(this);
 }
 
 // https://html.spec.whatwg.org/multipage/embedded-content.html#dom-img-currentsrc
 Utf16String HTMLImageElement::current_src() const
 {
-    // The currentSrc IDL attribute must return the img element's current request's current URL.
+    // NB: libweb_rust runs the algorithm, see Rust/src/html/image.rs.
     return Utf16String::adopt_raw(DOM::RustFFI::rust_html_image_current_src(&m_image_core));
 }
 
@@ -585,7 +492,7 @@ void web_html_image_element_decode_facts(HTMLImageElement const& image, ImageDec
     *out_facts = {
         .shared_resource_request = static_cast<SharedResourceRequest*>(current_request.shared_resource_request),
         .node_document_is_fully_active = image.document().is_fully_active(),
-        .has_lazy_load_resumption_steps = image.has_lazy_load_resumption_steps(),
+        .has_lazy_load_resumption_steps = image.m_image_core.lazy_load_resumption_steps != nullptr,
         .state = current_request.state,
         .serial = current_request.serial,
     };
@@ -617,20 +524,13 @@ void web_html_image_element_fetch(HTMLImageElement& image, SharedResourceRequest
         shared_resource_request.fetch_resource(image.create_image_fetch_request(Utf16String::from_raw(selected_source), flags, for_environment));
 }
 
-void web_html_image_element_defer_fetch(HTMLImageElement& image, DOM::Document& observing_document, SharedResourceRequest& shared_resource_request, FlatPtr selected_source, u8 flags, GC::Cell* cell, bool (*resume)(void*))
+GC::Function<void()>* web_html_image_element_create_deferred_fetch(HTMLImageElement& image, SharedResourceRequest& shared_resource_request, FlatPtr selected_source, u8 flags)
 {
     auto request = image.create_image_fetch_request(Utf16String::from_raw(selected_source), flags, false);
-    image.set_lazy_load_resumption_steps(GC::create_function(GC::Heap::the(),
-        GC::captures(image, request, GC::Ref { observing_document }, GC::Ref { shared_resource_request }, GC::Ref { *cell }, resume),
-        [](auto& self, auto& request, auto& observing_document, auto& shared_resource_request, auto& cell, auto& resume) {
-            // NB: Unobserve in the document which registered the image, including after adoption.
-            observing_document->stop_intersection_observing_a_lazy_loading_element(self);
-            auto resumes = resume(cell.ptr());
-            if (resumes && shared_resource_request->needs_fetching())
-                shared_resource_request->fetch_resource(request);
-            self.settle_decodes_waiting_for_lazy_load(resumes ? HTMLImageElement::LazyLoadOutcome::Resumed : HTMLImageElement::LazyLoadOutcome::Superseded);
-        }));
-    image.document().start_intersection_observing_a_lazy_loading_element(image);
+    return GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { shared_resource_request }, request), [](auto& shared_resource_request, auto& request) {
+        if (shared_resource_request->needs_fetching())
+            shared_resource_request->fetch_resource(request);
+    }).ptr();
 }
 
 // https://html.spec.whatwg.org/multipage/images.html#update-the-image-data
@@ -695,8 +595,6 @@ size_t HTMLImageElement::rust_image_request_step(DOM::Node* node, DOM::RustFFI::
         if (auto url_string = image.document().encoding_parse_and_serialize_url(url()); url_string.has_value())
             return url_string.release_value().into_raw();
         return 0;
-    case WillLazyLoadElement:
-        return image.will_lazy_load_element();
     case ClearLoadEventDelayer:
         image.m_load_event_delayer.clear();
         return 0;
@@ -733,15 +631,8 @@ size_t HTMLImageElement::rust_image_request_step(DOM::Node* node, DOM::RustFFI::
         if (auto image_data = image.decoded_image_data())
             image_data->restart_animation();
         return 0;
-    case RunLazyLoadResumptionSteps: {
-        auto resumption_steps = image.take_lazy_load_resumption_steps_internal();
-        if (!resumption_steps)
-            return 0;
-        resumption_steps->function()();
-        return 1;
-    }
-    case RejectDecodesWaitingForLazyLoad:
-        image.settle_decodes_waiting_for_lazy_load(LazyLoadOutcome::Superseded);
+    case SettleDecodesWaitingForLazyLoad:
+        image.settle_decodes_waiting_for_lazy_load(number != 0 ? LazyLoadOutcome::Resumed : LazyLoadOutcome::Superseded);
         return 0;
     case RemoveAltTextShadowTree:
         image.remove_alt_text_shadow_tree();
@@ -861,7 +752,7 @@ bool HTMLImageElement::is_image_pending() const
         return false;
     if (auto shared_resource_request = current_shared_resource_request(); (shared_resource_request && shared_resource_request->is_fetching()) || m_image_core.pending_request)
         return true;
-    if (has_lazy_load_resumption_steps())
+    if (m_image_core.lazy_load_resumption_steps)
         return true;
     // Every failure path of "update the image data" sets the broken state synchronously, so an
     // unavailable request on an element with a source is never final: it is either awaiting the

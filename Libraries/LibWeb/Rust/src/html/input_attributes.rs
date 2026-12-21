@@ -46,7 +46,6 @@ use crate::html::input_state::facts;
 use crate::html::input_state::sanitize_value;
 use crate::html::input_state::type_state;
 use crate::html::presentational_hints::attribute_in_no_namespace;
-use crate::html::presentational_hints::equals_ignoring_case;
 use crate::html::presentational_hints::has_attribute;
 use crate::html::radio_button_group;
 use crate::html::text_control::INPUT_DIRTY_CHECKEDNESS;
@@ -97,7 +96,7 @@ fn parse_type_attribute(value: Option<Utf16StringUnits<'_>>) -> u8 {
         //               comparison.
         let length = value.len();
         for (state, keyword) in TYPE_KEYWORDS.iter().enumerate() {
-            if keyword.len() == length && equals_ignoring_case(value, keyword) {
+            if keyword.len() == length && value.eq_ignore_ascii_case(keyword) {
                 return u8::try_from(state).expect("there are fewer than 256 states");
             }
         }
@@ -452,10 +451,16 @@ fn type_attribute_changed(main_thread: &mut MainThread<'_>, input: NodeRef, old_
     radio_button_group::signal_a_type_change(main_thread, input);
 
     // 6. Invoke the value sanitization algorithm, if one is defined for the type attribute's new state.
-    let unsanitized_value = core.replace_value(ak::Utf16String::default());
-    let value = sanitize_value(main_thread, input, unsanitized_value.clone());
-    let value_changed = value != unsanitized_value;
-    core.replace_value(value);
+    // Only the value mode has sanitization algorithms. Leave the stored value in place for the other modes.
+    let value_changed = if facts(type_state(input)) & INPUT_FACT_VALUE_MODE_VALUE != 0 {
+        let unsanitized_value = core.replace_value(ak::Utf16String::default());
+        let value = sanitize_value(main_thread, input, unsanitized_value.clone());
+        let changed = value != unsanitized_value;
+        core.replace_value(value);
+        changed
+    } else {
+        false
+    };
     // NB: The text node of the editor, made again with the shadow tree above, holds the value from before it was
     //     sanitized. The text node of the button states holds their label instead, and is the only other one.
     if !matches!(

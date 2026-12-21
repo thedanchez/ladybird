@@ -57,6 +57,7 @@ from Generators.libweb_bindings.rust_members import RustOperation
 from Generators.libweb_bindings.rust_members import RustOperationSet
 from Generators.libweb_bindings.rust_members import RustPairIterator
 from Generators.libweb_bindings.rust_members import RustReflectedAttribute
+from Generators.libweb_bindings.rust_members import RustStringifier
 from Generators.libweb_bindings.rust_members import experimental_member_name
 from Generators.libweb_bindings.rust_members import rust_members
 from Generators.libweb_bindings.rust_names import rust_identifier
@@ -136,7 +137,10 @@ from Generators.libweb_bindings.rust_usage import DefinitionUsage
 from Generators.libweb_bindings.security_checks import SecurityCheckType
 from Generators.libweb_bindings.security_checks import cross_origin_functions
 from Generators.libweb_bindings.security_checks import window_member_is_cross_origin_accessible
+from Generators.libweb_bindings.wrappers import has_unforgeable_members
 from Generators.libweb_bindings.wrappers import interface_and_inherited_interfaces
+from Generators.libweb_bindings.wrappers import wrapper_host_class_flags
+from Generators.libweb_bindings.wrappers import wrapper_host_class_hooks
 from Generators.libweb_bindings.wrappers import wrapper_name
 from Utils.utils import title_case_to_snake_case
 from Utils.webidl_parser import Attribute
@@ -325,17 +329,20 @@ def rust_attribute_definition(interface: Interface, attribute: RustAttribute, co
     extended_attributes = attribute.attribute.extended_attributes
     getter = f"web_native!({attribute.getter_function})"
     setter = f"web_native!({attribute.setter_function})" if attribute.has_setter else "None"
+    fields = None
     if "DirectGetter" in extended_attributes:
         fields = direct_getter_fields(interface, attribute.attribute, context)
-        if "LegacyUnforgeable" in extended_attributes:
-            cached = "true" if "CachedAttribute" in extended_attributes else "false"
-            interface_name = (
-                "INTERFACE_NAME" if is_implemented_in_rust(interface) else cpp_interface_name_constant(interface)
-            )
-            return (
-                f"crate::bindings::intrinsics::define_unforgeable_attribute(vm, realm, prototype, "
-                f'{interface_name}, "{name}", {getter}, {setter}, {cached}, Some({fields}));'
-            )
+    if "LegacyUnforgeable" in extended_attributes and (fields is not None or is_implemented_in_rust(interface)):
+        cached = "true" if "CachedAttribute" in extended_attributes else "false"
+        interface_name = (
+            "INTERFACE_NAME" if is_implemented_in_rust(interface) else cpp_interface_name_constant(interface)
+        )
+        direct_getter = f"Some({fields})" if fields is not None else "None"
+        return (
+            f"crate::bindings::intrinsics::define_unforgeable_attribute(vm, realm, prototype, "
+            f'{interface_name}, "{name}", {getter}, {setter}, {cached}, {direct_getter});'
+        )
+    if fields is not None:
         return f'define_direct_getter_attribute(vm, realm, prototype, "{name}", || ({getter}, {fields}), {setter});'
     if attribute.is_cached:
         return f'define_cached_attribute(vm, realm, prototype, "{name}", {getter});'
@@ -348,14 +355,26 @@ def rust_operation_definition(interface: Interface, operation_set: RustOperation
     function = native_function_of_operation_set(operation_set)
     if any("DirectGetter" in overload.operation.extended_attributes for overload in operation_set.overloads):
         operation = operation_set.overloads[0].operation
-        if len(operation_set.overloads) != 1 or operation.parameters or operation_is_unforgeable(operation_set):
+        if len(operation_set.overloads) != 1 or operation.parameters or operation_set.is_unforgeable:
             raise RuntimeError(
                 f"Expected a single regular operation without parameters for [DirectGetter] on {interface.name}.{name}"
             )
         fields = direct_getter_fields(interface, operation, context)
         return f'crate::bindings::interface::define_direct_getter_operation(vm, realm, prototype, "{name}", {function}, {fields});'
-    define = "define_unforgeable_operation" if operation_is_unforgeable(operation_set) else "define_operation"
+    define = "define_unforgeable_operation" if operation_set.is_unforgeable else "define_operation"
     return f'{define}(vm, realm, prototype, "{name}", {function}, {operation_set.length});'
+
+
+def rust_host_class_flag(flag: str) -> str:
+    if flag == "platform_object_host_class_flags":
+        return "PLATFORM_OBJECT_HOST_CLASS_FLAGS"
+    return flag
+
+
+def rust_stringifier_definition(stringifier: RustStringifier) -> str:
+    """Define the stringifier on the interface prototype or an unforgeable stringifier on a wrapper."""
+    define = "define_unforgeable_operation" if stringifier.is_unforgeable else "define_operation"
+    return f'{define}(vm, realm, prototype, "toString", web_native!({stringifier.function}), 0);'
 
 
 def wrapper_class_path(interface: Interface) -> str:
@@ -504,6 +523,11 @@ def write_rust_wrapper_host_class(out: TextIO, context: GenerationContext, inter
         flags = "PLATFORM_OBJECT_HOST_CLASS_FLAGS | JS_HOST_CLASS_NOT_CACHEABLE_FOR_PROPERTY_ABSENCE"
         if interface.name == "HTMLAllCollection":
             flags += " | JS_HOST_CLASS_IS_HTMLDDA"
+    elif interface.name == "Location":
+        documentation = """/// The wrappers are exotic objects with the internal methods of Location, which hold the Location in their host data.
+"""
+        hooks = f"(&raw const {wrapper_host_class_hooks(context, interface)}).cast()"
+        flags = " | ".join(rust_host_class_flag(flag) for flag in wrapper_host_class_flags(context, interface))
     elif not supports_indexed_properties:
         documentation = """/// The wrappers are platform objects with ordinary internal methods, whose implementation is a cell in their host data.
 /// The hooks preserve the wrappers outside the main world, which their implementation does not keep alive.
@@ -594,19 +618,15 @@ def write_rust_host_class(
     )
 
 
-def has_unforgeable_attributes(interface: Interface) -> bool:
-    return any("LegacyUnforgeable" in attribute.extended_attributes for attribute in interface.regular_attributes)
-
-
-def unforgeable_attributes_interface_name(interface: Interface, context: GenerationContext) -> Optional[str]:
-    """The Rust constant of the name of the interface whose unforgeable attributes the bindings define on each new
+def unforgeable_members_interface_name(interface: Interface, context: GenerationContext) -> Optional[str]:
+    """The Rust constant of the name of the interface whose unforgeable members the bindings define on each new
     wrapper of an interface implemented in Rust, if any."""
-    interfaces = [ancestor for ancestor in context.inheritance_stack(interface) if has_unforgeable_attributes(ancestor)]
+    interfaces = [ancestor for ancestor in context.inheritance_stack(interface) if has_unforgeable_members(ancestor)]
     if not interfaces:
         return None
     if len(interfaces) > 1:
         raise UnsupportedByRustBindings(
-            f"{interface.path}: {interface.name} has the unforgeable attributes of several interfaces, which the Rust "
+            f"{interface.path}: {interface.name} has the unforgeable members of several interfaces, which the Rust "
             "bindings do not handle yet"
         )
     if interfaces[0] is interface:
@@ -1341,7 +1361,6 @@ RUST_BINDINGS_IMPORTS = """    #![allow(unused_imports)]
         EVENT_TARGET_IS_SHARED_WORKER_GLOBAL_SCOPE, EVENT_TARGET_IS_WORKER_GLOBAL_SCOPE,
     };
     use crate::bindings::dom_node::{DomNode, this_node_of_class, to_dom_node};
-    use crate::bindings::location::{LocationReceiver, SecurityCheck, this_location};
     use crate::bindings::event_target::{event_handler_attribute, set_event_handler_attribute};
     use crate::bindings::global_object::{
         is_dedicated_worker_global_scope, window_or_worker_global_scope_from_global_object,
@@ -1399,17 +1418,11 @@ def write_rust_operation_set(
         )
 
 
-def this_function(
-    interface: Interface, identifier: str, type_: SecurityCheckType, converts_arguments: bool = True
-) -> str:
+def this_function(interface: Interface, identifier: str, type_: SecurityCheckType) -> str:
     """The function of the module of an interface that checks the this value of a member: a member of Window that
-    cross-origin access allows also runs on the RemoteWindow that stands for a Window hosted by another process, and a
-    member of Location that converts no arguments leaves the security check to the C++ steps it calls, which perform
-    it first."""
+    cross-origin access allows also runs on the RemoteWindow that stands for a Window hosted by another process."""
     if window_member_is_cross_origin_accessible(interface, identifier, type_):
         return "this_cross_origin_implementation"
-    if interface.name == "Location" and not converts_arguments:
-        return "this_implementation_deferring_the_security_check"
     return "this_implementation"
 
 
@@ -1453,7 +1466,7 @@ def write_rust_attributes(
             call = inherited_attribute_getter_call(context, interface, attribute)
         if is_cpp_getter(attribute.attribute):
             call = cpp_getter_call(context, interface, attribute)
-        this_check = f'{this_function(interface, name, "getter", converts_arguments=False)}(vm, "{name}", SecurityCheckType::Getter)?'
+        this_check = f'{this_function(interface, name, "getter")}(vm, "{name}", SecurityCheckType::Getter)?'
         if is_promise_type(attribute.attribute.type) and not attribute.attribute.type.nullable:
             # https://webidl.spec.whatwg.org/#dfn-attribute-getter
             this_check = f"""match this_implementation(vm, "{name}", SecurityCheckType::Getter) {{
@@ -1579,9 +1592,9 @@ def write_rust_interface(
         inherited_interface_name = f"Some(super::{rust_module_name(parent)}::INTERFACE_NAME)"
     else:
         inherited_interface_name = f"Some({cpp_interface_name_constant(parent)})"
-    unforgeable_attributes_interface = unforgeable_attributes_interface_name(interface, context)
-    unforgeable_attributes_interface = (
-        f"Some({unforgeable_attributes_interface})" if unforgeable_attributes_interface is not None else "None"
+    unforgeable_members_interface = unforgeable_members_interface_name(interface, context)
+    unforgeable_members_interface = (
+        f"Some({unforgeable_members_interface})" if unforgeable_members_interface is not None else "None"
     )
     method_documentation = "".join(
         f"/// - `{signature}`\n" for signature in implementation_method_signatures(context, interface, members)
@@ -1603,7 +1616,7 @@ def write_rust_interface(
         const CELL_CLASS: &'static EmbedderClass<Wrapped<Self>> = &CELL_CLASS;
         const INTERFACE_NAME: u16 = INTERFACE_NAME;
         const NAME: &'static str = "{interface.namespaced_name}";
-        const UNFORGEABLE_ATTRIBUTES_INTERFACE: Option<u16> = {unforgeable_attributes_interface};
+        const UNFORGEABLE_MEMBERS_INTERFACE: Option<u16> = {unforgeable_members_interface};
 
         fn wrapper_class() -> &'static JSHostClass {{
             &{wrapper_class_path(interface)}
@@ -1670,18 +1683,29 @@ def write_rust_interface(
     for operation_set in members.static_operation_sets:
         write_rust_operation_set(out, context, interface, operation_set, write_rust_static_operation)
 
-    if has_unforgeable_attributes(interface):
-        definitions = "".join(
-            f"        {rust_attribute_definition(interface, attribute, context)}\n"
+    if has_unforgeable_members(interface):
+        definitions = [
+            rust_attribute_definition(interface, attribute, context)
             for attribute in members.attributes
             if "LegacyUnforgeable" in attribute.attribute.extended_attributes
+        ]
+        definitions.extend(
+            rust_operation_definition(interface, operation_set, context)
+            for operation_set in members.operation_sets
+            if operation_set.is_unforgeable
         )
+        if members.stringifier is not None and members.stringifier.is_unforgeable:
+            definitions.append(rust_stringifier_definition(members.stringifier))
         out.write(
-            f"""
-    pub(crate) fn define_unforgeable_attributes(vm: &Vm, realm: Gc<Realm>, prototype: Gc<Object>) {{
-{definitions}    }}
+            """
+    pub(crate) fn define_unforgeable_members(vm: &Vm, realm: Gc<Realm>, prototype: Gc<Object>) {
 """
         )
+        out.writelines(f"        {definition}\n" for definition in definitions)
+        out.write("    }\n")
+
+    if interface.name == "Location":
+        write_rust_cross_origin_functions(out, interface, members)
 
     if interface.name == "DOMException":
         # https://webidl.spec.whatwg.org/#js-DOMException-specialness
@@ -1734,6 +1758,8 @@ def write_rust_interface(
             "        Implementation::define_property_accessors(vm, realm, prototype, property_getter, property_setter);\n"
         )
     for operation_set in members.operation_sets:
+        if operation_set.is_unforgeable:
+            continue
         name = operation_set.name
         out.write(
             member_exposure_definition(
@@ -1749,9 +1775,8 @@ def write_rust_interface(
     for name in members.unimplemented_operation_names:
         out.write(f'        define_unimplemented_property(vm, prototype, "{name}");\n')
         recorded_unimplemented_names.append(name)
-    if members.stringifier is not None:
-        function = members.stringifier.function
-        definition = f'define_operation(vm, realm, prototype, "toString", web_native!({function}), 0);'
+    if members.stringifier is not None and not members.stringifier.is_unforgeable:
+        definition = rust_stringifier_definition(members.stringifier)
         out.write(member_exposure_definition(definition, exposure_condition=members.stringifier.exposure_condition))
         defined_property_names.append("toString")
     if members.indexed_property_getter is not None:
@@ -2606,6 +2631,23 @@ def write_this_implementation(out: TextIO, context: GenerationContext, interface
     others inherit from, that is an object of any of them, which the implementation of each reaches the inherited
     part of through Inherits."""
     inheriting = inheriting_interfaces(interface, context)
+    if interface.name == "Location":
+        out.write(
+            """
+    /// The Location that a member runs on, which passed the security check, and the context it runs in.
+    fn this_implementation<'vm>(
+        vm: &'vm Vm,
+        identifier: &str,
+        check_type: SecurityCheckType,
+    ) -> ThrowCompletionOr<(Ref<Implementation>, CallContext<'vm>)> {
+        let (object, realm) = this_object(vm, Implementation::wrapper_class(), Implementation::NAME, identifier, check_type)?;
+        crate::bindings::interface::perform_a_security_check(vm, Value::from_object(object), identifier, check_type)?;
+        Ok((implementation_of(object), CallContext::new(vm, realm)))
+    }
+"""
+        )
+        return
+
     if not inheriting:
         out.write(
             """
@@ -2995,13 +3037,13 @@ def write_rust_operation_function(
     brands_context = not has_cpp_steps(operation)
     if "NeedsCallerRealm" in operation.extended_attributes and not has_cpp_steps(operation):
         steps.write(
-            f'        let (implementation, _) = {this_function(interface, operation.name, "method", bool(operation.parameters))}(vm, "{operation.name}", SecurityCheckType::Method)?;\n'
+            f'        let (implementation, _) = {this_function(interface, operation.name, "method")}(vm, "{operation.name}", SecurityCheckType::Method)?;\n'
             f"{CALLER_REALM_CONTEXT}"
         )
     else:
         receiver = "(implementation, cx)"
         steps.write(
-            f'        let {receiver} = {this_function(interface, operation.name, "method", bool(operation.parameters))}(vm, "{operation.name}", SecurityCheckType::Method)?;\n'
+            f'        let {receiver} = {this_function(interface, operation.name, "method")}(vm, "{operation.name}", SecurityCheckType::Method)?;\n'
         )
     write_argument_count_check(steps, name, overload.length)
     write_parameter_conversions(steps, what, operation.parameters, context, branded)
@@ -3577,8 +3619,6 @@ pub(crate) mod {rust_module_name(interface)} {{
         this_type = "DomNode"
     elif is_event_target or global_scope_flag is not None:
         this_type = "DomEventTarget"
-    elif interface.name == "Location":
-        this_type = "LocationReceiver"
     else:
         this_type = "CppInterface"
     cross_origin_methods = set()
@@ -3652,31 +3692,6 @@ pub(crate) mod {rust_module_name(interface)} {{
         let (global_scope, realm) = this_global_scope(vm, {global_scope_flag}, "{interface.namespaced_name}")?;
         Ok((global_scope, CallContext::new(vm, realm)))
     }}
-"""
-    elif interface.name == "Location":
-        this_implementation = """    /// The Location that an attribute or an operation runs on, which passed the security check, and the context it
-    /// runs in.
-    #[inline(always)]
-    fn this_implementation<'vm>(
-        vm: &'vm Vm,
-        identifier: &'static str,
-        check_type: SecurityCheckType,
-    ) -> ThrowCompletionOr<(LocationReceiver, CallContext<'vm>)> {
-        let (location, realm) = this_location(vm, identifier, check_type, SecurityCheck::BeforeConvertingTheArgument)?;
-        Ok((location, CallContext::new(vm, realm)))
-    }
-
-    /// The Location that an attribute or an operation that converts no arguments runs on, whose security check the
-    /// C++ steps it calls perform first, and the context it runs in.
-    #[inline(always)]
-    fn this_implementation_deferring_the_security_check<'vm>(
-        vm: &'vm Vm,
-        identifier: &'static str,
-        check_type: SecurityCheckType,
-    ) -> ThrowCompletionOr<(LocationReceiver, CallContext<'vm>)> {
-        let (location, realm) = this_location(vm, identifier, check_type, SecurityCheck::Deferred)?;
-        Ok((location, CallContext::new(vm, realm)))
-    }
 """
     elif wrapper_host_class_checks_this(interface, context):
         this_implementation = f"""    /// The wrapper of the object that an attribute or an operation runs on, and the context it runs in.
@@ -3786,20 +3801,20 @@ pub(crate) mod {rust_module_name(interface)} {{
     }}
 """
         )
-    if interface.name in ("Location", "Window"):
+    if interface.name == "Window":
         write_rust_cross_origin_functions(out, interface, members)
     if members.stringifier is not None:
         write_rust_stringifier(
             out,
             members.stringifier.function,
             members.stringifier.method,
-            this_function(interface, "toString", "method", converts_arguments=False),
+            this_function(interface, "toString", "method"),
         )
         out.write(
             f"""
     /// Defines {interface.name}.toString(), the stringifier, on the interface prototype object.
     pub(crate) fn {rust_member_definition_entry_point(interface, rust_members_of_interface.stringifier)}(vm: &Vm, realm: Gc<Realm>, prototype: Gc<Object>) {{
-        {"define_unforgeable_operation" if "LegacyUnforgeable" in stringifier_extended_attributes(rust_members_of_interface) else "define_operation"}(vm, realm, prototype, "toString", web_native!({members.stringifier.function}), 0);
+        {rust_stringifier_definition(members.stringifier)}
     }}
 """
         )
@@ -3844,19 +3859,6 @@ def native_function_of_operation_set(operation_set) -> str:
     ):
         return f"raw_native!({operation_set.function})"
     return f"web_native!({operation_set.function})"
-
-
-def operation_is_unforgeable(operation_set) -> bool:
-    """Whether the operations of an overload set are [LegacyUnforgeable], which the C++ bindings define on the object
-    itself."""
-    return any("LegacyUnforgeable" in overload.operation.extended_attributes for overload in operation_set.overloads)
-
-
-def stringifier_extended_attributes(interface: Interface) -> dict:
-    """The extended attributes of the stringifier of an interface, as the C++ bindings read them."""
-    stringifier = interface.stringifier
-    assert stringifier is not None
-    return stringifier.extended_attributes
 
 
 def write_rust_cross_origin_functions(out: TextIO, interface: Interface, members) -> None:

@@ -489,6 +489,22 @@ fn trailer_fields_are_not_stored() {
 }
 
 #[test]
+fn credentials_of_a_url_are_not_stored() {
+    run_cache_test(with_timeouts(UNHURRIED), async |_service, mut client| {
+        let http_server =
+            ScriptedHttpServer::start(|_| Some(ServerResponse::at_once(http_response("max-age=60", "hello"))));
+
+        let url = http_server.url("/resource");
+        start(&client, 1, &url.replacen("://", "://user:secret@", 1));
+        expect_finished_without_error(&mut client, 1, "written-to-cache").await;
+
+        start(&client, 2, &url);
+        expect_finished_without_error(&mut client, 2, "read-from-cache").await;
+        assert_eq!(http_server.connection_count(), 1);
+    });
+}
+
+#[test]
 fn unsafe_request_invalidates_stored_responses() {
     run_cache_test(with_timeouts(UNHURRIED), async |_service, mut client| {
         let http_server = ScriptedHttpServer::start(|connection_index| {
@@ -563,17 +579,7 @@ fn stopped_revalidation_releases_its_cache_entry() {
         assert!(finished.is_err(), "the revalidation is never answered");
         assert_eq!(http_server.connection_count(), 2);
 
-        client.post(request_server::messages::StopRequest {
-            request_id: 2,
-            follows_redirect: false,
-        });
-        let stopped = client
-            .wait_for_response(|response| match response {
-                request_server::Message::StopRequestResponse(response) => Some(response),
-                _ => None,
-            })
-            .await;
-        assert!(stopped.success);
+        assert!(client.stop_request(2).await);
 
         start(&client, 3, &url);
         expect_finished_without_error(&mut client, 3, "written-to-cache").await;

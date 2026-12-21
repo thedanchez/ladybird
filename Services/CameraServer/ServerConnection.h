@@ -50,8 +50,8 @@ private:
 
     virtual void watch_devices() override;
     virtual void create_capture_stream(u64 stream_id, ByteString device_id, u64 page_label, Camera::StreamRequest request) override;
+    virtual void attach_capture_stream_reader(u64 stream_id, IPC::TransportHandle) override;
     virtual void destroy_capture_stream(u64 stream_id) override;
-    virtual void release_frame(u64 stream_id, u32 buffer_index) override;
 
     // No session while the Browser is being asked.
     struct Stream {
@@ -61,7 +61,7 @@ private:
         bool may_capture { false };
         // Whether the client has been told the camera is open.
         bool is_open { false };
-        RefPtr<CaptureSession> session;
+        OwnPtr<CaptureSession> session;
         OwnPtr<CameraStream> camera;
     };
 

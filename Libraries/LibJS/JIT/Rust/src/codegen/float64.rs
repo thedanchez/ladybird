@@ -39,8 +39,8 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         let exit = self.exit_site(node);
         let (input, output, scratch) = (self.input(node, 0), self.float_output(node), self.pinned.scratch);
         let (int32, double, done) = (self.masm.new_label(), self.masm.new_label(), self.masm.new_label());
-        self.branch_on_tag(Condition::Equal, input, value::INT32_TAG, scratch, int32);
-        // NB: The double test of emit_double_test(), on the tag branch_on_tag() left in the scratch register.
+        self.extract_and_branch_on_tag(Condition::Equal, input, value::INT32_TAG, scratch, int32);
+        // NB: Reuse the tag in the scratch register for the same double test as emit_double_test().
         self.masm
             .branch32_imm(Condition::Equal, scratch, i32::from(value::BASE_TAG), double);
         self.masm.and32_imm(scratch, scratch, u32::from(value::BASE_TAG));
@@ -73,10 +73,11 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         self.box_number(output, input);
     }
 
-    /// `Float64Unary`: `op` of a double. Floor and ceil are machine
-    /// instructions. Round rounds up from the floor for fractions of at
-    /// least a half, and a zero result of it has the sign of the input,
-    /// which makes -0 where `Math` does.
+    /// `Float64Unary`: `op` of a double. Floor, ceil and trunc are machine
+    /// instructions, and fround converts to a float and back. Round rounds
+    /// up from the floor for fractions of at least a half, and a zero
+    /// result of it has the sign of the input, which makes -0 where `Math`
+    /// does. Sign compares the input with zero.
     pub(in crate::codegen) fn emit_float64_unary(&mut self, node: NodeId, op: Float64UnaryOp) {
         let (input, output) = (self.float_input(node, 0), self.float_output(node));
         match op {
@@ -85,6 +86,27 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             Float64UnaryOp::Sqrt => self.masm.sqrt_double(output, input),
             Float64UnaryOp::Floor => self.masm.floor_double(output, input),
             Float64UnaryOp::Ceil => self.masm.ceil_double(output, input),
+            Float64UnaryOp::Trunc => self.masm.trunc_double(output, input),
+            Float64UnaryOp::Fround => self.masm.round_double_to_float(output, input),
+            Float64UnaryOp::Sign => {
+                let zero = Self::lowering_fpr(0);
+                let (negative, done) = (self.masm.new_label(), self.masm.new_label());
+                self.masm.move_double_imm(zero, 0.0);
+                self.masm.move_double(output, input);
+                // NB: NaN and the zeros are their own sign, which the output
+                //     holds already. The output is written again only after
+                //     the last read of the input, so they may share a
+                //     register.
+                self.masm
+                    .branch_double(DoubleCondition::EqualOrUnordered, input, zero, done);
+                self.masm
+                    .branch_double(DoubleCondition::LessThan, input, zero, negative);
+                self.masm.move_double_imm(output, 1.0);
+                self.masm.jump(done);
+                self.masm.bind(negative);
+                self.masm.move_double_imm(output, -1.0);
+                self.masm.bind(done);
+            }
             Float64UnaryOp::Round => {
                 let (fraction, constant) = (Self::lowering_fpr(0), Self::lowering_fpr(1));
                 let (rounded, done) = (self.masm.new_label(), self.masm.new_label());

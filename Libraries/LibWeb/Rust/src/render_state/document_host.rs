@@ -547,7 +547,6 @@ impl DocumentHost {
         Owed {
             work,
             deferred_inputs,
-            released_animation_overlay_records,
             released_style_nodes,
             facts,
             selector_value_text_names,
@@ -555,8 +554,6 @@ impl DocumentHost {
             relational_arrival_keys,
         }: Owed,
     ) {
-        self.engine_memo
-            .forget_released_animation_overlay_records(&released_animation_overlay_records);
         self.engine_memo.take_back_released_style_nodes(&released_style_nodes);
         self.facts.set(Some(facts));
         *self.selector_value_text_names.borrow_mut() = selector_value_text_names;
@@ -663,6 +660,25 @@ impl DocumentHost {
             .get()
             .filter(|hover_move| input_event_id != 0 && hover_move.input_event_id == input_event_id)
             .and_then(|hover_move| hover_move.target)
+    }
+
+    /// Lets go of what the document keeps to present and read its frames: the lanes of its last frame, with the fork of
+    /// the render state they tick on, the rows the host read, and the changes to its visual contexts that its next
+    /// frame would have shown. For a destroyed document, which presents no frame again: until its document is
+    /// collected, they would keep the whole layout and paint state its last frame had, and a note for every box its
+    /// tear-down removed.
+    pub(crate) fn release_frames_of_destroyed_document(&self) {
+        super::clock::retire_lanes(self.document);
+        self.let_go_of_rows();
+        self.ask(ForcedRead::of_teardown(), |state| {
+            let dirty_boxes = &mut state
+                .arena_handle_mut()
+                .arena_mut()
+                .paint_state_mut()
+                .visual_context
+                .dirty_boxes;
+            *dirty_boxes = Default::default();
+        });
     }
 
     /// Whether the lanes may hover or run transitions beside the tasks: the last plan the host sealed was one.
@@ -1054,18 +1070,19 @@ impl DocumentHost {
         // hover of this document stays where it is.
         let lane_move = self.lane_move.get();
         let handled = self.newest_pointer_input_event.get();
-        let (newest, waits) = self.ticks.newest_pointer_and_waits();
+        let (newest, took_pending_move) = self.ticks.take_pointer_for_host();
         if let Some(newest) = newest
             && (newest.input_event_id == 0 || newest.input_event_id >= handled)
-            && (newest.input_event_id > handled || waits || lane_move.is_some())
-            && !lane_move.is_some_and(|last| last.handed && last.input_event_id == newest.input_event_id && !waits)
+            && (newest.input_event_id > handled || took_pending_move || lane_move.is_some())
         {
             self.newest_pointer_input_event.set(handled.max(newest.input_event_id));
+            let lane_move = lane_move.filter(|last| last.input_event_id == newest.input_event_id && !took_pending_move);
+            if lane_move.is_some_and(|last| last.handed) {
+                return presented;
+            }
             self.hover_events_owed.set(Some(HoverOwed {
                 pointer: newest.position,
-                target: lane_move
-                    .filter(|last| last.input_event_id == newest.input_event_id && !waits)
-                    .and_then(|last| last.target),
+                target: lane_move.and_then(|last| last.target),
             }));
         }
         presented
@@ -1082,14 +1099,20 @@ impl DocumentHost {
     /// Whether the mouse event with the input event id `input_event_id` is older than the newest pointer move the host
     /// knows of, and notes the id of one that is not, which the host handles: the hover and the pointer never move back
     /// to where an older event says the pointer was. An event with id 0 matches no UI event, and is never outdated.
-    pub(super) fn mouse_event_is_outdated(&self, input_event_id: u64) -> bool {
+    pub(super) fn mouse_event_is_outdated(&self, input_event_id: u64, is_wheel_event: bool) -> bool {
         if input_event_id == 0 {
             return false;
         }
         if input_event_id < self.newest_pointer_input_event.get() {
             return true;
         }
-        self.newest_pointer_input_event.set(input_event_id);
+        if input_event_id > self.newest_pointer_input_event.get() {
+            // A wheel event doesn't dispatch the boundary events of the move, and a canceled wheel may never scroll.
+            if !is_wheel_event {
+                self.hover_events_owed.set(None);
+            }
+            self.newest_pointer_input_event.set(input_event_id);
+        }
         // NB: Lanes may tick beside a task that handles a press, and no tick hovers a move older than this event.
         self.ticks.note_input_handled(input_event_id);
         false
@@ -1573,12 +1596,6 @@ impl DocumentHost {
             .unwrap_or_default()
     }
 
-    /// The style of `record`, one the rows of the style update the host took last name, and the custom-property
-    /// environment it was computed in.
-    pub(crate) fn transaction_record(&self, record: u64) -> Option<*const crate::css::style::pipeline::Record> {
-        self.style_update.borrow().as_ref()?.record(record)
-    }
-
     /// Takes what the main thread does to take the style installation of the style update the host took last.
     pub(crate) fn take_transaction_installation(
         &self,
@@ -1905,6 +1922,24 @@ mod tests {
     fn begin_drain(host: &DocumentHost) {
         *host.flown_style.borrow_mut() = Some(FlownStyle::Draining);
         host.changes.stop_holding_style();
+    }
+
+    #[test]
+    fn a_click_supersedes_a_lane_hover_before_boundary_dispatch() {
+        let host = TestHost::new();
+        let host = host.host();
+        let _ = host.ticks.pointer_moved(super::super::clock::PendingPointer {
+            position: Some(FloatPoint { x: 20.0, y: 20.0 }),
+            buttons: 0,
+            scrolled_since_frame: false,
+            input_event_id: 1,
+        });
+        host.take_clock_lanes_in(1, 1);
+        assert!(host.hover_events_owed.get().is_some());
+
+        assert!(!host.mouse_event_is_outdated(2, false));
+        assert!(!host.mouse_event_is_outdated(3, false));
+        assert!(host.take_hover_events_owed().is_none());
     }
 
     #[test]

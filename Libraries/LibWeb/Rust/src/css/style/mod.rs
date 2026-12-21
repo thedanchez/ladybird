@@ -81,8 +81,8 @@ pub mod identities;
 pub mod index;
 mod inputs;
 mod installed_records;
-pub(crate) use inputs::LayoutInputsPrefetch;
 pub(crate) use inputs::next_declaration_block_version;
+pub(crate) use inputs::{LayoutInputsPrefetch, LayoutPseudoElements};
 pub(crate) mod arrival_walk;
 pub(crate) mod arrivals;
 pub(crate) mod departure_walk;
@@ -114,8 +114,8 @@ pub(crate) mod pipeline;
 mod transition_baselines;
 pub(crate) use atoms::{AtomLease, AtomLeases, ProcessAtoms, process_atoms};
 pub(crate) use computed::{
-    ENGINE_INHERITED_GROUP_COUNT, HoverFrameLease, ReleasedAnimationOverlayRecords, StyleRecordLease, StyleRecordView,
-    ViewLonghands, names_an_uninstalled_record,
+    ENGINE_INHERITED_GROUP_COUNT, HoverFrameLease, StyleRecordLease, StyleRecordView, ViewLonghands,
+    names_an_uninstalled_record,
 };
 pub(crate) use process_style::ProcessStyle;
 pub(crate) use publication::RecordDemand;

@@ -1517,6 +1517,11 @@ impl<'a> ComputedValuesView<'a> {
         self.inherited_text().text_wrap_style
     }
 
+    /// The text-autospace flags, see [`crate::css::computed_value_types::text_autospace`].
+    pub(crate) fn text_autospace(self) -> u8 {
+        self.inherited_text().text_autospace
+    }
+
     pub(crate) fn text_indent(self) -> LengthPercentageRef<'a> {
         self.inherited_text_facts()
             .text_indent
@@ -1577,14 +1582,6 @@ impl<'a> ComputedValuesView<'a> {
         self.font()
             .frozen_font_list
             .list()
-            .expect("layout read a font group that never received a frozen font list")
-    }
-
-    /// A counted reference to the frozen cascade, for a render row that outlives this payload.
-    pub(crate) fn frozen_font_list_ref(self) -> std::sync::Arc<libgfx_rust::font::FrozenFontList> {
-        self.font()
-            .frozen_font_list
-            .to_arc()
             .expect("layout read a font group that never received a frozen font list")
     }
 

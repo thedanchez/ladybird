@@ -136,6 +136,7 @@ fn append_call_feedback(out: &mut String, feedback: &CallFeedback) {
         forwarding if forwarding == CallFeedbackForwarding::Call as u8 => "call",
         forwarding if forwarding == CallFeedbackForwarding::Bound as u8 => "bound",
         forwarding if forwarding == CallFeedbackForwarding::Callback as u8 => "callback",
+        forwarding if forwarding == CallFeedbackForwarding::Construct as u8 => "construct",
         _ => return,
     };
     let _ = write!(
@@ -148,10 +149,16 @@ fn append_call_feedback(out: &mut String, feedback: &CallFeedback) {
 
 fn append_keyed_feedback(out: &mut String, feedback: &KeyedFeedback) {
     let bits = feedback.bits.get();
+    // NB: The slots of GetIterator record no keys, and one key bit means another thing there.
+    let iterated_iterator = if bits & keyed_feedback_bits::ITERATOR_KINDS_MASK != 0 {
+        bits & keyed_feedback_bits::ITERATED_ITERATOR
+    } else {
+        0
+    };
     out.push_str("keys=");
     append_bits(
         out,
-        bits & keyed_feedback_bits::KEY_KINDS_MASK,
+        bits & keyed_feedback_bits::KEY_KINDS_MASK & !iterated_iterator,
         &[
             (keyed_feedback_bits::INT32_INDEX, "Int32Index"),
             (keyed_feedback_bits::STRING_KEY, "String"),
@@ -174,11 +181,31 @@ fn append_keyed_feedback(out: &mut String, feedback: &KeyedFeedback) {
     }
     append_bits(
         out,
-        bits & !keyed_feedback_bits::KEY_KINDS_MASK & !keyed_feedback_bits::OUT_OF_BOUNDS,
+        bits & !keyed_feedback_bits::KEY_KINDS_MASK
+            & !keyed_feedback_bits::OUT_OF_BOUNDS
+            & !keyed_feedback_bits::ITERATOR_KINDS_MASK,
         &element_names,
     );
     if bits & keyed_feedback_bits::OUT_OF_BOUNDS != 0 {
         out.push_str(" out-of-bounds");
+    }
+    if bits & keyed_feedback_bits::ITERATOR_KINDS_MASK != 0 {
+        out.push_str(" iterators=");
+        append_bits(
+            out,
+            bits & keyed_feedback_bits::ITERATOR_KINDS_MASK,
+            &[
+                (keyed_feedback_bits::ARRAY_ITERATOR, "Array"),
+                (keyed_feedback_bits::MAP_ITERATOR, "Map"),
+                (keyed_feedback_bits::SET_ITERATOR, "Set"),
+                (keyed_feedback_bits::STRING_ITERATOR, "String"),
+                (keyed_feedback_bits::OTHER_ITERATOR, "Other"),
+                (keyed_feedback_bits::FAST_ARRAY_MODE, "FastArrayMode"),
+            ],
+        );
+        if iterated_iterator != 0 {
+            out.push_str(" iterated-iterator");
+        }
     }
     if feedback.last_key().is_some() {
         out.push_str(" last_key=");

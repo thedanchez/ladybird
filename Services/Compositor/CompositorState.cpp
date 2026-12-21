@@ -35,6 +35,7 @@
 #include <LibWebCommon/Page/Screenshot.h>
 #include <core/SkCanvas.h>
 #include <core/SkImage.h>
+#include <core/SkSurface.h>
 
 #ifdef USE_DIRECTX
 #    include <LibGfx/Direct3DContext.h>
@@ -309,11 +310,11 @@ void CompositorState::destroy_contexts_for_web_content_client(ConnectionFromWebC
     paint_screenshots_whose_sinks_have_caught_up();
 }
 
-CompositorState::PlaceholderCanvasAllocation CompositorState::allocate_placeholder_canvas(ConnectionFromWebContent& client)
+CompositorState::PlaceholderCanvasAllocation CompositorState::allocate_placeholder_canvas(ConnectionFromWebContent& client, Gfx::IntSize size)
 {
     auto canvas_id = m_canvas_surface_registry.allocate_canvas_id();
     auto secret = get_random<u64>();
-    m_placeholder_canvases.set(canvas_id, { .owner = &client, .secret = secret, .presented_surfaces = {}, .surface = nullptr, .size = {}, .origin_clean = true });
+    m_placeholder_canvases.set(canvas_id, { .owner = &client, .secret = secret, .presented_surfaces = {}, .surface = nullptr, .size = size, .origin_clean = true, .notify_owner_of_next_commit = true });
     return { canvas_id, secret };
 }
 
@@ -350,7 +351,7 @@ void CompositorState::commit_placeholder_canvas(Compositing::CanvasId canvas_id,
     }
     RustFFI::compositor_core_canvas_content_changed(m_core, placeholder.owner->web_content_client_id().value(), canvas_id.value(), now_nanoseconds());
 
-    if (placeholder.size == size && placeholder.origin_clean == origin_clean)
+    if (!exchange(placeholder.notify_owner_of_next_commit, false) && placeholder.size == size && placeholder.origin_clean == origin_clean)
         return;
     placeholder.size = size;
     placeholder.origin_clean = origin_clean;
@@ -366,6 +367,66 @@ CompositorState::PlaceholderCanvasPixels CompositorState::read_placeholder_canva
     if (!placeholder.surface)
         return { .pixels = {}, .origin_clean = placeholder.origin_clean };
     return { .pixels = CanvasHost::read_back_surface(*placeholder.surface, rect), .origin_clean = placeholder.origin_clean };
+}
+
+CompositorState::PlaceholderCanvas* CompositorState::placeholder_canvas_of(WebContentClientId client_id, Compositing::CanvasId canvas_id)
+{
+    auto it = m_placeholder_canvases.find(canvas_id);
+    if (it == m_placeholder_canvases.end() || it->value.owner != web_content_client_if_present(client_id))
+        return nullptr;
+    return &it->value;
+}
+
+Optional<Gfx::IntSize> CompositorState::begin_placeholder_canvas_capture(WebContentClientId client_id, Compositing::CanvasId canvas_id)
+{
+    auto* placeholder = placeholder_canvas_of(client_id, canvas_id);
+    if (!placeholder)
+        return {};
+    placeholder->notify_owner_of_next_commit = true;
+    // NB: The owner checked that the placeholder was origin-clean when it asked, but a frame committed from another
+    //     process since then can have tainted it.
+    if (!placeholder->origin_clean)
+        return {};
+    return placeholder->surface ? placeholder->surface->size() : placeholder->size;
+}
+
+Optional<Gfx::IntSize> CompositorState::read_back_placeholder_canvas_for_capture(WebContentClientId client_id, Compositing::CanvasId canvas_id, Bytes pixels)
+{
+    auto* placeholder = placeholder_canvas_of(client_id, canvas_id);
+    if (!placeholder || !placeholder->origin_clean)
+        return {};
+    if (placeholder->surface)
+        return CanvasHost::read_back_surface_into(*placeholder->surface, placeholder->surface->rect(), Gfx::AlphaType::Premultiplied, {}, pixels);
+    auto size = placeholder->size;
+    if (size.is_empty())
+        return {};
+    auto byte_count = static_cast<size_t>(size.width()) * static_cast<size_t>(size.height()) * sizeof(u32);
+    if (byte_count > pixels.size())
+        return {};
+    pixels.trim(byte_count).fill(0);
+    return size;
+}
+
+RefPtr<Compositing::RegisteredImageFrame> CompositorState::registered_image_frame_of(WebContentClientId client_id, Compositing::ImageFrameResourceId image_frame_id) const
+{
+    auto* client = web_content_client_if_present(client_id);
+    if (!client)
+        return nullptr;
+    return client->registered_image_frames().image_frame(image_frame_id);
+}
+
+Optional<Gfx::IntSize> CompositorState::image_frame_size_for_capture(WebContentClientId client_id, Compositing::ImageFrameResourceId image_frame_id) const
+{
+    if (auto image_frame = registered_image_frame_of(client_id, image_frame_id))
+        return image_frame->frame().size();
+    return {};
+}
+
+Optional<Gfx::IntSize> CompositorState::read_image_frame_for_capture(WebContentClientId client_id, Compositing::ImageFrameResourceId image_frame_id, Bytes pixels) const
+{
+    if (auto image_frame = registered_image_frame_of(client_id, image_frame_id))
+        return CanvasHost::read_image_frame_into(image_frame->frame(), pixels);
+    return {};
 }
 
 void CompositorState::create_context(Web::CompositorContextId context_id, Optional<u64> page_id, ConnectionFromWebContent& web_content_client)
@@ -2091,7 +2152,7 @@ RustFFI::FfiRasterHost CompositorState::raster_host(CompositorState& state)
         .create_surface = [](void* host, Gfx::IntSize size, Gfx::PaintingSurface const* like, bool inherits_lcd_text, RustFFI::PixelRange pixel_range) -> Gfx::PaintingSurface const* {
             auto skia_backend_context = like ? like->skia_backend_context() : state_of(host).m_skia_backend_context;
             auto text_antialiasing = Gfx::PaintingSurface::TextAntialiasing::Grayscale;
-            if (inherits_lcd_text && like && canvas_of(like).getBaseProps().pixelGeometry() != kUnknown_SkPixelGeometry)
+            if (inherits_lcd_text && like && like->sk_surface().props().pixelGeometry() != kUnknown_SkPixelGeometry)
                 text_antialiasing = Gfx::PaintingSurface::TextAntialiasing::LCD;
             auto surface = Gfx::PaintingSurface::try_create_with_size(size, Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, skia_backend_context, {}, text_antialiasing, static_cast<Gfx::PixelRange>(pixel_range));
             if (surface.is_error())
@@ -2210,6 +2271,12 @@ RustFFI::FfiRasterHost CompositorState::raster_host(CompositorState& state)
             *defaults = { .framebuffer = gl_context.default_framebuffer(), .renderbuffer = gl_context.default_renderbuffer(), .resolve_framebuffer = gl_context.resolve_framebuffer() }; },
         .resolve_webgl_drawing_buffer = [](void* host, u64 client, Compositing::CanvasId canvas_id) { state_of(host).canvas_host_of(WebContentClientId { client }).webgl_context(canvas_id).resolve_drawing_buffer(); },
         .set_webgl_drawing_buffer_size = [](void* host, u64 client, Compositing::CanvasId canvas_id, Gfx::IntSize size) { state_of(host).canvas_host_of(WebContentClientId { client }).webgl_context(canvas_id).set_size(size); },
+        .webgl_drawing_buffer_size = [](void* host, u64 client, Compositing::CanvasId canvas_id, Gfx::IntSize* size) {
+            auto buffer_size = state_of(host).canvas_host_of(WebContentClientId { client }).webgl_drawing_buffer_size(canvas_id);
+            if (!buffer_size.has_value())
+                return false;
+            *size = *buffer_size;
+            return true; },
         .present_webgl_context = [](void* host, u64 client, Compositing::CanvasId canvas_id, bool preserve_drawing_buffer, bool show_presented_frame) { return state_of(host).canvas_host_of(WebContentClientId { client }).present_webgl_context(canvas_id, preserve_drawing_buffer, show_presented_frame); },
         .read_back_webgl_drawing_buffer = [](void* host, u64 client, Compositing::CanvasId canvas_id, bool from_presented_frame, Gfx::IntRect rect, u8* pixels, size_t pixels_size, Gfx::IntSize* size) {
             auto read_size = state_of(host).canvas_host_of(WebContentClientId { client }).read_back_webgl_drawing_buffer(canvas_id, from_presented_frame, rect, { pixels, pixels_size });
@@ -2218,6 +2285,30 @@ RustFFI::FfiRasterHost CompositorState::raster_host(CompositorState& state)
             *size = *read_size;
             return true; },
         .webgl_can_copy_images_into_textures = [](void* host, u64 client, Compositing::CanvasId canvas_id) { return state_of(host).canvas_host_of(WebContentClientId { client }).webgl_context(canvas_id).can_copy_images_into_textures(); },
+        .begin_placeholder_canvas_capture = [](void* host, u64 client, Compositing::CanvasId canvas_id, Gfx::IntSize* size) {
+            auto capture_size = state_of(host).begin_placeholder_canvas_capture(WebContentClientId { client }, canvas_id);
+            if (!capture_size.has_value())
+                return false;
+            *size = *capture_size;
+            return true; },
+        .read_back_placeholder_canvas_for_capture = [](void* host, u64 client, Compositing::CanvasId canvas_id, u8* pixels, size_t pixels_size, Gfx::IntSize* size) {
+            auto read_size = state_of(host).read_back_placeholder_canvas_for_capture(WebContentClientId { client }, canvas_id, { pixels, pixels_size });
+            if (!read_size.has_value())
+                return false;
+            *size = *read_size;
+            return true; },
+        .image_frame_size_for_capture = [](void* host, u64 client, Compositing::ImageFrameResourceId image_frame_id, Gfx::IntSize* size) {
+            auto frame_size = state_of(host).image_frame_size_for_capture(WebContentClientId { client }, image_frame_id);
+            if (!frame_size.has_value())
+                return false;
+            *size = *frame_size;
+            return true; },
+        .read_image_frame_for_capture = [](void* host, u64 client, Compositing::ImageFrameResourceId image_frame_id, u8* pixels, size_t pixels_size, Gfx::IntSize* size) {
+            auto read_size = state_of(host).read_image_frame_for_capture(WebContentClientId { client }, image_frame_id, { pixels, pixels_size });
+            if (!read_size.has_value())
+                return false;
+            *size = *read_size;
+            return true; },
         .held_video_frame = [](void* host, u64 client, u64 sink_handle, u64 generation, LadybirdMediaRustVideoFrame const** frame, Gfx::IntSize* size) {
             auto held_frame = state_of(host).canvas_host_of(WebContentClientId { client }).held_video_frame(Media::VideoSinkHandle { sink_handle }, generation);
             if (!held_frame.has_value())

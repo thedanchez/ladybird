@@ -102,7 +102,7 @@ public:
     DOM::Event* current_event(Bindings::WrapperWorld const&) const;
     void set_current_event(Bindings::WrapperWorld&, DOM::Event* event);
 
-    void query_media_features(Span<CSS::Parser::ValueParserFFI::FfiMediaFeatureValue>) const;
+    CSS::Parser::ValueParserFFI::MediaFeatureEnvironment media_feature_environment() const;
 
     void fire_a_page_transition_event(Utf16FlyString const& event_name, bool persisted);
 
@@ -126,7 +126,6 @@ public:
     void set_name(Utf16View);
     void close();
     bool closed() const;
-    [[nodiscard]] GC::Ref<Location> location();
     GC::Ref<History> history() const;
     GC::Ref<Navigation> navigation();
     bool origin_agent_cluster() const;
@@ -142,8 +141,8 @@ public:
     GC::Ptr<DOM::Element const> frame_element() const;
     WebIDL::ExceptionOr<GC::Ptr<WindowProxy>> open(Optional<Utf16String> const& url, Optional<Utf16String> const& target, Optional<Utf16String> const& features);
 
-    [[nodiscard]] GC::Ref<Navigator> navigator();
-    GC::Ptr<Navigator> navigator_if_created() const { return m_navigator; }
+    GC::Ref<MediaCapture::MediaDevices> media_devices();
+    GC::Ptr<MediaCapture::MediaDevices> media_devices_if_created() const { return m_media_devices; }
     // https://html.spec.whatwg.org/multipage/interaction.html#close-watcher-manager
     DOM::RustFFI::CloseWatcherManagerField& close_watcher_manager() { return m_close_watcher_manager; }
 
@@ -231,8 +230,9 @@ private:
     //         listener of its own world runs. At least one other browser keeps the current event for each world too.
     HashMap<GC::Ref<Bindings::WrapperWorld>, GC::Ref<DOM::Event>> m_current_event_of_other_worlds;
 
-    GC::Ptr<Navigator> m_navigator;
-    GC::Ptr<Location> m_location;
+    // https://w3c.github.io/mediacapture-main/#dom-navigator-mediadevices
+    GC::Ptr<MediaCapture::MediaDevices> m_media_devices;
+
     DOM::RustFFI::CloseWatcherManagerField m_close_watcher_manager {};
 
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#window-navigation-api

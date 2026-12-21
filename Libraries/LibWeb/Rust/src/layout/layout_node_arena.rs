@@ -21,6 +21,7 @@ use crate::css::style::{
     engine_sample::NeedsHost,
     layout_style::{AnonymousStyleKind, AnonymousStyleOverrides, DerivedStyleRecord, LayoutStyle},
 };
+use crate::dom::node_class::NodeClassId;
 use crate::fork_vec::ForkVec;
 use crate::layout::ComputedValuesView;
 use crate::layout::CssPixels;
@@ -47,7 +48,7 @@ pub(crate) mod main_thread_entries;
 mod planned_rows;
 mod text_box_trim;
 
-pub(crate) use installed_styles::{ElementInstall, StyledRows};
+pub(crate) use installed_styles::StyledRows;
 pub(crate) use planned_rows::{
     PlannedLinks, PlannedPreOrderLabels, planned_element_row_notes_its_style, planned_record_style_facts,
     planned_style_facts_for_kind, planned_style_flags, planned_style_may_have_facts,
@@ -662,6 +663,9 @@ mod slot_state {
     pub(super) const OCCUPIED: u8 = 1 << 0;
     /// The row is in [`super::LayoutNodeArena::nodes_enrolled_for_replaced_content_facts_sync`].
     pub(super) const ENROLLED_FOR_REPLACED_CONTENT_FACTS_SYNC: u8 = 1 << 1;
+    /// The kinds of positioned boxes for which the last commit used this slot as a containing block.
+    pub(super) const CONTAINS_ABSOLUTE: u8 = 1 << 2;
+    pub(super) const CONTAINS_FIXED: u8 = 1 << 3;
 }
 
 impl SlotMetadata {
@@ -690,9 +694,8 @@ pub(super) enum AncestorIntrinsicSizes {
 
 pub(crate) type ShellFactory = (*mut c_void, unsafe extern "C" fn(*mut c_void, NodeSlotId, NodeKind));
 
-/// How the host learns what boxes a DOM node has. The identity is 0 for the document, which has
-/// none of its own. The callback must not reenter the arena: it runs while the arena is changing
-/// the bindings it would read.
+/// The callback records box presence for the document (identity 0), embed elements and
+/// hosts without a DOM node table. It must not reenter the arena.
 #[derive(Clone, Copy)]
 pub(crate) struct BoxPresenceHost(*mut c_void, unsafe extern "C" fn(*mut c_void, u32, u8));
 
@@ -718,11 +721,29 @@ impl DueBoxPresence {
     }
 
     /// Tells the host, if it listens.
-    pub(crate) fn tell(self, _: &MainThread) {
+    pub(crate) fn tell(self, main_thread: &MainThread) {
         let Some(BoxPresenceHost(context, callback)) = self.host else {
             return;
         };
         for (style_node, bits) in self.nodes {
+            // The document has no style identity. An embed element needs its rendering
+            // change steps, which the callback runs. For the rest the callback would just look
+            // up the node in this same table and set these two flags.
+            if let Some(host) = main_thread.host()
+                && let Some(id) = StyleNodeID::from_raw(style_node)
+            {
+                let Some(node) = host.engine_memo().style_nodes.node(id) else {
+                    continue;
+                };
+                if node.class_id() != NodeClassId::HTMLEmbedElement {
+                    node.cpp_flags().set_box_presence(
+                        bits & BOX_PRESENCE_HAS_LAYOUT_BOX != 0,
+                        bits & BOX_PRESENCE_HAS_COMMITTED_BOX != 0,
+                    );
+                    continue;
+                }
+            }
+
             // SAFETY: Registration and unregistration keep the host context live, and the host does not reenter the
             // arena.
             unsafe { callback(context, style_node, bits) };
@@ -1454,7 +1475,6 @@ pub(crate) struct LayoutNodeArena {
     first_letter_parent_styles: CowMap<NodeSlotId, (u64, u64)>,
     first_letter_styles_derived: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub(crate) inline_boxes_lifted_out_of: CowMap<NodeSlotId, NodeSlotId>,
-    pub(crate) out_of_flow_positioning_contained: CowMap<NodeSlotId, u32>,
     /// Attribution of pending updates for partial relayout. Invariant: every update recorded
     /// since the last layout pass is either attributed to a boundary in the root set above, or
     /// this escape bit is set. Partial relayout may only run while the bit is clear; a full
@@ -1652,7 +1672,6 @@ impl LayoutNodeArena {
             first_letter_parent_styles: Default::default(),
             first_letter_styles_derived: std::sync::Arc::default(),
             inline_boxes_lifted_out_of: Default::default(),
-            out_of_flow_positioning_contained: Default::default(),
             pending_updates_escape_partial_relayout: false,
             text_nodes_enrolled_for_content_sync: Default::default(),
             built_text_rows_awaiting_sync: Default::default(),
@@ -2124,7 +2143,6 @@ impl LayoutNodeArena {
 
         self.free_paintable_row(id);
         self.inline_boxes_lifted_out_of.remove(&id);
-        self.out_of_flow_positioning_contained.remove(&id);
         if !self.rows_positioned_against_implicit_anchor.is_empty() {
             self.rows_positioned_against_implicit_anchor.remove(&id);
         }
@@ -2472,6 +2490,11 @@ impl LayoutNodeArena {
             }
             BoundNode::Document => bound_rows.set_viewport_row(replacement),
         };
+        if replacement.is_invalid()
+            && let BoundNode::Identity(style_node) = node
+        {
+            self.gather_layout_style_snapshot_box_loss(style_node);
+        }
         if replacement != id {
             self.notify_box_presence(node);
         }
@@ -2588,16 +2611,18 @@ impl LayoutNodeArena {
             || !self.rows_positioned_against_implicit_anchor.is_empty()
     }
 
-    pub(crate) fn node_is_anchor_candidate(&self, node: NodeSlotId) -> bool {
-        if super::node_facts::has_flag(self.data(node), NodeFlag::HasAnchorNames) {
+    pub(crate) fn node_is_anchor_candidate(&self, node: NodeSlotId, data: &NodeData) -> bool {
+        if super::node_facts::has_flag(data, NodeFlag::HasAnchorNames) {
             return true;
         }
         let implicit_anchors = &self.style_node_tables.implicit_anchor_candidates;
         let implicitly_anchored_rows = &self.rows_positioned_against_implicit_anchor;
-        if implicit_anchors.is_empty() && implicitly_anchored_rows.is_empty() {
+        if (implicit_anchors.is_empty() && implicitly_anchored_rows.is_empty())
+            || super::node_facts::has_flag(data, NodeFlag::Anonymous)
+        {
             return false;
         }
-        self.dom_node_style_node(node).is_some_and(|element| {
+        self.node_style_node(node).is_some_and(|element| {
             implicit_anchors.contains(&element)
                 || (!implicitly_anchored_rows.is_empty()
                     && self
@@ -2926,10 +2951,12 @@ impl LayoutNodeArena {
         style_record: u64,
         payloads: Option<LayoutStyleRef>,
     ) -> bool {
-        self.write_shape(id).install_style_record(payloads);
+        let mut shape = self.write_shape(id);
+        let previous_payloads = shape.style.get();
+        shape.install_style_record(payloads);
         self.note_row_style(id);
         self.set_node_flag(id, NodeFlag::FollowsPrincipalStyle, false);
-        self.invalidate_overflow_after_style_change(id);
+        self.invalidate_overflow_after_style_change(id, previous_payloads);
         let previous = self.replace_style_record(id.slot_index() as usize, style_record);
         if std::mem::replace(
             &mut self.style_record_pins[id.slot_index() as usize],
@@ -3014,12 +3041,16 @@ impl LayoutNodeArena {
                 .expect("a derived style row holds its style"),
         };
         self.style_record_pins[index] = ArenaStylePin::None;
-        if self.derived_styles_shown_before_host_installs.contains_key(&slot) {
-            self.with_style_engine(|engine| engine.unpin_layout_style_record(shown.record));
-        } else {
+        // Keep the style the box shows through the overflow comparison. Only the first
+        // such style stays pinned for the later decision about relayout.
+        let already_held = self.derived_styles_shown_before_host_installs.contains_key(&slot);
+        if !already_held {
             self.derived_styles_shown_before_host_installs.insert(slot, shown);
         }
         self.install_style_record(slot, style_record, payloads, None);
+        if already_held {
+            self.with_style_engine(|engine| engine.unpin_layout_style_record(shown.record));
+        }
     }
 
     fn holds_derived_style_shown_before_host_install(&self, slot: NodeSlotId) -> bool {
@@ -3061,15 +3092,11 @@ impl LayoutNodeArena {
         crate::css::computed_values::style_payloads_layout_inputs_equal(previous, new, is_svg_box)
     }
 
-    /// Applies `rows`, the rows of a style update a frame applies ahead of the host, to the boxes of their elements,
-    /// as the host's install of each row does: the row's record, the styles the box's anonymous descendants inherit, and
-    /// the relayout the move asks for. Answers the rows it applied, by element, or why it applied none: a row's box is
-    /// one the host styles in a way of its own. The host installs the rows on the elements once the frame has landed.
     /// Whether the box `slot` is one only the host styles. Replaced content, form controls, list items, tables and SVG
     /// take facts from their element the host publishes as it styles them, and a box that holds a style of the arena's
     /// or one the host pins is styled in a way of its own. So is a table box, whose wrapper may take properties of it
     /// and so give it a style of the arena's, which its layout node hears of only as the host installs its record.
-    pub(crate) fn box_is_styled_by_host(&self, slot: NodeSlotId) -> bool {
+    fn box_is_styled_by_host(&self, slot: NodeSlotId) -> bool {
         let parent = self.data(slot).parent.get();
         !matches!(
             self.data(slot).kind.get(),
@@ -3433,7 +3460,7 @@ impl LayoutNodeArena {
         shape.mark();
         self.note_row_style(row);
         self.refresh_style_flags(row);
-        self.invalidate_overflow_after_style_change(row);
+        self.invalidate_overflow_after_style_change(row, previous_payloads);
         self.enroll_text_children_for_content_sync(row);
         self.enroll_node_for_svg_paint_resources_sync(row);
         if self.style_move_keeps_layout_inputs(row, previous_payloads, Some(style.payloads)) {
@@ -4330,7 +4357,7 @@ impl LayoutNodeArena {
     /// What the element above the text node in the flat tree publishes, in one borrow.
     pub(crate) fn text_style_parent_facts(&self, style_node: Option<StyleNodeID>) -> TextStyleParentFacts {
         style_node.map_or_else(TextStyleParentFacts::default, |style_node| {
-            self.with_style_store(|engine| engine.text_style_parent_facts(style_node))
+            self.with_style_store(|engine| engine.text_style_parent_facts(style_node, engine.text_parent(style_node)))
         })
     }
 
@@ -4778,11 +4805,13 @@ impl LayoutNodeArena {
         let gained = current & !previous;
         let lost = previous & !current;
         let catches_escaping_boxes = gained != 0 && previous_flags & NodeFlag::AbsposDescendantEscapes as u32 != 0;
-        let releases_contained_boxes = lost != 0
-            && self
-                .out_of_flow_positioning_contained
-                .get(&node)
-                .is_some_and(|contained| contained & lost != 0);
+        let releases_contained_boxes = lost != 0 && {
+            let state = self.slot_metadata[node.slot_index() as usize].state;
+            (lost & NodeFlag::EstablishesAbsolutePositionContainingBlock as u32 != 0
+                && state & slot_state::CONTAINS_ABSOLUTE != 0)
+                || (lost & NodeFlag::EstablishesFixedPositionContainingBlock as u32 != 0
+                    && state & slot_state::CONTAINS_FIXED != 0)
+        };
         if !catches_escaping_boxes && !releases_contained_boxes {
             return;
         }
@@ -4825,24 +4854,27 @@ impl LayoutNodeArena {
 
     pub(crate) fn forget_committed_out_of_flow_facts(&mut self, node: NodeSlotId) {
         self.set_node_flag(node, NodeFlag::AbsposDescendantEscapes, false);
-        let contained = &mut self.out_of_flow_positioning_contained;
-        if !contained.is_empty() {
-            contained.remove(&node);
+        let index = node.slot_index();
+        let mask = slot_state::CONTAINS_ABSOLUTE | slot_state::CONTAINS_FIXED;
+        if self.slot_metadata[index as usize].state & mask != 0 {
+            self.metadata_mut(index).state &= !mask;
         }
     }
 
     pub(crate) fn note_committed_out_of_flow_box(&mut self, node: NodeSlotId, inputs: &AbsposLayoutInputs) {
-        let positioning = super::node_facts::containing_block_establishment_flag(
-            crate::painting::style_queries::is_fixed_position(self, node),
-        ) as u32;
-        {
-            let contained = &mut self.out_of_flow_positioning_contained;
-            *contained.entry(inputs.containing_block).or_default() |= positioning;
-            if !inputs.inline_containing_block.is_invalid() {
-                *contained.entry(inputs.inline_containing_block).or_default() |=
-                    NodeFlag::EstablishesAbsolutePositionContainingBlock as u32;
+        let positioning = if crate::painting::style_queries::is_fixed_position(self, node) {
+            slot_state::CONTAINS_FIXED
+        } else {
+            slot_state::CONTAINS_ABSOLUTE
+        };
+        // A saved layout input names a particular generation of the containing block.
+        let mut note = |container: NodeSlotId, flag| {
+            if self.slot_is_live(container) {
+                self.metadata_mut(container.slot_index()).state |= flag;
             }
-        }
+        };
+        note(inputs.containing_block, positioning);
+        note(inputs.inline_containing_block, slot_state::CONTAINS_ABSOLUTE);
         self.mark_nodes_escaped_by_out_of_flow_box(node, inputs.containing_block);
     }
 
@@ -5129,9 +5161,6 @@ impl LayoutNodeArena {
     /// Queues what the host is to hear of the boxes `node` has now, once the change under way is over. No row list may
     /// be borrowed here. A pseudo-element's boxes stay unmirrored, since nothing on the DOM side reads them as a bit.
     fn notify_box_presence(&mut self, node: BoundNode) {
-        if let BoundNode::Identity(style_node) = node {
-            self.gather_layout_style_snapshot_box_loss(style_node);
-        }
         if self.box_presence_host.is_none() {
             return;
         }
@@ -5190,10 +5219,12 @@ impl LayoutNodeArena {
         ) != ArenaStylePin::None;
         assert!(derived.record != 0);
         let previous_style_record = self.replace_style_record(slot.slot_index() as usize, derived.record);
-        self.write_shape(slot).install_style_record(Some(derived.payloads));
+        let mut shape = self.write_shape(slot);
+        let previous_payloads = shape.style.get();
+        shape.install_style_record(Some(derived.payloads));
         self.note_row_style(slot);
         self.refresh_style_flags(slot);
-        self.invalidate_overflow_after_style_change(slot);
+        self.invalidate_overflow_after_style_change(slot, previous_payloads);
         self.enroll_text_children_for_content_sync(slot);
         self.enroll_node_for_replaced_content_facts_sync_if_eligible(slot);
         self.enroll_node_for_svg_paint_resources_sync(slot);
@@ -6330,11 +6361,9 @@ impl LayoutNodeArena {
 
     /// Enrolls the text rows a tree build made, `rows`, for their text to be rendered, as
     /// [`Self::enroll_text_node_for_content_sync`] enrolls one: none of them was enrolled, nor renders text yet.
-    pub(crate) fn enroll_built_text_rows_for_content_sync(&mut self, rows: impl Iterator<Item = NodeSlotId>) {
-        for row in rows {
-            debug_assert!(self.text_content(row).is_none());
-            self.built_text_rows_awaiting_sync.push(row);
-        }
+    pub(crate) fn enroll_built_text_rows_for_content_sync(&mut self, rows: &[NodeSlotId]) {
+        debug_assert!(rows.iter().all(|&row| self.text_content(row).is_none()));
+        self.built_text_rows_awaiting_sync.extend_from_slice(rows);
     }
 
     /// Share the pending set with the snapshot. A style update can publish the rows many times
@@ -6721,17 +6750,17 @@ impl LayoutNodeArena {
             } else {
                 intrinsic_sizes
             };
+        let parent = data.parent.get();
         self.invalidate_one(node, invalidation, reset_intrinsic_sizes);
-        self.invalidate_ancestors_for_change_below(node, invalidation, ancestor_intrinsic_sizes);
+        self.invalidate_ancestors_for_change_below(parent, invalidation, ancestor_intrinsic_sizes);
     }
 
     pub(super) fn invalidate_ancestors_for_change_below(
         &mut self,
-        node: NodeSlotId,
+        mut ancestor: NodeSlotId,
         invalidation: AncestorInvalidation,
         mut intrinsic_sizes: AncestorIntrinsicSizes,
     ) {
-        let mut ancestor = self.data(node).parent.get();
         while !ancestor.is_invalid() {
             if invalidation == AncestorInvalidation::ContentChange
                 && intrinsic_sizes == AncestorIntrinsicSizes::Kept
@@ -6746,29 +6775,27 @@ impl LayoutNodeArena {
                 }
                 recent[slot] = ancestor;
             }
-            intrinsic_sizes = self.invalidate_ancestor_for_change_below(ancestor, invalidation, intrinsic_sizes);
-            ancestor = self.data(ancestor).parent.get();
+            ancestor = self.invalidate_ancestor_for_change_below(ancestor, invalidation, &mut intrinsic_sizes);
         }
     }
 
-    /// The step of a walk up from a change that invalidates `ancestor`, for walks that also do other work on the way up.
-    /// Answers what the walk does to the intrinsic sizes of the ancestors above it.
+    /// Invalidates one ancestor and returns its parent. Once a box contains the size change,
+    /// ancestors farther up no longer need to reset their intrinsic sizes.
     pub(super) fn invalidate_ancestor_for_change_below(
         &mut self,
         ancestor: NodeSlotId,
         invalidation: AncestorInvalidation,
-        intrinsic_sizes: AncestorIntrinsicSizes,
-    ) -> AncestorIntrinsicSizes {
+        intrinsic_sizes: &mut AncestorIntrinsicSizes,
+    ) -> NodeSlotId {
         let data = self.data(ancestor);
         let reset_intrinsic_sizes =
-            intrinsic_sizes == AncestorIntrinsicSizes::Reset && super::node_facts::kind_is_box(data.kind.get());
-        let above = if reset_intrinsic_sizes && Self::content_does_not_size_box(data) {
-            AncestorIntrinsicSizes::Kept
-        } else {
-            intrinsic_sizes
-        };
+            *intrinsic_sizes == AncestorIntrinsicSizes::Reset && super::node_facts::kind_is_box(data.kind.get());
+        if reset_intrinsic_sizes && Self::content_does_not_size_box(data) {
+            *intrinsic_sizes = AncestorIntrinsicSizes::Kept;
+        }
+        let parent = data.parent.get();
         self.invalidate_one(ancestor, invalidation, reset_intrinsic_sizes);
-        above
+        parent
     }
 
     /// Whether a change inside the box leaves the intrinsic sizes of its ancestors as they are.
@@ -7204,18 +7231,20 @@ impl LayoutNodeArena {
         taken
     }
 
-    pub(crate) fn dom_offset_for_rendered_text_offset(
-        &self,
-        id: NodeSlotId,
-        offset: usize,
-        boundary: RenderedTextBoundary,
-    ) -> usize {
-        if !self.node_kind_if_live(id).is_some_and(super::node_facts::kind_is_text) {
-            return offset;
+    /// The rendered range of a fragment has several boundaries in the same text.
+    pub(super) fn dom_offset_mapper(&self, id: NodeSlotId) -> impl Fn(usize, RenderedTextBoundary) -> usize + '_ {
+        let text = self
+            .node_kind_if_live(id)
+            .is_some_and(super::node_facts::kind_is_text)
+            .then(|| {
+                self.text_content(id)
+                    .expect("text must be published before mapping rendered offsets")
+            });
+        move |offset, boundary| {
+            text.map_or(offset, |content| {
+                content.dom_offset_for_rendered_text_offset(offset, boundary)
+            })
         }
-        self.text_content(id)
-            .expect("text must be published before mapping rendered offsets")
-            .dom_offset_for_rendered_text_offset(offset, boundary)
     }
 
     fn data_mut(&mut self, index: u32) -> &mut NodeData {
@@ -8272,11 +8301,11 @@ mod tests {
         };
 
         give_pseudo_element(&mut arena, &in_flow);
-        assert!(!arena.node_is_anchor_candidate(principal));
+        assert!(!arena.node_is_anchor_candidate(principal, arena.data(principal)));
         give_pseudo_element(&mut arena, &positioned_against_implicit_anchor);
-        assert!(arena.node_is_anchor_candidate(principal));
+        assert!(arena.node_is_anchor_candidate(principal, arena.data(principal)));
         give_pseudo_element(&mut arena, &in_flow);
-        assert!(!arena.node_is_anchor_candidate(principal));
+        assert!(!arena.node_is_anchor_candidate(principal, arena.data(principal)));
         assert!(arena.rows_positioned_against_implicit_anchor.is_empty());
 
         // A freed row stops counting.

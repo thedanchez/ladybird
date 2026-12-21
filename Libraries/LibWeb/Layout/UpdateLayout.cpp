@@ -285,7 +285,7 @@ void Document::hand_svg_root_natural_size_to_container(Layout::BegunRead const& 
     };
     bool is_shown_by_embed_or_object = container
         ? is<HTML::HTMLObjectElement>(*container) || is<HTML::HTMLEmbedElement>(*container)
-        : navigable->is_local_root() && navigable->parent() && is_embed_or_object(navigable->container_state().local_name);
+        : navigable->is_local_root() && navigable->parent() && is_embed_or_object(navigable->container_state().element.local_name);
     if (is_shown_by_embed_or_object) {
         Layout::RustFFI::FfiNaturalSize natural_size {};
         if (Layout::RustFFI::render_state_take_changed_document_svg_root_natural_size(arena.host(), &read, &natural_size)) {
@@ -294,10 +294,8 @@ void Document::hand_svg_root_natural_size_to_container(Layout::BegunRead const& 
                 size.aspect_ratio = CSSPixelFraction(natural_size.aspect_ratio_numerator, natural_size.aspect_ratio_denominator);
             if (!container)
                 navigable->set_natural_size_of_active_document_for_remote_container(size);
-            else if (auto* embed = as_if<HTML::HTMLEmbedElement>(*container))
-                embed->set_natural_size_of_content_document(size);
             else
-                as<HTML::HTMLObjectElement>(*container).set_natural_size_of_content_document(size);
+                container->set_natural_size_of_content_document(size);
         }
     }
 }

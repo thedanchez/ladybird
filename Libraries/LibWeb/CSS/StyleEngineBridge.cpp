@@ -88,9 +88,7 @@ void StyleEngine::trim_scratch()
 
 StyleNodeID StyleEngine::mint_style_node()
 {
-    u32 node = 0;
-    StyleEngineFFI::style_engine_mint_style_nodes(m_render_document->host(), false, { &node, 1 });
-    return StyleNodeID { node };
+    return StyleNodeID { StyleEngineFFI::style_engine_mint_style_node(m_render_document->host()) };
 }
 
 void StyleEngine::note_element_awaiting_preparation_for_style_computation(DOM::Element& element)
@@ -133,11 +131,6 @@ void StyleEngine::set_element_presentational_hint_properties(StyleNodeID node, S
 StyleRecordID StyleEngine::install_host_style_record(Layout::BegunRead const& read, ReadonlySpan<void const*> payloads, ComputedValuesFFI::InheritedSetValues inherited, ComputedValuesFFI::ResetBits reset, u64 custom_property_environment, u64 counter_style_environment_identity, void const* source_record, void const* custom_property_store)
 {
     return StyleRecordID { StyleEngineFFI::style_engine_install_host_style_record(host(), &read, payloads.data(), payloads.size(), inherited.bits, inherited.effective_zoom_bits, reset, custom_property_environment, counter_style_environment_identity, source_record, custom_property_store) };
-}
-
-StyleEngineFFI::Record const* StyleEngine::host_record(Layout::BegunRead const& read, StyleRecordID style_record) const
-{
-    return StyleEngineFFI::style_engine_host_record(host(), &read, style_record.value());
 }
 
 ParkedRandomBaseValues StyleEngine::park_element_random_base_values(StyleNodeID node)
@@ -680,8 +673,7 @@ void StyleEngine::gather_computation_inputs(LentComputationInputs& lent)
         .style_sheet_resource_contexts = reinterpret_cast<StyleEngineFFI::FfiHostHandle>(m_style_sheet_resource_contexts->entries.data()),
         .style_sheet_resource_context_count = m_style_sheet_resource_contexts->entries.size(),
         .style_sheet_resource_contexts_version = m_style_sheet_resource_contexts->version,
-        .media_feature_values = reinterpret_cast<StyleEngineFFI::FfiHostHandle>(media_environment.values),
-        .media_feature_value_count = media_environment.value_count,
+        .media_features = reinterpret_cast<StyleEngineFFI::FfiHostHandle>(media_environment.features),
         .media_length_resolution_context = reinterpret_cast<StyleEngineFFI::FfiHostHandle>(media_environment.length_resolution_context),
         .custom_functions = lent.custom_functions ? reinterpret_cast<StyleEngineFFI::FfiHostHandle>(StyleEngineFFI::style_engine_lent_custom_functions_entries(lent.custom_functions)) : StyleEngineFFI::FfiHostHandle {},
         .custom_function_count = lent.custom_functions ? StyleEngineFFI::style_engine_lent_custom_functions_count(lent.custom_functions) : 0,

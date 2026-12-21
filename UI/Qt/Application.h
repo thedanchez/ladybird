@@ -28,10 +28,12 @@
 
 #include <QApplication>
 #include <QPointer>
+#include <QSet>
 #include <QString>
 
 class QAction;
 class QActionGroup;
+class QKeySequence;
 class QMenu;
 class QMenuBar;
 class QMimeData;
@@ -169,7 +171,9 @@ public:
 
         ErrorOr<void> run();
     };
-    void offer_restart_after_update();
+    Function<bool()> is_active = [] { return QGuiApplication::applicationState() == Qt::ApplicationActive; };
+    Function<void(QWidget&)> alert = [](QWidget& window) { QApplication::alert(&window); };
+    void offer_restart_after_update(WebView::UpdateCheckTrigger);
     Optional<QString> update_button_label() const;
     void show_update_popover(BrowserWindow&);
     void restart();
@@ -202,6 +206,7 @@ public:
     };
     QMenuBar* create_application_menu_bar(ForBrowserWindow);
     void add_global_application_actions(QWidget& parent);
+    QSet<QKeySequence> shortcuts_for_window(QWidget const& window) const;
     void add_extension_window_actions(QWidget& parent);
 
     QMenu* bookmarks_menu() const { return m_bookmarks_menu; }
@@ -263,6 +268,8 @@ private:
         bool devtools_enabled { false };
     };
     void initialize_platform_actions(PageOptions const&);
+    void for_each_application_shortcut(Function<void(QAction*, QList<QKeySequence> const&)> const&) const;
+    Vector<String> browser_shortcuts() const;
     void create_application_actions(PageOptions const&);
     void create_view_actions();
     void create_history_actions();
@@ -451,6 +458,8 @@ private:
     QAction* m_open_settings_action { nullptr };
     QAction* m_open_downloads_action { nullptr };
     QAction* m_open_extensions_action { nullptr };
+    QAction* m_history_action { nullptr };
+    QAction* m_clear_data_action { nullptr };
 
     QAction* m_navigate_back_action { nullptr };
     QAction* m_navigate_forward_action { nullptr };
@@ -537,6 +546,7 @@ private:
         bool is_debug { false };
     };
     void set_update_offer(Optional<UpdateOffer>);
+    void show_automatic_update_offer();
     Optional<UpdateOffer> m_update_offer;
     bool m_profile_is_temporary { false };
     RestartCommand m_restart_command;

@@ -13,6 +13,7 @@ use std::collections::HashMap;
 
 use libjs_jit::bytecode::{EnvironmentCoordinate, ExceptionHandler, FrameLayout, OpCode};
 use libjs_jit::code::ExitKind;
+use libjs_jit::ir::DateGetter;
 use libjs_jit::snapshot::{
     AccessorFunctionSnapshot, CallFeedbackSnapshot, CellId, ClosureTemplateSnapshot, CompileOptions, ConstructTarget,
     DirectCallTarget, EnvironmentTemplateSnapshot, ExecutableSnapshot, FeedbackSnapshot, FieldDefinitionSnapshot,
@@ -49,6 +50,7 @@ use crate::layout::property_lookup_cache::{GlobalVariableCache, PropertyLookupCa
 use crate::layout::shape::MAX_TRANSITIONS_BEFORE_CONVERTING_TO_DICTIONARY;
 use crate::layout::value::Value;
 use crate::layout_forward::RawNativeFunctionPointer;
+use crate::runtime::array_buffer_prototype;
 use crate::runtime::array_constructor;
 use crate::runtime::array_constructor::ArrayConstructor;
 use crate::runtime::array_prototype;
@@ -56,8 +58,12 @@ use crate::runtime::boolean_constructor::BooleanConstructor;
 use crate::runtime::bound_function::BoundFunction;
 use crate::runtime::class_field_definition::{ClassElementName, ClassFieldInitializer};
 use crate::runtime::common_property_names::NAMES;
+use crate::runtime::data_view_prototype;
+use crate::runtime::date_constructor;
+use crate::runtime::date_prototype;
 use crate::runtime::ecmascript_function_object::as_ecmascript_function_object;
 use crate::runtime::function_prototype::{self, FunctionPrototype};
+use crate::runtime::map_constructor::MapConstructor;
 use crate::runtime::map_prototype;
 use crate::runtime::math_object;
 use crate::runtime::module_environment::ExportTarget;
@@ -69,9 +75,13 @@ use crate::runtime::object_constructor::{self, ObjectConstructor};
 use crate::runtime::object_prototype;
 use crate::runtime::property_attributes::{Attribute, DEFAULT_ATTRIBUTES, PropertyAttributes};
 use crate::runtime::property_key::PropertyKey;
+use crate::runtime::proxy_constructor::ProxyConstructor;
 use crate::runtime::realm::Realm;
 use crate::runtime::realm_watchpoints;
+use crate::runtime::reflect_object::ReflectObject;
 use crate::runtime::regexp_prototype;
+use crate::runtime::set_constructor::SetConstructor;
+use crate::runtime::set_prototype;
 use crate::runtime::shape::{Shape, ShapeKey};
 use crate::runtime::shared_function_instance_data::ClosureCount;
 use crate::runtime::shared_function_instance_data::ConstructorKind;
@@ -80,7 +90,12 @@ use crate::runtime::shared_function_instance_data::ThisMode;
 use crate::runtime::source_text_module::SourceTextModule;
 use crate::runtime::string_constructor::StringConstructor;
 use crate::runtime::string_prototype;
+use crate::runtime::typed_array::typed_array_constructor_kind;
 use crate::runtime::typed_array_prototype;
+use crate::runtime::weak_map_constructor::WeakMapConstructor;
+use crate::runtime::weak_map_prototype;
+use crate::runtime::weak_set_constructor::WeakSetConstructor;
+use crate::runtime::weak_set_prototype;
 
 /// Candidates with at most this many bytecode instructions are always inlined, without counting against the inlining
 /// budget.
@@ -201,10 +216,36 @@ fn intrinsic_of(vm: &Vm, cell: Option<Gc<CellHeader>>) -> Option<Intrinsic> {
     if cell.downcast::<BooleanConstructor>().is_some() {
         return Some(Intrinsic::BooleanConstructor);
     }
+    if cell.downcast::<MapConstructor>().is_some() {
+        return Some(Intrinsic::MapConstructor);
+    }
+    if cell.downcast::<SetConstructor>().is_some() {
+        return Some(Intrinsic::SetConstructor);
+    }
+    if cell.downcast::<WeakMapConstructor>().is_some() {
+        return Some(Intrinsic::WeakMapConstructor);
+    }
+    if cell.downcast::<WeakSetConstructor>().is_some() {
+        return Some(Intrinsic::WeakSetConstructor);
+    }
+    if cell
+        .downcast::<Object>()
+        .is_some_and(|object| typed_array_constructor_kind(&object).is_some())
+    {
+        return Some(Intrinsic::TypedArrayConstructor);
+    }
+    if cell.downcast::<ProxyConstructor>().is_some() {
+        return Some(Intrinsic::ProxyConstructor);
+    }
     let function = cell.downcast::<RawNativeFunction>()?;
     match function.builtin() {
+        Some(Builtin::NumberPrototypeToString) => return Some(Intrinsic::NumberPrototypeToString),
         Some(Builtin::StringFromCharCode) => return Some(Intrinsic::StringFromCharCode),
+        Some(Builtin::StringFromCodePoint) => return Some(Intrinsic::StringFromCodePoint),
         Some(Builtin::RegExpPrototypeExec) => return Some(Intrinsic::RegExpPrototypeExec),
+        Some(Builtin::MapIteratorPrototypeNext) => return Some(Intrinsic::MapIteratorPrototypeNext),
+        Some(Builtin::SetIteratorPrototypeNext) => return Some(Intrinsic::SetIteratorPrototypeNext),
+        Some(Builtin::StringIteratorPrototypeNext) => return Some(Intrinsic::StringIteratorPrototypeNext),
         _ => {}
     }
     let address = function.native_function(vm)? as usize;
@@ -215,25 +256,94 @@ fn intrinsic_of(vm: &Vm, cell: Option<Gc<CellHeader>>) -> Option<Intrinsic> {
 }
 
 /// The intrinsics the compiler knows by their native functions (of any realm).
-static NATIVE_INTRINSICS: [(&RawNativeFunctionPointer, Intrinsic); 31] = [
+static NATIVE_INTRINSICS: &[(&RawNativeFunctionPointer, Intrinsic)] = &[
     (&crate::runtime::intrinsics::IS_NAN_FUNCTION, Intrinsic::GlobalIsNaN),
     (
         &crate::runtime::number_constructor::IS_NAN_FUNCTION,
         Intrinsic::NumberIsNaN,
     ),
+    (
+        &crate::runtime::intrinsics::IS_FINITE_FUNCTION,
+        Intrinsic::GlobalIsFinite,
+    ),
+    (
+        &crate::runtime::number_constructor::IS_FINITE_FUNCTION,
+        Intrinsic::NumberIsFinite,
+    ),
+    (
+        &crate::runtime::number_constructor::IS_INTEGER_FUNCTION,
+        Intrinsic::NumberIsInteger,
+    ),
+    (
+        &crate::runtime::number_constructor::IS_SAFE_INTEGER_FUNCTION,
+        Intrinsic::NumberIsSafeInteger,
+    ),
+    (
+        &crate::runtime::intrinsics::PARSE_INT_FUNCTION,
+        Intrinsic::GlobalParseInt,
+    ),
     (&function_prototype::APPLY_FUNCTION, Intrinsic::FunctionPrototypeApply),
     (&function_prototype::CALL_FUNCTION, Intrinsic::FunctionPrototypeCall),
+    (&function_prototype::BIND_FUNCTION, Intrinsic::FunctionPrototypeBind),
+    (
+        &function_prototype::TO_STRING_FUNCTION,
+        Intrinsic::FunctionPrototypeToString,
+    ),
+    (&crate::runtime::reflect_object::APPLY_FUNCTION, Intrinsic::ReflectApply),
+    (
+        &crate::runtime::reflect_object::CONSTRUCT_FUNCTION,
+        Intrinsic::ReflectConstruct,
+    ),
     (&object_constructor::IS_FUNCTION, Intrinsic::ObjectIs),
     (&object_constructor::KEYS_FUNCTION, Intrinsic::ObjectKeys),
+    (
+        &object_constructor::GET_PROTOTYPE_OF_FUNCTION,
+        Intrinsic::GetPrototypeOf,
+    ),
+    (
+        &crate::runtime::reflect_object::GET_PROTOTYPE_OF_FUNCTION,
+        Intrinsic::GetPrototypeOf,
+    ),
+    (&object_constructor::CREATE_FUNCTION, Intrinsic::ObjectCreate),
+    (
+        &crate::runtime::iterator_prototype::SYMBOL_ITERATOR_FUNCTION,
+        Intrinsic::ReturnsThisValue,
+    ),
+    (
+        &crate::runtime::async_iterator_prototype::SYMBOL_ASYNC_ITERATOR_FUNCTION,
+        Intrinsic::ReturnsThisValue,
+    ),
+    (
+        &crate::runtime::abstract_operations::SYMBOL_SPECIES_GETTER,
+        Intrinsic::ReturnsThisValue,
+    ),
+    (&object_constructor::HAS_OWN_FUNCTION, Intrinsic::ObjectHasOwn),
+    (&crate::runtime::reflect_object::HAS_FUNCTION, Intrinsic::ReflectHas),
+    (&crate::runtime::reflect_object::GET_FUNCTION, Intrinsic::ReflectGet),
+    (
+        &crate::runtime::error_constructor::IS_ERROR_FUNCTION,
+        Intrinsic::ErrorIsError,
+    ),
+    (&object_prototype::PROTO_GETTER, Intrinsic::ObjectPrototypeProtoGetter),
+    (
+        &object_prototype::TO_STRING_FUNCTION,
+        Intrinsic::ObjectPrototypeToString,
+    ),
     (&array_constructor::IS_ARRAY_FUNCTION, Intrinsic::ArrayIsArray),
     (&array_prototype::PUSH_FUNCTION, Intrinsic::ArrayPrototypePush),
     (&regexp_prototype::TEST_FUNCTION, Intrinsic::RegExpPrototypeTest),
+    (&array_prototype::CONCAT_FUNCTION, Intrinsic::ArrayPrototypeConcat),
     (&array_prototype::SHIFT_FUNCTION, Intrinsic::ArrayPrototypeShift),
+    (&array_prototype::POP_FUNCTION, Intrinsic::ArrayPrototypePop),
     (&array_prototype::SLICE_FUNCTION, Intrinsic::ArrayPrototypeSlice),
     (&array_prototype::SPLICE_FUNCTION, Intrinsic::ArrayPrototypeSplice),
     (
         &object_prototype::HAS_OWN_PROPERTY_FUNCTION,
         Intrinsic::ObjectPrototypeHasOwnProperty,
+    ),
+    (
+        &object_prototype::IS_PROTOTYPE_OF_FUNCTION,
+        Intrinsic::ObjectPrototypeIsPrototypeOf,
     ),
     (
         &typed_array_prototype::LENGTH_GETTER,
@@ -269,6 +379,7 @@ static NATIVE_INTRINSICS: [(&RawNativeFunctionPointer, Intrinsic); 31] = [
         &string_prototype::SUBSTRING_FUNCTION,
         Intrinsic::StringPrototypeSubstring,
     ),
+    (&string_prototype::SUBSTR_FUNCTION, Intrinsic::StringPrototypeSubstr),
     (&string_prototype::TRIM_FUNCTION, Intrinsic::StringPrototypeTrim),
     (
         &string_prototype::TRIM_START_FUNCTION,
@@ -277,6 +388,129 @@ static NATIVE_INTRINSICS: [(&RawNativeFunctionPointer, Intrinsic); 31] = [
     (&string_prototype::TRIM_END_FUNCTION, Intrinsic::StringPrototypeTrimEnd),
     (&map_prototype::GET_FUNCTION, Intrinsic::MapPrototypeGet),
     (&map_prototype::HAS_FUNCTION, Intrinsic::MapPrototypeHas),
+    (&map_prototype::SET_FUNCTION, Intrinsic::MapPrototypeSet),
+    (&map_prototype::DELETE_FUNCTION, Intrinsic::MapPrototypeDelete),
+    (&map_prototype::ENTRIES_FUNCTION, Intrinsic::MapPrototypeEntries),
+    (&map_prototype::KEYS_FUNCTION, Intrinsic::MapPrototypeKeys),
+    (&map_prototype::VALUES_FUNCTION, Intrinsic::MapPrototypeValues),
+    (&set_prototype::VALUES_FUNCTION, Intrinsic::SetPrototypeValues),
+    (&set_prototype::ENTRIES_FUNCTION, Intrinsic::SetPrototypeEntries),
+    (&array_prototype::ENTRIES_FUNCTION, Intrinsic::ArrayPrototypeEntries),
+    (&array_prototype::KEYS_FUNCTION, Intrinsic::ArrayPrototypeKeys),
+    (&array_prototype::VALUES_FUNCTION, Intrinsic::ArrayPrototypeValues),
+    (
+        &typed_array_prototype::ENTRIES_FUNCTION,
+        Intrinsic::TypedArrayPrototypeEntries,
+    ),
+    (
+        &typed_array_prototype::KEYS_FUNCTION,
+        Intrinsic::TypedArrayPrototypeKeys,
+    ),
+    (
+        &typed_array_prototype::VALUES_FUNCTION,
+        Intrinsic::TypedArrayPrototypeValues,
+    ),
+    (&set_prototype::HAS_FUNCTION, Intrinsic::SetPrototypeHas),
+    (&set_prototype::ADD_FUNCTION, Intrinsic::SetPrototypeAdd),
+    (&set_prototype::DELETE_FUNCTION, Intrinsic::SetPrototypeDelete),
+    (&weak_map_prototype::GET_FUNCTION, Intrinsic::WeakMapPrototypeGet),
+    (&weak_map_prototype::HAS_FUNCTION, Intrinsic::WeakMapPrototypeHas),
+    (&weak_map_prototype::SET_FUNCTION, Intrinsic::WeakMapPrototypeSet),
+    (&weak_set_prototype::HAS_FUNCTION, Intrinsic::WeakSetPrototypeHas),
+    (&weak_set_prototype::ADD_FUNCTION, Intrinsic::WeakSetPrototypeAdd),
+    (&map_prototype::SIZE_GETTER, Intrinsic::MapPrototypeSize),
+    (&set_prototype::SIZE_GETTER, Intrinsic::SetPrototypeSize),
+    (&date_constructor::NOW_FUNCTION, Intrinsic::DateNow),
+    (&date_prototype::GET_TIME_FUNCTION, Intrinsic::DatePrototypeGetTime),
+    (
+        &date_prototype::GET_DATE_FUNCTION,
+        Intrinsic::DatePrototypeGetter(DateGetter::Date),
+    ),
+    (
+        &date_prototype::GET_DAY_FUNCTION,
+        Intrinsic::DatePrototypeGetter(DateGetter::Day),
+    ),
+    (
+        &date_prototype::GET_FULL_YEAR_FUNCTION,
+        Intrinsic::DatePrototypeGetter(DateGetter::FullYear),
+    ),
+    (
+        &date_prototype::GET_HOURS_FUNCTION,
+        Intrinsic::DatePrototypeGetter(DateGetter::Hours),
+    ),
+    (
+        &date_prototype::GET_MILLISECONDS_FUNCTION,
+        Intrinsic::DatePrototypeGetter(DateGetter::Milliseconds),
+    ),
+    (
+        &date_prototype::GET_MINUTES_FUNCTION,
+        Intrinsic::DatePrototypeGetter(DateGetter::Minutes),
+    ),
+    (
+        &date_prototype::GET_MONTH_FUNCTION,
+        Intrinsic::DatePrototypeGetter(DateGetter::Month),
+    ),
+    (
+        &date_prototype::GET_SECONDS_FUNCTION,
+        Intrinsic::DatePrototypeGetter(DateGetter::Seconds),
+    ),
+    (
+        &date_prototype::GET_TIMEZONE_OFFSET_FUNCTION,
+        Intrinsic::DatePrototypeGetter(DateGetter::TimezoneOffset),
+    ),
+    (
+        &date_prototype::GET_UTC_DATE_FUNCTION,
+        Intrinsic::DatePrototypeGetter(DateGetter::UtcDate),
+    ),
+    (
+        &date_prototype::GET_UTC_DAY_FUNCTION,
+        Intrinsic::DatePrototypeGetter(DateGetter::UtcDay),
+    ),
+    (
+        &date_prototype::GET_UTC_FULL_YEAR_FUNCTION,
+        Intrinsic::DatePrototypeGetter(DateGetter::UtcFullYear),
+    ),
+    (
+        &date_prototype::GET_UTC_HOURS_FUNCTION,
+        Intrinsic::DatePrototypeGetter(DateGetter::UtcHours),
+    ),
+    (
+        &date_prototype::GET_UTC_MILLISECONDS_FUNCTION,
+        Intrinsic::DatePrototypeGetter(DateGetter::UtcMilliseconds),
+    ),
+    (
+        &date_prototype::GET_UTC_MINUTES_FUNCTION,
+        Intrinsic::DatePrototypeGetter(DateGetter::UtcMinutes),
+    ),
+    (
+        &date_prototype::GET_UTC_MONTH_FUNCTION,
+        Intrinsic::DatePrototypeGetter(DateGetter::UtcMonth),
+    ),
+    (
+        &date_prototype::GET_UTC_SECONDS_FUNCTION,
+        Intrinsic::DatePrototypeGetter(DateGetter::UtcSeconds),
+    ),
+    (
+        &typed_array_prototype::BYTE_LENGTH_GETTER,
+        Intrinsic::TypedArrayPrototypeByteLength,
+    ),
+    (
+        &typed_array_prototype::BYTE_OFFSET_GETTER,
+        Intrinsic::TypedArrayPrototypeByteOffset,
+    ),
+    (&data_view_prototype::BUFFER_GETTER, Intrinsic::DataViewPrototypeBuffer),
+    (
+        &data_view_prototype::BYTE_LENGTH_GETTER,
+        Intrinsic::DataViewPrototypeByteLength,
+    ),
+    (
+        &data_view_prototype::BYTE_OFFSET_GETTER,
+        Intrinsic::DataViewPrototypeByteOffset,
+    ),
+    (
+        &array_buffer_prototype::BYTE_LENGTH_GETTER,
+        Intrinsic::ArrayBufferPrototypeByteLength,
+    ),
 ];
 
 /// The builtin `%ArrayIteratorPrototype%.next` of the realm, if `%ArrayIteratorPrototype%` holds it.
@@ -289,6 +523,18 @@ fn array_iterator_next(vm: &Vm, realm: Gc<Realm>) -> Option<Gc<FunctionObject>> 
     }
     let next = next.as_function();
     (next.as_native_function().is_some() && next.is_array_prototype_next_builtin()).then_some(next)
+}
+
+/// The builtin `next` method of the realm, if `prototype` holds it. The runtime steps iterators whose next method it is
+/// without calling it (see `iterator_step_impl()`).
+fn builtin_next(vm: &Vm, realm: Gc<Realm>, prototype: Gc<Object>, builtin: Builtin) -> Option<Gc<FunctionObject>> {
+    let next = prototype.get_without_side_effects(vm, &NAMES.next);
+    if !next.is_function() {
+        return None;
+    }
+    let next = next.as_function();
+    (next.as_native_function().is_some() && next.builtin() == Some(builtin) && next.realm() == Some(realm))
+        .then_some(next)
 }
 
 /// The object the holder of a prototype chain lookup cache entry has in the property the entry describes, if the entry
@@ -393,12 +639,22 @@ fn direct_call_target(feedback: &CallFeedback) -> Option<(Gc<EcmascriptFunctionO
 
 /// The target of a call site if it is a native function, which JIT code can call directly in the frame the
 /// interpreter's call fast path builds for it, or replace with an intrinsic, and the entry it calls it at, if it has
-/// one. Function.prototype.call and apply forward their calls, which the runtime does for JIT code.
+/// one. Function.prototype.call and apply forward their calls, which the runtime does for JIT code, and so do
+/// Reflect.apply and Reflect.construct where they forwarded calls before.
 fn native_call_target(vm: &Vm, feedback: &CallFeedback) -> Option<(Gc<NativeFunction>, Option<NonZeroU64>)> {
     if feedback.flags.get() & call_feedback_flags::POLYMORPHIC != 0 {
         return None;
     }
-    native_function_call_target(vm, feedback.target()?)
+    let target = feedback.target()?;
+    // NB: Reflect.apply and Reflect.construct record where they forward calls to functions the runtime calls for JIT
+    //     code directly. Their other calls are native calls like any other.
+    if feedback.forwarded_target().is_some()
+        && let Some(raw) = target.downcast::<RawNativeFunction>()
+        && (ReflectObject::is_apply_function(vm, &raw) || ReflectObject::is_construct_function(vm, &raw))
+    {
+        return None;
+    }
+    native_function_call_target(vm, target)
 }
 
 /// `target` if it is a native function that JIT code can call like `native_call_target()` describes, and the entry
@@ -763,7 +1019,7 @@ impl SnapshotBuilder<'_> {
                     Some(TypedArraySnapshot {
                         element,
                         fixed_length: (array.cached_data_offset() != TYPED_ARRAY_CACHED_DATA_OFFSET_INVALID)
-                            .then(|| array.array_length.length.get())
+                            .then(|| array.window.length.length.get())
                             .and_then(|length| u32::try_from(length).ok()),
                     })
                 }),
@@ -807,8 +1063,7 @@ impl SnapshotBuilder<'_> {
             function: self.cell(function),
             formal_parameter_count: function.formal_parameter_count(),
             strict: executable.is_strict_mode(),
-            // NB: Arrow functions resolve `this` through their environments.
-            uses_this: function.uses_this() && function.this_mode() != ThisMode::Lexical,
+            uses_this: function.uses_this(),
             global_this: self.cell(realm.global_environment().global_this_value()),
             realm: self.cell(realm),
             shared_data: self.cell(function.shared_data()),
@@ -1264,14 +1519,18 @@ impl SnapshotBuilder<'_> {
         let target = call.target();
         let flags = call.flags.get();
         let monomorphic = flags & call_feedback_flags::POLYMORPHIC == 0;
+        // NB: A builtin takes its steps in its own realm, like the errors it throws, which code compiled for another
+        //     realm would not. The compiler knows one of another realm only as a native callee, which it calls in a
+        //     native frame of that realm: not as an intrinsic, and not as a builtin that forwards the site's calls.
+        let foreign_builtin = target
+            .and_then(|target| target.downcast::<RawNativeFunction>())
+            .is_some_and(|function| function.realm() != entry.realm);
         let mut snapshot = CallFeedbackSnapshot {
             target: self.optional_cell(target),
             flags,
             value: call.value.get(),
-            target_intrinsic: intrinsic_of(self.vm, target),
-            target_builtin: target
-                .and_then(|target| target.downcast::<RawNativeFunction>()?.builtin())
-                .map(|builtin| builtin as u8),
+            target_intrinsic: intrinsic_of(self.vm, target).filter(|_| !foreign_builtin),
+            target_builtin: target.and_then(|target| target.downcast::<RawNativeFunction>()?.builtin()),
             ..CallFeedbackSnapshot::default()
         };
         let direct_target = direct_call_target(call);
@@ -1282,7 +1541,7 @@ impl SnapshotBuilder<'_> {
             if flags & call_feedback_flags::SAW_CONSTRUCT != 0 {
                 snapshot.construct = self.construct_target(target, entry);
             }
-            if target.is_some() && flags & call_feedback_flags::FORWARDED_POLYMORPHIC == 0 {
+            if target.is_some() && !foreign_builtin && flags & call_feedback_flags::FORWARDED_POLYMORPHIC == 0 {
                 snapshot.forwarded = self.forwarded_call(call, entry);
             }
         }
@@ -1871,6 +2130,33 @@ pub(super) fn capture_snapshot<'d>(
     builder.cell(realm.array_prototype());
     builder.cell(realm.object_prototype());
     runtime.array_iterator_next = builder.optional_cell(array_iterator_next(vm, realm));
+    let intrinsics = realm.intrinsics();
+    runtime.map_iterator_next = builder.optional_cell(builtin_next(
+        vm,
+        realm,
+        intrinsics.map_iterator_prototype(),
+        Builtin::MapIteratorPrototypeNext,
+    ));
+    runtime.set_iterator_next = builder.optional_cell(builtin_next(
+        vm,
+        realm,
+        intrinsics.set_iterator_prototype(),
+        Builtin::SetIteratorPrototypeNext,
+    ));
+    runtime.string_iterator_next = builder.optional_cell(builtin_next(
+        vm,
+        realm,
+        intrinsics.string_iterator_prototype(),
+        Builtin::StringIteratorPrototypeNext,
+    ));
+    runtime.string_iteration_watchpoint_set =
+        builder.optional_cell(realm_watchpoints::string_iteration_watchpoint_set(vm, realm));
+    runtime.map_iteration_watchpoint_set =
+        builder.optional_cell(realm_watchpoints::map_iteration_watchpoint_set(vm, realm));
+    runtime.set_iteration_watchpoint_set =
+        builder.optional_cell(realm_watchpoints::set_iteration_watchpoint_set(vm, realm));
+    runtime.array_iterator_iteration_watchpoint_set =
+        builder.optional_cell(realm_watchpoints::array_iterator_iteration_watchpoint_set(vm, realm));
     runtime.array_iterator_return_watchpoint_set = builder.optional_cell(
         realm
             .array_iterator_return_watchpoint_set

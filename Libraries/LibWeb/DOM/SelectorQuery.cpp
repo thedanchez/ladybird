@@ -119,7 +119,6 @@ static_assert(sizeof(Utf16FlyString) == sizeof(uintptr_t));
 
 constexpr CSS::SelectorFFI::FfiDomSelectorCallbacks dom_selector_callbacks {
     .synchronize_style_attribute = [](Node const* element) { element_from_ffi(element).synchronize_all_attributes(); },
-    .name_filter_bit = [](uintptr_t local_name) { return Element::name_filter_bit(Utf16FlyString::from_raw(local_name)); },
     .directionality = [](Node const* element) -> size_t {
         auto const& directionality = element_from_ffi(element).directionality() == Element::Directionality::Rtl ? "rtl"_utf16_fly_string : "ltr"_utf16_fly_string;
         return directionality.raw_identity(); },
@@ -129,24 +128,15 @@ constexpr CSS::SelectorFFI::FfiDomSelectorCallbacks dom_selector_callbacks {
     },
 };
 
-// A selector query as the DOM matcher takes it, made in the context of the tree `node` is in and scoped to `scope`.
+// Keep the original scoping root even when an ID narrows the search to one of its subtrees.
 class DomSelectorQuery {
 public:
-    DomSelectorQuery(CSS::SelectorFFI::DomSelectorProgram const& program, Node const& node, ParentNode const& scope)
+    DomSelectorQuery(CSS::SelectorFFI::DomSelectorProgram const& program, Document const& document, ParentNode const& scope)
     {
-        auto const& document = node.document();
-        // https://drafts.csswg.org/selectors-4/#scope-pseudo
-        // If the :scope elements are not explicitly specified, but the selector is scoped and the scoping root is an
-        // element, then :scope represents the scoping root; otherwise, it represents the root of the document
-        // (equivalent to :root).
-        // FIXME: A query scoped to a DocumentFragment or ShadowRoot has that node as a virtual scoping root, which
-        //        :scope should represent instead of the document element.
-        auto const* scope_element = as_if<Element>(scope);
         m_query = {
             .program = &program,
             .callbacks = &dom_selector_callbacks,
-            .scope = scope_element ? scope_element : document.document_element(),
-            .shadow_root = as_if<ShadowRoot>(node.root()),
+            .scope = &scope,
             .ids_and_classes_ignore_case = document.in_quirks_mode(),
         };
     }
@@ -263,12 +253,14 @@ bool SelectorQuery::matches(Element const& element, ParentNode const& scope) con
 {
     if (m_matches_every_element)
         return true;
-    return DomSelectorQuery { program(element.document()), element, scope }.matches(element);
+    auto const& document = element.document();
+    return DomSelectorQuery { program(document), document, scope }.matches(element);
 }
 
 GC::Ptr<Element const> SelectorQuery::closest(Element const& element) const
 {
-    return DomSelectorQuery { program(element.document()), element, element }.closest(element);
+    auto const& document = element.document();
+    return DomSelectorQuery { program(document), document, element }.closest(element);
 }
 
 // https://dom.spec.whatwg.org/#scope-match-a-selectors-string
@@ -290,7 +282,7 @@ GC::Ptr<Element> SelectorQuery::query_first(ParentNode& root) const
     if (m_matches_every_element)
         result = root.first_child_of_type<Element>();
     else
-        result = DomSelectorQuery { program(document), root, root }.first(root);
+        result = DomSelectorQuery { program(document), document, root }.first(root);
 
     if (m_is_result_cacheable) {
         auto& cache = document.query_selector_result_cache();
@@ -304,7 +296,7 @@ GC::Ptr<Element> SelectorQuery::query_first(ParentNode& root) const
     return result;
 }
 
-static GC::Ref<NodeList> create_node_list(GC::WeakVector<Element> const& elements)
+static GC::Ref<NodeList> create_node_list(QuerySelectorResultCache::Elements const& elements)
 {
     GC::RootVector<GC::Ref<Node>> nodes;
     nodes.ensure_capacity(elements.size());
@@ -334,12 +326,22 @@ GC::Ref<NodeList> SelectorQuery::query_all(ParentNode& root) const
             return TraversalDecision::Continue;
         });
     } else {
-        DomSelectorQuery { program(document), root, root }.collect(root, nodes);
+        DomSelectorQuery { program(document), document, root }.collect(root, nodes);
     }
 
     if (m_is_result_cacheable)
         document.query_selector_result_cache().set(root, *this, QuerySelectorResultCache::ResultType::All, nodes);
     return NodeList::create_static(nodes);
+}
+
+u64 SelectorQuery::result_version(ParentNode const& root) const
+{
+    // Both counters take stamps from the same sequence. For selectors involving :empty,
+    // a change to either counter gives the result a new version.
+    auto version = root.dom_tree_version();
+    if (m_depends_on_character_data)
+        version = max(version, root.character_data_version());
+    return version;
 }
 
 GC_DEFINE_ALLOCATOR(QuerySelectorResultCache);
@@ -349,16 +351,14 @@ QuerySelectorResultCache::QuerySelectorResultCache()
 {
 }
 
-GC::WeakVector<Element> const* QuerySelectorResultCache::get(ParentNode const& root, SelectorQuery const& query, ResultType result_type)
+QuerySelectorResultCache::Elements const* QuerySelectorResultCache::get(ParentNode const& root, SelectorQuery const& query, ResultType result_type)
 {
     auto it = m_entries.find(Key { reinterpret_cast<FlatPtr>(&root), &query });
     if (it == m_entries.end())
         return nullptr;
 
     auto const& entry = it->value;
-    if (entry.root.ptr().ptr() != &root
-        || entry.dom_tree_version != root.dom_tree_version()
-        || (query.depends_on_character_data() && entry.character_data_version != root.character_data_version())) {
+    if (entry.root.ptr().ptr() != &root || entry.version != query.result_version(root)) {
         m_entries.remove(it);
         return nullptr;
     }
@@ -373,13 +373,13 @@ void QuerySelectorResultCache::set(ParentNode const& root, SelectorQuery const& 
     static constexpr size_t MAX_QUERY_SELECTOR_RESULT_CACHE_SIZE = 64;
 
     auto key = Key { reinterpret_cast<FlatPtr>(&root), &query };
-    if (!m_entries.contains(key) && m_entries.size() >= MAX_QUERY_SELECTOR_RESULT_CACHE_SIZE)
+    if (m_entries.size() >= MAX_QUERY_SELECTOR_RESULT_CACHE_SIZE && !m_entries.contains(key))
         m_entries.remove(m_entries.begin());
 
-    Entry entry { root, query, root.dom_tree_version(), root.character_data_version(), result_type, {} };
+    Entry entry { root, query, query.result_version(root), result_type, {} };
     entry.elements.ensure_capacity(nodes.size());
     for (auto node : nodes)
-        entry.elements.append(static_cast<Element&>(*node));
+        entry.elements.unchecked_append(static_cast<Element&>(*node));
     m_entries.set(key, move(entry));
 }
 

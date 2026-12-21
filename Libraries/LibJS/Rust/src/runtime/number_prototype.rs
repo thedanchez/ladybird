@@ -5,6 +5,7 @@
  */
 
 use libgc_api::Trace;
+use libjs_abi::Builtin;
 
 use crate::gc::class::{GcCell, define_cell};
 use crate::interpreter::vm::Vm;
@@ -117,7 +118,7 @@ impl NumberPrototype {
             raw_native!(NumberPrototype::to_string),
             1,
             attr,
-            None,
+            Some(Builtin::NumberPrototypeToString),
         );
         object.define_native_function(
             vm,
@@ -256,10 +257,11 @@ impl NumberPrototype {
 
         // 2. If radix is undefined, let radixMV be 10.
         // 3. Else, let radixMV be ? ToIntegerOrInfinity(radix).
-        let radix_mv = if vm.argument(0).is_undefined() {
+        let radix = vm.argument(0);
+        let radix_mv = if radix.is_undefined() {
             10.0
         } else {
-            vm.argument(0).to_integer_or_infinity(vm)?
+            radix.to_integer_or_infinity(vm)?
         };
 
         // 4. If radixMV < 2 or radixMV > 36, throw a RangeError exception.
@@ -267,14 +269,33 @@ impl NumberPrototype {
             return vm.throw_completion(ErrorKind::RangeError, ErrorType::InvalidRadix, &[]);
         }
 
+        Ok(Self::to_string_with_radix(vm, number_value, radix_mv as u32))
+    }
+
+    /// The rest of Number.prototype.toString, once the receiver and radix have been checked.
+    pub(crate) fn to_string_with_radix(vm: &Vm, number_value: Value, radix_mv: u32) -> Value {
+        debug_assert!(number_value.is_number() && (2..=36).contains(&radix_mv));
+        // OPTIMIZATION: The VM already has a string for every single digit, in any radix.
+        if number_value.is_non_negative_int32() {
+            let digit = number_value.as_i32() as u32;
+            if digit < radix_mv {
+                return Self::single_digit_string(vm, digit);
+            }
+        }
+
         // 5. If radixMV = 10, return ! ToString(x).
-        if radix_mv == 10.0 {
-            return Ok(number_to_string_value(vm, number_value));
+        if radix_mv == 10 {
+            return number_to_string_value(vm, number_value);
         }
 
         // 6. Return the String representation of this Number value using the radix specified by radixMV. Letters a-z are used for digits with values 10 through 35. The precise algorithm is implementation-defined, however the algorithm should be a generalization of that specified in 6.1.6.1.20.
-        let result = number_prototype_algorithms::to_string_with_radix(number_value.as_f64(), radix_mv as u32);
-        Ok(Value::from_string(PrimitiveString::create_from_utf8(vm, &result)))
+        let result = number_prototype_algorithms::to_string_with_radix(number_value.as_f64(), radix_mv);
+        Value::from_string(PrimitiveString::create(vm, result))
+    }
+
+    pub(crate) fn single_digit_string(vm: &Vm, digit: u32) -> Value {
+        let character = number_prototype_algorithms::DIGITS[digit as usize];
+        Value::from_string(vm.single_ascii_character_string(character))
     }
 
     // 21.1.3.7 Number.prototype.valueOf ( ), https://tc39.es/ecma262/#sec-number.prototype.valueof

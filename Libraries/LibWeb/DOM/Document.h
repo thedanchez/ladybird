@@ -147,6 +147,8 @@ enum class KnownLayoutStaleness : u8 {
     LayoutOutOfDate,
     // The layout tree's update marks ask for a build.
     LayoutTreeNeedsBuild,
+    // An element joins or leaves the top layer, which rebuilds its box once the rendering update gets to it.
+    TopLayerChangePending,
 };
 
 // The parts of the document's environment a style change moves, as the style engine's StyleEnvironment bits. Each
@@ -696,9 +698,8 @@ public:
 
     CSS::RustInlineStyleBlocks& inline_style_blocks() { return m_inline_style_blocks; }
 
-    // The attribute lists that the elements a parser makes for the document share, which the document keeps while a
-    // parser uses them, see Rust/src/dom/attributes.rs.
-    void* shared_element_data_cache_for_parser();
+    void* shared_element_data_cache();
+
     bool in_limited_quirks_mode() const { return m_quirks_mode == QuirksMode::Limited; }
     void set_quirks_mode(QuirksMode);
 
@@ -714,8 +715,8 @@ public:
     bool decoded_svg_holds_foreign_content() const { return m_decoded_svg_holds_foreign_content; }
     void set_decoded_svg_holds_foreign_content(bool holds_foreign_content) { m_decoded_svg_holds_foreign_content = holds_foreign_content; }
 
-    bool needs_mathml_and_svg_user_agent_style_sheets() const { return m_needs_mathml_and_svg_user_agent_style_sheets; }
-    void set_needs_mathml_and_svg_user_agent_style_sheets();
+    CSS::NamespaceStyleSheets namespace_style_sheets() const { return m_namespace_style_sheets; }
+    void require_namespace_style_sheet(CSS::NamespaceStyleSheets);
 
     // Whether an element of the kind has ever connected. Neither is cleared, so a document that never
     // held one can skip the removal-time bookkeeping that only such an element makes necessary.
@@ -782,9 +783,6 @@ public:
         m_focus_visibility_request_target = value.has_value() ? target : nullptr;
         m_requested_focus_visibility = value.value_or(false);
     }
-
-    // A focus() call with a focusVisible option on the element that already has focus applies the option to it.
-    void request_focus_visibility_for_focused_element(bool focus_visible);
 
     Element const* active_element() const;
     void set_active_element(GC::Ptr<Element>);
@@ -915,11 +913,7 @@ public:
     GC::Ref<HTML::History> history();
     GC::Ref<HTML::History> history() const;
 
-    [[nodiscard]] GC::Ptr<HTML::Location> location();
-
     bool anything_is_delaying_the_load_event() const;
-    void increment_number_of_things_delaying_the_load_event(Badge<DocumentLoadEventDelayer>);
-    void decrement_number_of_things_delaying_the_load_event(Badge<DocumentLoadEventDelayer>);
 
     // The state of "the end", which Rust/src/html/the_end.rs keeps.
     void schedule_html_parser_end_check();
@@ -1086,13 +1080,6 @@ public:
     void set_during_loading_navigation_id_for_webdriver_bidi(Optional<Utf16String> navigation_id) { m_navigation_id = move(navigation_id); }
     void set_is_initial_about_blank(bool b) { set_loading_flag(RustFFI::DocumentLoadingFlag::IsInitialAboutBlank, b); }
 
-    // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#iframe-load-in-progress
-    bool iframe_load_in_progress() const { return has_open_flag(RustFFI::DOCUMENT_OPEN_IFRAME_LOAD_IN_PROGRESS); }
-    void set_iframe_load_in_progress(bool value) { set_open_flag(RustFFI::DOCUMENT_OPEN_IFRAME_LOAD_IN_PROGRESS, value); }
-
-    // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#mute-iframe-load
-    bool mute_iframe_load() const { return has_open_flag(RustFFI::DOCUMENT_OPEN_MUTE_IFRAME_LOAD); }
-
     HTML::CrossProcessId id() const { return m_id.value(); }
     // The ID, which a Document that is no navigable's, such as that of a decoded SVG image, does not have.
     Optional<HTML::CrossProcessId> const& optional_id() const { return m_id; }
@@ -1117,7 +1104,8 @@ public:
     WebIDL::ExceptionOr<void> set_domain(Utf16View);
 
     // https://html.spec.whatwg.org/multipage/document-lifecycle.html#completely-loaded
-    bool is_completely_loaded() const;
+    // https://html.spec.whatwg.org/multipage/document-lifecycle.html#completely-loaded
+    bool is_completely_loaded() const { return has_lifecycle_flag(RustFFI::DocumentLifecycleFlag::IsCompletelyLoaded); }
 
     // https://html.spec.whatwg.org/multipage/origin.html#active-sandboxing-flag-set
     HTML::SandboxingFlagSet active_sandboxing_flag_set() const;
@@ -1139,7 +1127,7 @@ public:
     GC::RootVector<GC::Ref<HTML::Navigable>> inclusive_ancestor_navigables();
     Vector<GC::Root<HTML::Navigable>> document_tree_child_navigables();
 
-    [[nodiscard]] bool has_been_destroyed() const { return m_has_been_destroyed; }
+    [[nodiscard]] bool has_been_destroyed() const { return has_lifecycle_flag(RustFFI::DocumentLifecycleFlag::HasBeenDestroyed); }
 
     // https://html.spec.whatwg.org/multipage/document-lifecycle.html#destroy-a-document
     void destroy();
@@ -1295,7 +1283,6 @@ public:
 
     void start_intersection_observing_a_lazy_loading_element(Element&);
     void stop_intersection_observing_a_lazy_loading_element(Element&);
-    void process_lazy_load_intersection_observer_entry(Element& target, bool is_intersecting);
 
     void start_observing_video_viewport_intersection(HTML::HTMLVideoElement&);
     void stop_observing_video_viewport_intersection(HTML::HTMLVideoElement&);
@@ -1585,7 +1572,7 @@ public:
         bool unload_prompt_shown { false };
         bool unload_prompt_canceled { false };
     };
-    StepsToFireBeforeunloadResult steps_to_fire_beforeunload(bool unload_prompt_shown);
+    StepsToFireBeforeunloadResult steps_to_fire_beforeunload(bool unload_prompt_shown, HTML::CrossProcessId check_id);
 
     GC::Ptr<GC::ForeignCell> view_transitions() const { return m_view_transitions; }
     void set_view_transitions(GC::Ref<GC::ForeignCell> view_transitions) { m_view_transitions = view_transitions; }
@@ -1832,6 +1819,9 @@ private:
     bool has_open_flag(u8 flag) const { return m_document_core.open_flags & flag; }
     void set_open_flag(u8 flag, bool value) { m_document_core.open_flags = static_cast<u8>(value ? (m_document_core.open_flags | flag) : (m_document_core.open_flags & ~flag)); }
 
+    bool has_lifecycle_flag(RustFFI::DocumentLifecycleFlag flag) const { return m_document_core.lifecycle_flags & to_underlying(flag); }
+    void set_lifecycle_flag(RustFFI::DocumentLifecycleFlag flag) { m_document_core.lifecycle_flags |= to_underlying(flag); }
+
     bool has_loading_flag(RustFFI::DocumentLoadingFlag flag) const { return m_document_core.loading_flags & to_underlying(flag); }
     void set_loading_flag(RustFFI::DocumentLoadingFlag flag, bool value)
     {
@@ -1911,7 +1901,6 @@ private:
     };
     Vector<PendingMarqueeFrame> m_pending_marquee_frames;
 
-    bool m_has_been_destroyed { false };
     bool m_observers_consider_document_fully_active { false };
 
     HTML::ScriptRegistry m_script_registry;
@@ -1926,13 +1915,12 @@ private:
     bool m_shared_element_data_cache_was_used { false };
     RefPtr<Core::Timer> m_shared_element_data_cache_timer;
 
-    // The MathML and SVG user-agent sheets decide nothing until the document holds an element in one
-    // of those namespaces, so they are attached the first time one arrives. Once attached they stay:
-    // a document that held one is likely to again, and every element pays for the flip.
     Optional<CSS::PreferredColorScheme> m_svg_image_color_scheme;
     bool m_decoded_svg_holds_foreign_content { false };
 
-    bool m_needs_mathml_and_svg_user_agent_style_sheets { false };
+    // Attach each namespace's user-agent sheet when its first element connects. Keep it
+    // even if the element leaves, as changing the set invalidates every scope's rule cache.
+    CSS::NamespaceStyleSheets m_namespace_style_sheets { CSS::NamespaceStyleSheets::None };
     SubtreeInsertionScope* m_subtree_insertion_scope { nullptr };
 
     bool m_parser_cannot_change_the_mode { false };
@@ -1993,8 +1981,6 @@ private:
 
     GC::Ptr<HTML::History> m_history;
 
-    size_t m_number_of_things_delaying_the_load_event { 0 };
-
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#concept-document-salvageable
     bool m_salvageable { true };
 
@@ -2015,6 +2001,8 @@ private:
 
     // Used by evaluate_media_queries_and_report_changes().
     bool m_needs_media_query_list_evaluation { false };
+    // Whether the media query lists are being evaluated, which a change listener can add to but must not compact.
+    bool m_evaluating_media_query_lists { false };
     bool m_needs_media_rule_evaluation { false };
 
     // The viewport sizes over which what was evaluated last answers the same. Evaluating in the environments lent to
@@ -2084,8 +2072,6 @@ private:
     // https://drafts.csswg.org/css-highlight-api-1/#highlight-registry
     GC::Ptr<CSS::HighlightRegistry> m_highlight_registry;
 
-    // https://html.spec.whatwg.org/multipage/document-lifecycle.html#completely-loaded-time
-    Optional<AK::UnixDateTime> m_completely_loaded_time;
     bool m_completely_loaded_deferred { false };
 
     // https://html.spec.whatwg.org/multipage/dom.html#concept-document-navigation-id

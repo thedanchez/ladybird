@@ -131,6 +131,25 @@ public:
     // --forget-extension.
     ErrorOr<void, String> forget(StringView id);
 
+    void reserve_browser_shortcuts(Vector<String> const&);
+    struct Shortcuts {
+        Vector<String> normal;
+        Vector<String> private_windows;
+    };
+    Shortcuts shortcuts() const;
+
+    struct CommandTarget {
+        String extension_id;
+        String name;
+    };
+    Optional<CommandTarget> command_target(StringView shortcut) const;
+
+    struct CommandResponse {
+        String result;
+        String change;
+    };
+    ErrorOr<CommandResponse, String> command_request(StringView id, StringView function, StringView arguments);
+
     // Whether the toolbar button of the extension with the ID shows in the toolbar, rather than only in the extensions
     // menu. Each one does until the user takes it off.
     bool is_pinned_to_toolbar(StringView id) const;

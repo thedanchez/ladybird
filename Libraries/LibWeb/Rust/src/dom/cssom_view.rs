@@ -1471,6 +1471,9 @@ pub unsafe extern "C" fn rust_dom_resizer_pointer_event(
     } else {
         None
     };
+    if event == FfiResizerPointerEvent::Cancel {
+        return false;
+    }
     if event == FfiResizerPointerEvent::Move {
         if action.is_none() {
             return false;
@@ -1529,6 +1532,22 @@ fn resize_action<'a>(
     document: NodeRef,
 ) -> Option<&'a core::cell::RefCell<Option<ResizeAction>>> {
     host_of(main_thread, document).map(|host| &host.host_tables().resize_action)
+}
+
+/// # Safety
+///
+/// The document must be live, and the call must be made on the main thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_dom_cancel_resize_if_target_removed(document: &NodeCell) -> bool {
+    // SAFETY: Guaranteed by the caller.
+    let (main_thread, document) = unsafe { main_thread_and_node(document) };
+    let Some(action_slot) = resize_action(&main_thread, document) else {
+        return false;
+    };
+    action_slot
+        .borrow_mut()
+        .take_if(|action| action.element.get().is_none_or(|element| !element.is_connected()))
+        .is_some()
 }
 
 /// https://drafts.csswg.org/css-ui#resize

@@ -133,7 +133,7 @@ A `PlaybackManager` in `PlaybackMode::Live` plays media as it is captured, such 
 aim is to present what is happening now, a short fixed delay behind capture, rather than to present
 every piece of media that was captured.
 
-- Each source is a `LiveDemuxer`, which places media on the timeline by when it was captured. Audio
+- Each live track has a `LiveDemuxer`, which places media on the timeline by when it was captured. Audio
   and video from different sources line up with each other, and media that arrives too late for the
   current time is dropped.
 - The playback never waits for data. Its time follows the monotonic clock at a fixed rate, and
@@ -143,6 +143,83 @@ every piece of media that was captured.
 - Media that can't be decoded doesn't stop playback. The track goes on from its next keyframe.
 - Playback ends once every source has ended and their media has played out. Paused playback ends as soon as
   every source has ended, as resuming would go on from after all of their media.
+
+### Live Audio
+
+A track with a playback or a WebRTC sender has one `AudioTrackSource` in the renderer. Its sink
+copies interleaved floats on the producing thread. The main thread sends each block once, with its
+rate, channel count, capture time and position in the track's audio. The position counts samples
+even when blocks are dropped. Both the main-thread queue and the blocks awaiting acknowledgement
+from the MediaServer have a 100 ms budget. An empty queue accepts one longer block. A 20 ms burst
+at 192 kHz can span thirty Web Audio render quanta, so the queues account for time across blocks.
+
+The MediaServer's `LiveAudioSource` accepts the Web Audio range of 3 to 768 kHz and uses up to the
+first two channels. It converts once per playback format and shares the samples among the
+subscribed demuxers. They use capture time to place the samples on their own timelines. A paused
+playback cannot hold up another playback.
+
+Each sender has its own `AudioEncoder` thread. It resamples to 48 kHz, duplicates mono into both
+channels and encodes 20 ms stereo Opus frames at 64 kbit/s. When more than 100 ms of audio waits,
+it drops the oldest blocks. After a gap or a change of input format the encoder starts a new
+frame at the corresponding position on the track's clock.
+
+At most five packets are on their way back to the renderer. It acknowledges each packet and
+drops any that took more than 100 ms to arrive. It uses the first sample index at 48 kHz for
+RTP timestamps, numbers the packets and runs any script transform. It sends nothing for a
+muted, disabled or ended track.
+
+A connection supports 256 audio sources and 64 audio encoders. An unavailable source fails
+only the subscriptions that need it. A playback adds a track once it can subscribe. A sender
+releases its subscription if its encoder is refused or cannot start. A lost connection notifies
+each track's source so it can recreate the source and its encoders.
+The renderer still decodes incoming WebRTC audio and converts track audio for WebAudio nodes.
+
+### Camera and Canvas Pictures
+
+Each camera or canvas with subscribers has a `LivePictureSource` in the MediaServer. The renderer
+opens a camera stream and connects the CameraServer directly to the picture source. The CameraServer
+shares three I420 buffers with the MediaServer. The source copies each picture into a pool slot
+before releasing the buffer.
+
+The CameraServer's C++ asks Hub for permission and opens the platform's camera. A Rust session for
+each stream drops frames beyond the requested rate, then converts and scales the rest into free
+buffers on the camera's thread. It lends them through the picture feed writer in LibMedia's Rust
+crate, which tracks the reader's releases and takes every loan back when the reader goes.
+
+For a 2D or WebGL canvas the renderer checks that the canvas is origin-clean, flushes the drawing
+commands and asks for a picture on the same connection. The Compositor reads the pixels into
+one of three shared buffers while handling that request. It lends at most two buffers at once and
+keeps the latest picture for a slow or late reader. Resizing replaces the buffers. The MediaServer
+converts the premultiplied sRGB pixels directly into I420 in a pool slot.
+
+A placeholder canvas shows frames that its OffscreenCanvas commits, possibly from a worker in
+another process. The Compositor captures the last committed frame and checks that it is
+origin-clean itself, since a commit can taint it after the renderer checked. Each capture asks
+the Compositor to tell the renderer of the next commit, so that automatic captures follow the
+frames.
+
+The bitmap of a bitmap renderer canvas stays in the renderer. The renderer registers it with the
+Compositor as it would for painting and asks for a picture of it, so its pictures take the same way
+as those of other canvases. A blank bitmap goes as a transparent one, and so cannot overtake a
+picture before it.
+
+The MediaServer makes black pictures itself. The renderer only gives their size, for a canvas without
+a context and for a WebRTC sender whose track is muted, disabled or ended.
+
+When the last subscriber leaves, the channel closes. The camera stays open for its live tracks,
+but the CameraServer skips conversion until another reader attaches. The renderer makes a new
+channel when a subscriber returns or the MediaServer is replaced. Without subscribers the renderer
+still asks the Compositor for the initial picture and each explicit `requestFrame()`. It defers
+automatic captures until a subscriber returns and checks origin-clean again before asking.
+
+A new subscriber gets the latest picture if one is available. The source repeats that picture
+each second while idle, so playback can show a late last frame and a peer can tell the stream is
+still live.
+
+Each playback's `LiveDemuxer` passes the slot through the raw YUV decoder. A playback can hold up
+to sixteen pictures, including those already handed to the producer. Each encoder takes the latest
+picture when ready and skips any it missed. If the pool of 32 slots fills, two more slots serve
+only encoders so paused previews cannot stop a sender.
 
 ## Audio Pipeline
 
