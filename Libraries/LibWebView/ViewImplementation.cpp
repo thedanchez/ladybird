@@ -1584,8 +1584,12 @@ void ViewImplementation::enqueue_input_event(Web::InputEvent event)
     if (key_event && key_event->type == Web::KeyEvent::Type::KeyDown && key_event->key == Web::UIEvents::KeyCode::Key_Escape && m_pointer_lock_holder.has_value()) {
         exit_pointer_lock();
         exit_fullscreen();
-        m_swallows_escape_key_up = true;
-        return;
+        // NB: A kiosk window's page is the whole user interface, such as a desktop shell, so it hears the key too, as
+        //     Chromium's pages do: the lock is gone either way, and the page decides what else Escape does.
+        if (!Application::browser_options().kiosk) {
+            m_swallows_escape_key_up = true;
+            return;
+        }
     }
     // NB: The page that never heard of the press of the unlock gesture does not hear of its release either. A press that
     //     repeats once the lock ended reaches the page, and so does its release.
