@@ -81,6 +81,24 @@ public:
         return refresh_at_or_before(now);
     }
 
+    // An external surface's frame is drawn at once rather than at the next refresh, no sooner than one refresh after
+    // the last tick. A tick at a refresh shows the frame a refresh later on a host compositor that takes its clients'
+    // frames just before it draws, and on a host whose refreshes the timer does not know, the timer's ticks fall
+    // anywhere in its refresh, so the frame waits for them and then for the host.
+    virtual void schedule_for_external_surface(double refresh_rate) override
+    {
+        m_refresh_rate = refresh_rate;
+        auto due = MonotonicTime::now();
+        if (m_last_tick_time.has_value())
+            due = max(due, *m_last_tick_time + frame_interval());
+        if (m_next_tick_time.has_value() && *m_next_tick_time <= due)
+            return;
+
+        m_refresh_time = due;
+        m_next_tick_time = due;
+        arm_timer();
+    }
+
     virtual void did_refresh_display(MonotonicTime refresh_time, AK::Duration refresh_interval) override
     {
         // NB: The window can have moved to a display with another refresh rate since.
@@ -102,6 +120,7 @@ private:
     {
         auto frame_time = refresh_at_or_before(max(MonotonicTime::now(), *m_next_tick_time));
         m_next_tick_time.clear();
+        m_last_tick_time = frame_time;
         m_tick_callback(frame_time);
     }
 
@@ -130,6 +149,7 @@ private:
     // When the display started one of its refreshes, as far as is known. The others are whole intervals away from it.
     Optional<MonotonicTime> m_refresh_time;
     Optional<MonotonicTime> m_next_tick_time;
+    Optional<MonotonicTime> m_last_tick_time;
 };
 
 #if defined(AK_OS_MACOS)

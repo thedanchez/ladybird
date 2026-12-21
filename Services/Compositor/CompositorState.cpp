@@ -1035,10 +1035,14 @@ void CompositorState::apply_ready_external_surface_commits(u64 handle)
     }
     if (!changed)
         return;
-    present_contexts_drawing_external_surface(handle);
-    // NB: A child is drawn by the <app> of the surface it is nested in.
-    if (auto root = external_surface_root(handle); root != handle)
-        present_contexts_drawing_external_surface(root);
+    {
+        // NB: The frame that shows the commit is drawn as soon as it may be (VSyncScheduler::schedule_for_external_surface).
+        TemporaryChange scheduling_external_surface_frame { m_scheduling_external_surface_frame, true };
+        present_contexts_drawing_external_surface(handle);
+        // NB: A child is drawn by the <app> of the surface it is nested in.
+        if (auto root = external_surface_root(handle); root != handle)
+            present_contexts_drawing_external_surface(root);
+    }
     // NB: The buffer that this commit replaces goes back to the producer at once unless a frame draws it.
     release_external_surface_buffers_out_of_use(handle, surface);
     answer_external_surface_configure_requests(handle);
@@ -2372,7 +2376,14 @@ RustFFI::FfiRasterHost CompositorState::raster_host(CompositorState& state)
         .forget_images_of_image_frames = [](void* host, u64 context_id) { state_of(host).presented_context(Context { context_id }).raster_targets.raster_cache().forget_images_of_image_frames(); },
         .log_presented_frame = [](void*, u64 page_id, Gfx::IntRect damage_rect) { log_presented_frame(page_id, damage_rect); },
         .release_store_later = [](void* host, u64 context_id, i32 bitmap_id) { state_of(host).release_store_later(Context { context_id }, bitmap_id); },
-        .request_vsync = [](void* host, bool has_display_id, u64 display_id, double refresh_rate) { state_of(host).vsync_scheduler_for_display(display_of(has_display_id, display_id)).schedule(refresh_rate); },
+        .request_vsync = [](void* host, bool has_display_id, u64 display_id, double refresh_rate) {
+            auto& state = state_of(host);
+            auto& scheduler = state.vsync_scheduler_for_display(display_of(has_display_id, display_id));
+            if (state.m_scheduling_external_surface_frame)
+                scheduler.schedule_for_external_surface(refresh_rate);
+            else
+                scheduler.schedule(refresh_rate);
+        },
         .most_recent_tick_time = [](void* host, bool has_display_id, u64 display_id, i64 now_nanoseconds, double refresh_rate, i64* tick_time_nanoseconds) {
             auto tick_time = state_of(host).vsync_scheduler_for_display(display_of(has_display_id, display_id)).most_recent_tick_time(time_of(now_nanoseconds), refresh_rate);
             if (!tick_time.has_value())

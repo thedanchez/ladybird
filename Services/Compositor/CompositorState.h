@@ -318,6 +318,7 @@ private:
     CanvasSurfaceRegistry m_canvas_surface_registry;
     CanvasHost* m_canvas_host_painting_2d_context { nullptr };
     HashMap<Optional<u64>, OwnPtr<VSyncScheduler>> m_vsync_schedulers_by_display;
+    bool m_scheduling_external_surface_frame { false };
     double m_maximum_display_refresh_rate { 60.0 };
     HashTable<u64> m_gpu_work_in_flight;
     u64 m_next_gpu_work_token { 1 };

@@ -21,6 +21,7 @@ public:
     virtual ~VSyncScheduler() = default;
 
     virtual void schedule(double refresh_rate) = 0;
+    virtual void schedule_for_external_surface(double refresh_rate) { schedule(refresh_rate); }
     virtual Optional<MonotonicTime> most_recent_tick_time(MonotonicTime now, double refresh_rate) = 0;
     virtual void did_receive_input_that_next_frame_shows() { }
     // For a scheduler that does not follow the display by itself.
