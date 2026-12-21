@@ -770,6 +770,28 @@ bool CompositorState::destroy_external_surface(ConnectionFromExternalSurfaceProd
     return true;
 }
 
+size_t CompositorState::external_surface_count_of(ConnectionFromExternalSurfaceProducer& producer) const
+{
+    size_t count = 0;
+    for (auto const& [handle, surface] : m_external_surfaces) {
+        if (surface.producer == &producer)
+            ++count;
+    }
+    return count;
+}
+
+size_t CompositorState::external_surface_buffer_count(ConnectionFromExternalSurfaceProducer& producer, u64 handle)
+{
+    auto* surface = external_surface_of(producer, handle);
+    return surface ? surface->buffers.size() : 0;
+}
+
+size_t CompositorState::external_surface_pending_commit_count(ConnectionFromExternalSurfaceProducer& producer, u64 handle)
+{
+    auto* surface = external_surface_of(producer, handle);
+    return surface ? surface->pending_commits.size() : 0;
+}
+
 void CompositorState::destroy_external_surfaces_of(ConnectionFromExternalSurfaceProducer& producer)
 {
     Vector<u64> handles;

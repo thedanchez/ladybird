@@ -140,6 +140,10 @@ public:
     // already where it is added.
     [[nodiscard]] bool destroy_external_surface(ConnectionFromExternalSurfaceProducer&, u64 handle);
     bool has_external_surface(ConnectionFromExternalSurfaceProducer& producer, u64 handle) { return external_surface_of(producer, handle); }
+    size_t external_surface_count_of(ConnectionFromExternalSurfaceProducer&) const;
+    // How many buffers the producer's surface has, and how many of its commits wait on their acquire fences.
+    size_t external_surface_buffer_count(ConnectionFromExternalSurfaceProducer&, u64 handle);
+    size_t external_surface_pending_commit_count(ConnectionFromExternalSurfaceProducer&, u64 handle);
     [[nodiscard]] bool add_external_surface_buffer(ConnectionFromExternalSurfaceProducer&, u64 handle, u64 buffer_id, NonnullRefPtr<Gfx::Bitmap>);
     [[nodiscard]] ErrorOr<bool> add_external_surface_dmabuf(ConnectionFromExternalSurfaceProducer&, u64 handle, u64 buffer_id, Gfx::LinuxDmaBufHandle, bool has_alpha);
     [[nodiscard]] bool remove_external_surface_buffer(ConnectionFromExternalSurfaceProducer&, u64 handle, u64 buffer_id);

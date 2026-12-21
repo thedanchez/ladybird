@@ -26,6 +26,13 @@ public:
 
     void set_on_death(Function<void()> on_death) { m_on_death = move(on_death); }
 
+    // What one producer may hold, so that it cannot run the Compositor out of memory or descriptors: a window has a
+    // surface, a Wayland client keeps two to four buffers for one, and waits for a frame before it commits again. Past
+    // a limit, create_surface() answers 0, and a buffer or commit ends its surface.
+    static constexpr size_t maximum_surfaces = 64;
+    static constexpr size_t maximum_buffers_per_surface = 16;
+    static constexpr size_t maximum_pending_commits_per_surface = 8;
+
 private:
     ConnectionFromExternalSurfaceProducer(NonnullOwnPtr<IPC::Transport>, NonnullRefPtr<CompositorState>, int client_id);
 

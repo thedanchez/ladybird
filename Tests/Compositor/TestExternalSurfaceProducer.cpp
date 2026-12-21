@@ -20,6 +20,7 @@
 #include <LibCore/StandardPaths.h>
 #include <LibCore/System.h>
 #include <LibIPC/Transport.h>
+#include <LibIPC/File.h>
 #include <LibTest/TestCase.h>
 #include <unistd.h>
 
@@ -226,4 +227,57 @@ TEST_CASE(the_bridge_answers_with_errors_once_the_compositor_is_gone)
     }
     EXPECT(disconnected);
     lbes_disconnect(bridge);
+}
+
+using Limits = Compositor::ConnectionFromExternalSurfaceProducer;
+
+TEST_CASE(a_producer_has_at_most_its_limit_of_surfaces)
+{
+    ProducerSession session;
+    for (size_t i = 0; i < Limits::maximum_surfaces; ++i)
+        session.create_surface(ByteString::formatted("app-{}", i));
+    EXPECT_EQ(session.state->external_surface_count_of(*session.server), Limits::maximum_surfaces);
+    session.producer->async_create_surface("one-more"sv);
+    session.settle();
+    EXPECT(!session.state->has_external_surface(*session.server, Compositor::external_surface_handle_for_app_id("one-more"sv)));
+    EXPECT_EQ(session.state->external_surface_count_of(*session.server), Limits::maximum_surfaces);
+    EXPECT(session.server->is_open());
+}
+
+TEST_CASE(a_buffer_past_the_limit_ends_its_surface)
+{
+    ProducerSession session;
+    auto surface = session.create_surface("app"sv);
+    auto other = session.create_surface("other"sv);
+    for (size_t i = 0; i < Limits::maximum_buffers_per_surface; ++i)
+        session.add_buffer(surface, i + 1, { 4, 4 }, 16);
+    session.settle();
+    EXPECT_EQ(session.state->external_surface_buffer_count(*session.server, surface), Limits::maximum_buffers_per_surface);
+    EXPECT(!session.producer->lost.contains(surface));
+    session.add_buffer(surface, Limits::maximum_buffers_per_surface + 1, { 4, 4 }, 16);
+    session.settle();
+    EXPECT(session.producer->lost.contains(surface));
+    EXPECT(session.state->has_external_surface(*session.server, other));
+    EXPECT(session.server->is_open());
+}
+
+TEST_CASE(a_commit_past_the_limit_of_those_waiting_on_fences_ends_its_surface)
+{
+    ProducerSession session;
+    auto surface = session.create_surface("app"sv);
+    session.add_buffer(surface, 1, { 4, 4 }, 16);
+    // A fence that never signals: the read end of a pipe no one writes to.
+    int pipe_fds[2];
+    VERIFY(pipe(pipe_fds) == 0);
+    for (size_t i = 0; i < Limits::maximum_pending_commits_per_surface; ++i)
+        session.producer->async_commit(surface, 1, i + 1, MUST(IPC::File::clone_fd(pipe_fds[0])), 0, {}, {});
+    session.settle();
+    EXPECT_EQ(session.state->external_surface_pending_commit_count(*session.server, surface), Limits::maximum_pending_commits_per_surface);
+    EXPECT(!session.producer->lost.contains(surface));
+    session.producer->async_commit(surface, 1, Limits::maximum_pending_commits_per_surface + 1, MUST(IPC::File::clone_fd(pipe_fds[0])), 0, {}, {});
+    session.settle();
+    EXPECT(session.producer->lost.contains(surface));
+    EXPECT(session.server->is_open());
+    close(pipe_fds[0]);
+    close(pipe_fds[1]);
 }

@@ -62,6 +62,10 @@ void ConnectionFromExternalSurfaceProducer::end_surface(u64 surface_handle, Stri
 
 Messages::ExternalSurfaceServer::CreateSurfaceResponse ConnectionFromExternalSurfaceProducer::create_surface(String app_id)
 {
+    if (m_compositor_state->external_surface_count_of(*this) >= maximum_surfaces) {
+        dbgln("Compositor: Refused an external surface: The producer has {} already", maximum_surfaces);
+        return { 0 };
+    }
     auto handle = m_compositor_state->create_external_surface(*this, app_id);
     if (handle)
         m_ended_surfaces.remove(handle);
@@ -79,6 +83,8 @@ void ConnectionFromExternalSurfaceProducer::add_buffer(u64 surface_handle, u64 b
 {
     if (!names_a_surface(surface_handle, "add_buffer"sv))
         return;
+    if (m_compositor_state->external_surface_buffer_count(*this, surface_handle) >= maximum_buffers_per_surface)
+        return end_surface(surface_handle, "add_buffer: The surface has as many buffers as it may"sv);
     if (size.is_empty() || pitch != Gfx::Bitmap::minimum_pitch(size.width(), Gfx::BitmapFormat::BGRA8888))
         return end_surface(surface_handle, "add_buffer: A buffer holds rows of BGRA pixels that follow one another"sv);
     auto bitmap = Gfx::Bitmap::create_with_anonymous_buffer(Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, move(pixels), size);
@@ -92,6 +98,8 @@ void ConnectionFromExternalSurfaceProducer::add_dmabuf_buffer(u64 surface_handle
 {
     if (!names_a_surface(surface_handle, "add_dmabuf_buffer"sv))
         return;
+    if (m_compositor_state->external_surface_buffer_count(*this, surface_handle) >= maximum_buffers_per_surface)
+        return end_surface(surface_handle, "add_dmabuf_buffer: The surface has as many buffers as it may"sv);
     auto added = m_compositor_state->add_external_surface_dmabuf(*this, surface_handle, buffer_id, move(dmabuf), has_alpha);
     if (added.is_error()) {
         dbgln("Compositor: Could not import an external surface: {}", added.error());
@@ -112,6 +120,8 @@ void ConnectionFromExternalSurfaceProducer::commit(u64 surface_handle, u64 buffe
 {
     if (!names_a_surface(surface_handle, "commit"sv))
         return;
+    if (m_compositor_state->external_surface_pending_commit_count(*this, surface_handle) >= maximum_pending_commits_per_surface)
+        return end_surface(surface_handle, "commit: The surface has as many commits waiting on their fences as it may"sv);
     auto committed = m_compositor_state->commit_external_surface(*this, surface_handle, buffer_id, commit_id, move(acquire_fence), configure_id, size, crop);
     if (committed.is_error()) {
         dbgln("Compositor: Could not acquire an external surface: {}", committed.error());
