@@ -22,6 +22,11 @@ if (APPLE)
     target_link_libraries(TestCompositor PRIVATE "-framework CoreVideo")
 endif()
 
+# The producer of external surfaces, which only Linux takes over a socket.
+if (LINUX)
+    list(APPEND TEST_SOURCES TestExternalSurfaceProducer.cpp)
+endif()
+
 # Draws what a hardware decoder decodes onto surfaces.
 if (LINUX AND USE_VULKAN_DMABUF_IMAGES)
     list(APPEND TEST_SOURCES TestVulkanVideoFrameAlpha.cpp)

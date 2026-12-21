@@ -11,10 +11,14 @@
 #if defined(AK_OS_MACOS)
 #    include <LibIPC/MachBootstrapListener.h>
 #elif !defined(AK_OS_WINDOWS)
+#    include <LibCore/Environment.h>
 #    include <LibCore/LocalServer.h>
 #    include <LibCore/Socket.h>
 #    include <LibCore/System.h>
+#    include <errno.h>
+#    include <sys/socket.h>
 #    include <sys/stat.h>
+#    include <unistd.h>
 #endif
 
 #if defined(AK_OS_LINUX)
@@ -64,6 +68,13 @@ ExternalSurfaceProducerListener::~ExternalSurfaceProducerListener()
 {
 #if !defined(AK_OS_MACOS) && !defined(AK_OS_WINDOWS)
     m_server.clear();
+    stop_listening();
+#endif
+}
+
+#if !defined(AK_OS_MACOS) && !defined(AK_OS_WINDOWS)
+void ExternalSurfaceProducerListener::stop_listening()
+{
     // Do not unlink a newer listener's socket if this path was replaced while we were running.
     if (!m_endpoint.is_empty()) {
         auto status = Core::System::stat(m_endpoint);
@@ -71,8 +82,56 @@ ExternalSurfaceProducerListener::~ExternalSurfaceProducerListener()
             && status.value().st_dev == m_socket_device && status.value().st_ino == m_socket_inode)
             (void)Core::System::unlink(m_endpoint);
     }
-#endif
+    m_endpoint = {};
 }
+
+Optional<ByteString> ExternalSurfaceProducerListener::refusal_of(Core::LocalSocket const& socket) const
+{
+    if (m_admitted)
+        return ByteString { "the producer is in already"sv };
+    auto fd = socket.fd();
+    if (!fd.has_value())
+        return ByteString { "the connection has no descriptor"sv };
+#    if defined(AK_OS_LINUX)
+    struct ucred credentials {};
+    socklen_t length = sizeof(credentials);
+    if (getsockopt(*fd, SOL_SOCKET, SO_PEERCRED, &credentials, &length) < 0)
+        return ByteString::formatted("its credentials cannot be read: {}", strerror(errno));
+    if (credentials.uid != getuid())
+        return ByteString::formatted("it is uid {}, not this user", credentials.uid);
+    if (m_producer_pid.has_value() && credentials.pid != *m_producer_pid)
+        return ByteString::formatted("it is pid {}, not the producer {}", credentials.pid, *m_producer_pid);
+#    else
+    uid_t uid = 0;
+    gid_t gid = 0;
+    if (getpeereid(*fd, &uid, &gid) < 0 || uid != getuid())
+        return ByteString { "it is not this user"sv };
+    if (m_producer_pid.has_value()) {
+        auto pid = socket.peer_pid();
+        if (pid.is_error() || pid.value() != *m_producer_pid)
+            return ByteString { "it is not the producer"sv };
+    }
+#    endif
+    return {};
+}
+
+void ExternalSurfaceProducerListener::admit(NonnullOwnPtr<Core::LocalSocket> socket)
+{
+    if (auto refusal = refusal_of(*socket); refusal.has_value()) {
+        dbgln("Compositor: Refused a connection on the external surface producer socket: {}", *refusal);
+        return;
+    }
+    // The one producer is in: nothing can connect from now on.
+    m_admitted = true;
+    stop_listening();
+    auto transport = IPC::Transport::from_socket(move(socket));
+    if (transport.is_error()) {
+        dbgln("Compositor: Could not connect external surface producer: {}", transport.error());
+        return;
+    }
+    accept(transport.release_value());
+}
+#endif
 
 ErrorOr<NonnullOwnPtr<ExternalSurfaceProducerListener>> ExternalSurfaceProducerListener::listen(ByteString endpoint)
 {
@@ -109,6 +168,12 @@ ErrorOr<NonnullOwnPtr<ExternalSurfaceProducerListener>> ExternalSurfaceProducerL
     // A socket that an earlier Compositor left behind would keep this one from binding to the path.
     if (auto status = Core::System::stat(endpoint); !status.is_error() && S_ISSOCK(status.value().st_mode))
         TRY(Core::System::unlink(endpoint));
+    if (auto pid = Core::Environment::get(producer_pid_environment_variable); pid.has_value() && !pid->is_empty()) {
+        auto value = pid->to_number<pid_t>();
+        if (!value.has_value() || *value <= 0)
+            return Error::from_string_literal("The producer's pid is malformed");
+        listener->m_producer_pid = *value;
+    }
     listener->m_server = Core::LocalServer::construct();
     if (!listener->m_server->listen(endpoint))
         return Error::from_string_literal("Could not listen on the socket");
@@ -120,12 +185,7 @@ ErrorOr<NonnullOwnPtr<ExternalSurfaceProducerListener>> ExternalSurfaceProducerL
     remove_socket_on_termination(endpoint, status);
 #    endif
     listener->m_server->on_accept = [&self = *listener](NonnullOwnPtr<Core::LocalSocket> socket) {
-        auto transport = IPC::Transport::from_socket(move(socket));
-        if (transport.is_error()) {
-            dbgln("Compositor: Could not connect external surface producer: {}", transport.error());
-            return;
-        }
-        self.accept(transport.release_value());
+        self.admit(move(socket));
     };
     return listener;
 #else
