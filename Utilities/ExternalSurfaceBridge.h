@@ -74,7 +74,8 @@ typedef struct {
     uint64_t configure_id;
     // LBES_EVENT_POINTER: where in the <app>'s content box, and how big the box is, both in CSS pixels; a server maps
     // the position onto its surface proportionally. The button is a Linux evdev code (BTN_LEFT, ...), and buttons is
-    // the set held (bit 0 primary, bit 1 secondary, bit 2 middle). Wheel deltas are in CSS pixels.
+    // the set held (bit 0 primary, bit 1 secondary, bit 2 middle). Wheel deltas are in 120ths of a wheel notch, as
+    // Wayland's axis_value120 counts them; positive is down and right.
     uint32_t pointer_kind; // LbesPointerKind
     double x;
     double y;

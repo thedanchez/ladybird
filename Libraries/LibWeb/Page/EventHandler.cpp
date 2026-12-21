@@ -1207,6 +1207,17 @@ EventResult EventHandler::handle_mousewheel(CSSPixelPoint visual_viewport_positi
         else if (dispatch_result == EventResult::Cancelled)
             record_input_routing(InputRoutingDecision::PageCanceledWheelEvent, {}, wheel_event_target_node);
     }
+    // A wheel step that the page left to an <app> goes to the client drawing it, which takes the step as its own:
+    // nothing on the page scrolls or zooms for it, as if the page had cancelled it.
+    if (dispatch_result == EventResult::Accepted && wheel_event_target_node && moves_along_an_axis && !pointer_lock_target) {
+        if (auto* app = as_if<HTML::HTMLAppElement>(*wheel_event_target_node)) {
+            // NB: The page's listeners have run by now and may have changed the page.
+            document->update_layout(DOM::UpdateLayoutReason::EventHandlerHandleMouseWheel);
+            auto* app_layout_node = app->layout_node(read);
+            if (app_layout_node && HTML::forward_pointer_event_to_app_element(*app, *app_layout_node, HTML::AppPointerEventKind::Wheel, visual_viewport_position, button, buttons, { CSSPixels(wheel_tick_120ths_x), CSSPixels(wheel_tick_120ths_y) }))
+                dispatch_result = EventResult::Cancelled;
+        }
+    }
     if (async_scroll_performed_default_action)
         return EventResult::Handled;
 

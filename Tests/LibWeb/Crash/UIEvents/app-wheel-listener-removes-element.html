@@ -1,0 +1,11 @@
+<!doctype html>
+<div id="removed" style="height: 40px">removed by the listener</div>
+<app id="app" app-id="test" style="display: block; width: 200px; height: 100px"></app>
+<script>
+    const app = document.getElementById("app");
+    app.addEventListener("wheel", () => {
+        document.getElementById("removed").remove();
+    });
+    const rect = app.getBoundingClientRect();
+    internals.wheel(rect.left + 20, rect.top + 20, 0, 10);
+</script>
