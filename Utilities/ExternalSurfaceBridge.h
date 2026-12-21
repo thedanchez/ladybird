@@ -116,7 +116,8 @@ uint64_t lbes_create_surface(LbesBridge*, char const* app_id);
 void lbes_destroy_surface(LbesBridge*, uint64_t surface);
 
 // Shared memory of `size` bytes holding BGRA pixels with premultiplied alpha, rows `pitch` bytes apart, at offset 0.
-// The fd stays the caller's; the bridge duplicates it. Returns 0 on success.
+// The fd stays the caller's; the bridge duplicates it, and seals it against shrinking (a memfd made without
+// MFD_ALLOW_SEALING is refused). Returns 0 on success.
 int lbes_add_shm_buffer(LbesBridge*, uint64_t surface, uint64_t buffer_id, int fd, size_t size, int32_t width, int32_t height, uint32_t pitch);
 int lbes_add_dmabuf_buffer(LbesBridge*, uint64_t surface, uint64_t buffer_id, LbesDmabuf const*, int has_alpha);
 void lbes_remove_buffer(LbesBridge*, uint64_t surface, uint64_t buffer_id);

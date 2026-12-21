@@ -318,6 +318,10 @@ LBES_EXPORT int lbes_add_shm_buffer(LbesBridge* bridge, uint64_t surface, uint64
     auto buffer = Core::AnonymousBuffer::create_from_anon_fd(duplicate, size);
     if (buffer.is_error())
         return -1;
+    // NB: The Compositor takes shared memory only if it holds `size` bytes and is sealed against shrinking, and a
+    //     message it cannot take ends the whole connection; memory that cannot be sealed is refused here instead.
+    if (buffer.value().validate_backing_size().is_error())
+        return -1;
     bridge->run([bridge, surface, buffer_id, buffer = buffer.release_value(), width, height, pitch] {
         bridge->connection->async_add_buffer(surface, buffer_id, buffer, { width, height }, pitch);
     });

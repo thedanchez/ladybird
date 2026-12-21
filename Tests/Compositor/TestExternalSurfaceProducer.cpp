@@ -23,6 +23,7 @@
 #include <LibIPC/Transport.h>
 #include <LibIPC/File.h>
 #include <LibTest/TestCase.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
 // The external surface producer: the one process that may create surfaces for <app> elements and hear their input.
@@ -325,4 +326,36 @@ TEST_CASE(a_buffer_or_drawn_size_that_is_no_size_ends_its_surface)
     EXPECT(!session.producer->lost.contains(cropped));
     EXPECT(session.state->has_external_surface(*session.server, cropped));
     EXPECT(session.server->is_open());
+}
+
+TEST_CASE(the_bridge_refuses_shared_memory_the_compositor_cannot_take)
+{
+    Core::EventLoop loop;
+    auto state = Compositor::CompositorState::create(nullptr);
+    auto path = producer_socket_path("bridge-shm"sv);
+    MUST(Core::Environment::set(Compositor::ExternalSurfaceProducerListener::producer_pid_environment_variable, ByteString::number(getpid()), Core::Environment::Overwrite::Yes));
+    auto listener = MUST(Compositor::ExternalSurfaceProducerListener::listen(path));
+    MUST(Core::Environment::unset(Compositor::ExternalSurfaceProducerListener::producer_pid_environment_variable));
+    RefPtr<Compositor::ConnectionFromExternalSurfaceProducer> server;
+    listener->on_producer = [&](NonnullOwnPtr<IPC::Transport> transport) {
+        server = Compositor::ConnectionFromExternalSurfaceProducer::construct(move(transport), state, 1);
+    };
+    auto* bridge = lbes_connect(path.characters());
+    VERIFY(bridge);
+    pump(loop, [&] { return server; });
+    VERIFY(server);
+
+    // A memfd made without MFD_ALLOW_SEALING cannot be sealed against shrinking, which the Compositor's IPC decoder
+    // requires: sent, it would end the connection.
+    int unsealable = memfd_create("unsealable", MFD_CLOEXEC);
+    int sealable = memfd_create("sealable", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+    VERIFY(unsealable >= 0 && sealable >= 0);
+    VERIFY(ftruncate(unsealable, 64) == 0 && ftruncate(sealable, 64) == 0);
+    EXPECT_EQ(lbes_add_shm_buffer(bridge, 1, 1, unsealable, 64, 4, 4, 16), -1);
+    EXPECT_EQ(lbes_add_shm_buffer(bridge, 1, 2, sealable, 64, 4, 4, 16), 0);
+    pump(loop, [] { return false; });
+    EXPECT(server->is_open());
+    close(unsealable);
+    close(sealable);
+    lbes_disconnect(bridge);
 }
