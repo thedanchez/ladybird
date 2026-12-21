@@ -153,6 +153,9 @@ pub enum CallFeedbackForwarding {
     Bound,
     /// A builtin written in JavaScript that calls its first argument back, like Array.prototype.forEach.
     Callback,
+    /// Reflect.construct with an array-like argument list, constructing an ECMAScript function with itself as the new
+    /// target.
+    Construct,
 }
 
 impl Default for CallFeedback {
@@ -203,6 +206,20 @@ pub mod keyed_feedback_bits {
     /// GetLength receivers with the array's magical length property.
     pub const MAGICAL_LENGTH: u32 = 1 << 24;
     pub const DIRECT_INDEXED_GETTER: u32 = 1 << 25;
+
+    // The kinds of iterators that GetIterator got, in the keyed feedback slot it shares with the IteratorStep and
+    // IteratorNextUnpack instructions that step them, and arrays it iterates in fast array mode without an iterator.
+    pub const ARRAY_ITERATOR: u32 = 1 << 26;
+    pub const MAP_ITERATOR: u32 = 1 << 27;
+    pub const SET_ITERATOR: u32 = 1 << 28;
+    pub const STRING_ITERATOR: u32 = 1 << 29;
+    pub const OTHER_ITERATOR: u32 = 1 << 30;
+    pub const FAST_ARRAY_MODE: u32 = 1 << 31;
+    pub const ITERATOR_KINDS_MASK: u32 =
+        ARRAY_ITERATOR | MAP_ITERATOR | SET_ITERATOR | STRING_ITERATOR | OTHER_ITERATOR | FAST_ARRAY_MODE;
+    /// GetIterator got an iterator that was the iterable itself, like an array iterator that a for-of loop iterates.
+    /// GetIterator records no keys, so this shares its bit with INT32_INDEX.
+    pub const ITERATED_ITERATOR: u32 = 1 << 0;
 
     pub const fn typed_array_bit(kind: u8) -> u32 {
         1 << (TYPED_ARRAY_SHIFT + kind as u32)

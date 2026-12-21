@@ -63,16 +63,26 @@ void Bookmarks::tab_settings_changed()
     update_show_bookmarks_bar_actions();
 }
 
+#if defined(AK_OS_MACOS)
+static constexpr auto manage_bookmarks_shortcut = Qt::CTRL | Qt::ALT | Qt::Key_B;
+#else
+static constexpr auto manage_bookmarks_shortcut = Qt::CTRL | Qt::SHIFT | Qt::Key_O;
+#endif
+static constexpr auto toggle_bookmark_shortcut = Qt::CTRL | Qt::Key_D;
+static constexpr auto bookmark_all_tabs_shortcut = Qt::CTRL | Qt::SHIFT | Qt::Key_D;
+static constexpr auto toggle_bookmark_bar_shortcut = Qt::CTRL | Qt::SHIFT | Qt::Key_B;
+
+QList<QKeySequence> Bookmarks::shortcuts()
+{
+    return { manage_bookmarks_shortcut, toggle_bookmark_shortcut, bookmark_all_tabs_shortcut, toggle_bookmark_bar_shortcut };
+}
+
 void Bookmarks::create_actions()
 {
     m_manage_bookmarks_action = create_action(m_action_owner, "Manage Bookmarks"sv, []() {
         Application::the().activate_or_open_tab_with_url(URL::about_bookmarks());
     });
-#if defined(AK_OS_MACOS)
-    m_manage_bookmarks_action->setShortcut(QKeySequence(Qt::CTRL | Qt::ALT | Qt::Key_B));
-#else
-    m_manage_bookmarks_action->setShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_O));
-#endif
+    m_manage_bookmarks_action->setShortcut(manage_bookmarks_shortcut);
 
     auto* show_bookmarks_bar_group = new QActionGroup(&m_action_owner);
 
@@ -96,7 +106,7 @@ void Bookmarks::create_actions()
     m_toggle_bookmark_action = create_action(m_action_owner, "Toggle Bookmark"sv, []() {
         Application::the().show_bookmark_popover();
     });
-    m_toggle_bookmark_action->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_D));
+    m_toggle_bookmark_action->setShortcut(toggle_bookmark_shortcut);
     update_toggle_bookmark_action();
 
     m_bookmark_all_tabs_action = create_action(m_action_owner, "Bookmark All Tabs…"sv, [this]() {
@@ -113,7 +123,7 @@ void Bookmarks::create_actions()
                 add_bookmark(move(bookmark), folder_id);
         });
     });
-    m_bookmark_all_tabs_action->setShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_D));
+    m_bookmark_all_tabs_action->setShortcut(bookmark_all_tabs_shortcut);
 
     m_toggle_bookmark_bar_action = create_action(m_action_owner, "Show Bookmarks Bar"sv, [this]() {
         if (Application::settings().appearance().show_bookmarks_bar == WebView::ShowBookmarksBar::Always)
@@ -121,7 +131,7 @@ void Bookmarks::create_actions()
         else
             m_show_bookmarks_bar_always_action->trigger();
     });
-    m_toggle_bookmark_bar_action->setShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_B));
+    m_toggle_bookmark_bar_action->setShortcut(toggle_bookmark_bar_shortcut);
 
     m_bookmarks_separator = new QAction(&m_action_owner);
     m_bookmarks_separator->setSeparator(true);
@@ -306,6 +316,21 @@ QMenu& Bookmarks::create_context_menu(QWidget& parent, ContextMenuType type, Str
     return *menu;
 }
 
+QMenu& Bookmarks::create_context_menu_for_items(QWidget& parent, ReadonlySpan<String> ids, Function<void()> on_move, Function<void()> on_delete)
+{
+    auto* menu = new QMenu(&parent);
+    menu->setTitle("Bookmark Selection Context Menu");
+
+    if (auto urls = urls_to_open(ids); !urls.is_empty()) {
+        add_menu_action(*menu, MUST(String::formatted("Open All in Tabs ({})", urls.size())), [this, ids = Vector<String> { ids }]() { open_urls_in_new_tabs(urls_to_open(ids)); });
+        menu->addSeparator();
+    }
+
+    add_menu_action(*menu, "Move to Folder…"sv, move(on_move));
+    add_menu_action(*menu, "Delete"sv, move(on_delete));
+    return *menu;
+}
+
 static String bookmark_menu_title(String const& title)
 {
     // Qt treats text after a tab in a menu label as a keyboard shortcut.
@@ -483,22 +508,40 @@ void Bookmarks::open_url_in_new_window(String const& bookmark_id, WebView::IsPri
         Application::the().open_url_in_new_window(bookmark->bookmark().url, is_private);
 }
 
-void Bookmarks::open_folder_in_new_tabs(String const& folder_id) const
+// A folder stands for the bookmarks right inside of it, but not for those in its own folders.
+Vector<URL::URL> Bookmarks::urls_to_open(ReadonlySpan<String> ids) const
 {
-    auto folder = m_store.find_item_by_id(folder_id);
-    if (!folder.has_value() || !folder->is_folder())
-        return;
-
     Vector<URL::URL> urls;
 
-    for (auto const& child : folder->folder().children) {
-        child.data.visit(
-            [&](BookmarkItem::Bookmark const& bookmark) {
-                urls.append(bookmark.url);
-            },
-            [&](BookmarkItem::Folder const&) { });
+    // A bookmark can be given along with the folder that it is in.
+    HashTable<BookmarkItem const*> seen_items;
+    auto append_if_bookmark = [&](BookmarkItem const& item) {
+        if (item.is_bookmark() && seen_items.set(&item) == HashSetResult::InsertedNewEntry)
+            urls.append(item.bookmark().url);
+    };
+
+    for (auto const& id : ids) {
+        auto item = m_store.find_item_by_id(id);
+        if (!item.has_value())
+            continue;
+
+        append_if_bookmark(*item);
+        if (item->is_folder()) {
+            for (auto const& child : item->folder().children)
+                append_if_bookmark(child);
+        }
     }
 
+    return urls;
+}
+
+void Bookmarks::open_folder_in_new_tabs(String const& folder_id) const
+{
+    open_urls_in_new_tabs(urls_to_open({ &folder_id, 1 }));
+}
+
+void Bookmarks::open_urls_in_new_tabs(ReadonlySpan<URL::URL> urls) const
+{
     // NB: URLs that another application handles go through the view, which knows how to ask about that.
     Vector<URL::URL> internal_urls;
     auto* tab = Application::the().active_tab();

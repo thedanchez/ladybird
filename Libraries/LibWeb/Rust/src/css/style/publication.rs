@@ -581,7 +581,8 @@ impl RetainedState {
         if pseudo_kind == Some(pseudo_kind::FIRST_LETTER) {
             return node;
         }
-        self.backed_host_pseudo_element(node).map_or(node, |(_, host)| host)
+        self.backed_host_pseudo_element(node, self.projection.host_facts(node))
+            .map_or(node, |(_, host)| host)
     }
 
     /// Where `node` stands among its element siblings, as the tree-counting functions count: an
@@ -687,10 +688,6 @@ impl RetainedState {
     /// The record the host holds for the live record `style_record`.
     pub(crate) fn host_record(&self, style_record: u64) -> Option<&std::sync::Arc<super::pipeline::Record>> {
         self.computed_group_sets.host_record(style_record)
-    }
-
-    pub(crate) fn take_released_animation_overlay_records(&mut self) -> computed::ReleasedAnimationOverlayRecords {
-        self.computed_group_sets.take_released_animation_overlay_records()
     }
 
     pub(crate) fn pin_style_record(&mut self, style_record: u64) {

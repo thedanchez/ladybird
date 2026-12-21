@@ -6,12 +6,9 @@
 
 #pragma once
 
-#include <AK/AtomicRefCounted.h>
 #include <AK/HashMap.h>
 #include <AK/HashTable.h>
-#include <AK/Mutex.h>
 #include <AK/Utf16String.h>
-#include <LibAudio/Forward.h>
 #include <LibMedia/Forward.h>
 #include <LibWeb/Bindings/Forward.h>
 #include <LibWeb/Bindings/MediaStreamTrack.h>
@@ -22,6 +19,7 @@
 #include <LibWeb/Forward.h>
 #include <LibWeb/MediaCapture/MediaStreamTrack.h>
 #include <LibWeb/MediaClient/AudioDecoder.h>
+#include <LibWeb/MediaClient/RemoteAudioEncoder.h>
 #include <LibWeb/MediaClient/StreamFormatTracker.h>
 #include <LibWeb/WebIDL/Promise.h>
 #include <LibWeb/WebRTC/EncodedFrame.h>
@@ -41,16 +39,27 @@ class RTCRtpTransceiver;
 class RTCSctpTransport;
 class RTCSessionDescription;
 
-using Bindings::RTCAnswerOptions;
 using Bindings::RTCConfiguration;
-using Bindings::RTCDataChannelInit;
 using Bindings::RTCIceCandidateInit;
 using Bindings::RTCIceServer;
 using Bindings::RTCLocalSessionDescriptionInit;
 using Bindings::RTCOfferAnswerOptions;
 using Bindings::RTCOfferOptions;
-using Bindings::RTCRtpTransceiverInit;
 using Bindings::RTCSessionDescriptionInit;
+
+struct RTCDataChannelInit {
+    bool ordered { true };
+    Optional<u16> max_packet_life_time;
+    Optional<u16> max_retransmits;
+    Utf16String protocol;
+    bool negotiated { false };
+    Optional<u16> id;
+};
+
+struct RTCRtpTransceiverInit {
+    Bindings::RTCRtpTransceiverDirection direction;
+    GC::RootVector<GC::Ref<MediaCapture::MediaStream>> streams;
+};
 
 class RTCPeerConnection final : public DOM::EventTarget {
     WEB_WRAPPABLE(RTCPeerConnection, DOM::EventTarget);
@@ -79,7 +88,7 @@ public:
     WebIDL::ExceptionOr<void> set_configuration(RTCConfiguration const&);
     void restart_ice();
     bool m_restart_ice { false };
-    GC::Ref<WebIDL::Promise> create_answer(RTCAnswerOptions const&);
+    GC::Ref<WebIDL::Promise> create_answer();
     GC::Ref<WebIDL::Promise> create_an_answer();
     GC::Ref<WebIDL::Promise> set_local_description(RTCLocalSessionDescriptionInit const&);
     GC::Ref<WebIDL::Promise> set_remote_description(RTCSessionDescriptionInit const&);
@@ -99,9 +108,8 @@ public:
     GC::RootVector<GC::Ref<RTCRtpReceiver>> get_receivers() const;
     GC::RootVector<GC::Ref<RTCRtpTransceiver>> get_transceivers() const { return collect_transceivers(); }
 
-    WebIDL::ExceptionOr<GC::Ref<RTCRtpSender>> add_track(GC::Ref<MediaCapture::MediaStreamTrack>, GC::Ref<MediaCapture::MediaStream>);
     WebIDL::ExceptionOr<GC::Ref<RTCRtpSender>> add_track(GC::Ref<MediaCapture::MediaStreamTrack>, GC::RootVector<GC::Ref<MediaCapture::MediaStream>> const&);
-    WebIDL::ExceptionOr<GC::Ref<RTCRtpTransceiver>> add_transceiver(Variant<GC::Ref<MediaCapture::MediaStreamTrack>, Utf16String> const& track_or_kind, RTCRtpTransceiverInit const& = {});
+    WebIDL::ExceptionOr<GC::Ref<RTCRtpTransceiver>> add_transceiver(Variant<GC::Ref<MediaCapture::MediaStreamTrack>, Utf16String> const& track_or_kind, RTCRtpTransceiverInit const&);
     GC::Ptr<RTCSctpTransport> sctp() const { return m_sctp; }
     WebIDL::ExceptionOr<GC::Ref<RTCDataChannel>> create_data_channel(Utf16String const& label, RTCDataChannelInit const&);
 
@@ -149,7 +157,7 @@ private:
     GC::Ref<WebIDL::Promise> chain_operation(GC::Ref<WebIDL::ReactionSteps>);
     GC::Ptr<WebIDL::Promise> m_last_operation;
     GC::Ref<WebIDL::Promise> create_offer_impl(RTCOfferOptions const&);
-    GC::Ref<WebIDL::Promise> create_answer_impl(RTCAnswerOptions const&);
+    GC::Ref<WebIDL::Promise> create_answer_impl();
     GC::Ref<WebIDL::Promise> set_local_description_impl(RTCLocalSessionDescriptionInit const&);
     GC::Ref<WebIDL::Promise> set_remote_description_impl(RTCSessionDescriptionInit const&);
     GC::Ref<WebIDL::Promise> add_ice_candidate_impl(RTCIceCandidateInit const&);
@@ -268,24 +276,13 @@ private:
     void deliver_frames_written_by(RTCRtpScriptTransform&, u64 receiver_id, Function<void(RTCPeerConnection&, u64 receiver_id, EncodedFrame)>);
     void deliver_received_video_frame(u64 receiver_id, EncodedFrame);
 
-    // The track may outlive this connection, so its producer callback owns this state independently.
-    struct OutgoingAudioProducerState : public AtomicRefCounted<OutgoingAudioProducerState> {
-        OwnPtr<Media::FFmpeg::FFmpegAudioConverter> converter;
-        u64 source_frames { 0 };
-        Vector<float> float_accumulator;
-        Atomic<size_t> pending_frames { 0 };
-        // Frames that were dropped before reaching the main thread, whose time still passes on the wire.
-        Atomic<u32> dropped_frames { 0 };
-    };
-    // Main-thread state for encoding and routing the producer's 20 ms PCM frames.
     struct OutgoingAudioPipeline {
         AK_ALLOC_WITH_KMALLOC;
 
-        RefPtr<MediaCapture::AudioFrameSink> sink;
         GC::Ptr<MediaCapture::MediaStreamTrack> track;
-        OwnPtr<Media::FFmpeg::FFmpegAudioEncoder> encoder;
-        u64 generation { 0 };
-        u32 next_rtp_timestamp { 0 };
+        OwnPtr<MediaCapture::AudioTrackSource::Subscription> subscription;
+        OwnPtr<MediaClient::RemoteAudioEncoder> encoder;
+        Optional<u64> timestamp_origin;
         u16 next_sequence_number { 0 };
         Optional<u32> last_sent_rtp_timestamp;
     };
@@ -293,7 +290,7 @@ private:
     HashTable<u64> m_requested_senders;
     HashTable<u64> m_ready_senders;
     void start_outgoing_audio_for_sender(GC::Ref<RTCRtpSender>);
-    void encode_and_route_outgoing_pcm(u64 sender_id, ByteBuffer pcm_s16le);
+    void route_outgoing_audio(u64 sender_id, u64 first_sample_index, ByteBuffer);
     void on_outgoing_encrypted_frame(u64 sender_id, EncodedFrame);
 
     // The codec that each video sender was told to send in, and the payload type it goes out under.
@@ -322,7 +319,6 @@ private:
         // encoder starts once there is a size to send them at.
         bool sends_black { false };
         RefPtr<MediaCapture::VideoTrackEncoder> black_frame_encoder;
-        RefPtr<Core::Timer> black_frame_timer;
     };
     HashMap<u64, OutgoingVideo> m_outgoing_video;
     u64 m_next_outgoing_video_pipeline { 1 };
@@ -333,7 +329,6 @@ private:
     void route_outgoing_video_frame(u64 sender_id, MediaCapture::EncodedVideoFrame const&);
     void send_outgoing_video_frame(u64 sender_id, MediaCapture::EncodedVideoFrame const&);
     void update_black_video_for_sender(u64 sender_id);
-    static void stop_black_video(OutgoingVideo&);
     static void request_key_frame_for_outgoing_video(OutgoingVideo&);
 };
 

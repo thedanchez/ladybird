@@ -231,7 +231,7 @@ void AnimationUpdateContext::publish()
             // An earlier entry already republished this style with the current animation values.
             bool const republished = element.installed_style() != data.style_before_update;
             if (!republished && may_record_baseline && (document.style_stabilization_has_style_reactions() || animated_property_invalidation.requires_base_style_recomputation))
-                style_computer.record_transition_stabilization_baseline(element, data.style_before_update);
+                style_computer.record_transition_stabilization_baseline(target->style_node_id(), element.pseudo_element(), data.style_before_update);
             if (republished)
                 continue;
             auto invalidation = CSS::decode_style_invalidation(animated_property_invalidation.invalidation);
@@ -251,7 +251,7 @@ void AnimationUpdateContext::publish()
 
             auto pseudo_element = element.pseudo_element();
             if (auto* layout_node = pseudo_element.has_value() ? target->pseudo_element_unsafe_layout_node(read, *pseudo_element) : target->unsafe_layout_node(read))
-                layout_node->apply_animated_style(target->style_record_identity(pseudo_element), animated_property_invalidation);
+                layout_node->apply_animated_style(target->installed_style(pseudo_element), animated_property_invalidation);
 
             if (invalidation.needs_relayout())
                 target->set_needs_layout_update(DOM::SetNeedsLayoutReason::KeyframeEffect);

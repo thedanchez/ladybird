@@ -4,30 +4,41 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include "../../LibWebView/PageServer.h"
+#include "BrowserTest.h"
 #include <AK/AnyOf.h>
+#include <AK/TemporaryChange.h>
+#include <Hub/LaunchArguments.h>
+#include <LibCore/Promise.h>
 #include <LibGfx/Bitmap.h>
-#include <LibMain/Main.h>
-#include <LibTest/TestSuite.h>
+#include <LibURL/InternalURLs.h>
 #include <LibURL/Parser.h>
 #include <LibURL/URL.h>
 #include <LibWebView/BrowserProcess.h>
+#include <Tests/LibWebView/PageServer.h>
 #include <UI/Qt/Application.h>
 #include <UI/Qt/BookmarkStore.h>
+#include <UI/Qt/Bookmarks.h>
 #include <UI/Qt/BrowserWindow.h>
+#include <UI/Qt/ChromeStyle.h>
 #include <UI/Qt/ExtensionInstall.h>
 #include <UI/Qt/ExtensionPopover.h>
 #include <UI/Qt/ExtensionSidePanel.h>
 #include <UI/Qt/ExtensionWindow.h>
 #include <UI/Qt/HubConnection.h>
 #include <UI/Qt/JavaScriptDialog.h>
+#include <UI/Qt/LadybirdButton.h>
 #include <UI/Qt/PermissionPromptPopover.h>
 #include <UI/Qt/Popover.h>
 #include <UI/Qt/RemoteDownloads.h>
 #include <UI/Qt/StringUtils.h>
+#include <UI/Qt/VerticalTextCursor.h>
 #include <UI/Qt/WebContentView.h>
 
 #include <QAction>
+#include <QBitmap>
 #include <QCheckBox>
+#include <QCursor>
 #include <QDialogButtonBox>
 #include <QDir>
 #include <QFileInfo>
@@ -36,43 +47,82 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QMenu>
+#include <QMenuBar>
 #include <QMessageBox>
 #include <QMouseEvent>
 #include <QMoveEvent>
 #include <QPointer>
 #include <QPushButton>
+#include <QRegion>
 #include <QResizeEvent>
 #include <QScreen>
 #include <QScrollArea>
 #include <QScrollBar>
-#include <QTemporaryDir>
+#include <QShortcut>
+#include <QStyle>
 #include <QTimer>
 #include <QToolButton>
 #include <QtCore/qtestsupport_core.h>
 
 using namespace Ladybird;
 
-ErrorOr<int> ladybird_main(Main::Arguments arguments)
-{
-    QTemporaryDir directory;
-    VERIFY(directory.isValid());
-    qputenv("XDG_DATA_HOME", directory.path().toUtf8());
-    qputenv("XDG_CACHE_HOME", directory.path().toUtf8());
-    qputenv("QT_QPA_PLATFORM", "offscreen");
-    QCoreApplication::setAttribute(Qt::AA_DontCreateNativeWidgetSiblings);
-
-    auto extension_path = ak_string_from_qstring(QFileInfo(__FILE__).dir().absoluteFilePath("Extensions/slow-popup"));
-    Array argument_strings { arguments.strings[0], "--test-mode"sv, "--load-extension"sv, extension_path.bytes_as_string_view() };
-    Main::Arguments browser_arguments { 1, arguments.argv, argument_strings };
-#if defined(LADYBIRD_BINARY_PATH)
-    auto application = TRY(Application::create(browser_arguments, LADYBIRD_BINARY_PATH));
-#else
-    auto application = TRY(Application::create(browser_arguments));
+#if defined(AK_OS_MACOS)
+void qt_set_sequence_auto_mnemonic(bool);
 #endif
 
-    auto result = Test::TestSuite::the().main(arguments.argv[0], arguments.strings);
-    Test::TestSuite::release();
-    return result != 0;
+ErrorOr<int> ladybird_main(Main::Arguments arguments)
+{
+    auto extension_path = ak_string_from_qstring(QFileInfo(__FILE__).dir().absoluteFilePath("Extensions/slow-popup"));
+    auto commands_path = ak_string_from_qstring(QFileInfo(__FILE__).dir().absoluteFilePath("Extensions/shortcuts"));
+    // The first "--" is the value of an option. Only the second separates the URLs from the options.
+    Array argument_strings {
+        arguments.strings[0],
+        "--test-mode"sv,
+        "--load-extension"sv,
+        extension_path.bytes_as_string_view(),
+        "--load-extension"sv,
+        commands_path.bytes_as_string_view(),
+        "--screenshot-path"sv,
+        "--"sv,
+        "--"sv,
+        "about:blank"sv,
+    };
+    return Test::run_browser_tests(arguments, argument_strings);
+}
+
+TEST_CASE(hub_startup_options_are_not_treated_as_urls_after_double_dash)
+{
+    auto const& urls = Application::browser_options().raw_urls;
+    EXPECT_EQ(urls.size(), 1u);
+    if (!urls.is_empty())
+        EXPECT_EQ(urls.first(), "about:blank"sv);
+}
+
+TEST_CASE(hub_launch_skips_required_option_values)
+{
+    auto launch = Hub::LaunchArguments::inspect(Array { "--profile"sv, "--"sv, "--headless=text"sv, "about:blank"sv });
+    EXPECT(launch.headless);
+    EXPECT_EQ(launch.options_end, 4u);
+
+    launch = Hub::LaunchArguments::inspect(Array { "--headless=text"sv, "--profile"sv, "--"sv, "--ui-pid=123"sv, "--"sv, "--ui-pid=456"sv });
+    EXPECT(launch.headless);
+    EXPECT_EQ(launch.options_end, 4u);
+    EXPECT_EQ(launch.ui_process_id.value_or(0), 123);
+
+    launch = Hub::LaunchArguments::inspect(Array { "--load-extension"sv, "--headless"sv, "-C"sv, "--ui-pid=123"sv, "--"sv, "--headless=text"sv });
+    EXPECT(!launch.headless);
+    EXPECT_EQ(launch.options_end, 4u);
+    EXPECT(!launch.ui_process_id.has_value());
+}
+
+TEST_CASE(only_a_positive_pid_from_the_last_ui_option_starts_a_watcher)
+{
+    auto launch = Hub::LaunchArguments::inspect(Array { "--ui-pid=123"sv, "--ui-info=ff"sv, "--ui-pid"sv, "456"sv });
+    EXPECT_EQ(launch.ui_process_id.value_or(0), 456);
+    for (auto invalid : { "--ui-pid=-1"sv, "--ui-pid=0"sv, "--ui-pid=2147483648"sv, "--ui-pid="sv, "--ui-pid=1foo"sv }) {
+        launch = Hub::LaunchArguments::inspect(Array { "--ui-pid=123"sv, invalid });
+        EXPECT(!launch.ui_process_id.has_value());
+    }
 }
 
 TEST_CASE(second_launch_window_selection)
@@ -234,6 +284,139 @@ TEST_CASE(return_clicks_reload_on_the_crash_screen)
     EXPECT(clicked);
 }
 
+TEST_CASE(extension_shortcuts_yield_to_browser_actions_and_shortcuts)
+{
+    HubConnection::the().async_ui_did_start();
+    VERIFY(QTest::qWaitFor([] { return !HubConnection::the().extension_shortcuts(false).is_empty(); }));
+    auto const& keys = HubConnection::the().extension_shortcuts(false);
+    EXPECT_EQ(keys.size(), 4u);
+    EXPECT(keys.contains_slow("Alt+Shift+P"sv));
+    EXPECT(keys.contains_slow("Alt+Shift+S"sv));
+    EXPECT(keys.contains_slow("Alt+Shift+U"sv));
+    EXPECT(keys.contains_slow("Alt+Shift+Z"sv));
+
+    BrowserWindow window({ URL::about_blank() });
+    auto count = [&](QKeySequence const& key) {
+        int matches = 0;
+        for (auto* shortcut : window.findChildren<QShortcut*>()) {
+            if (shortcut->keys().contains(key))
+                ++matches;
+        }
+        return matches;
+    };
+    QKeySequence first(Qt::ALT | Qt::SHIFT | Qt::Key_P);
+    QKeySequence second(Qt::ALT | Qt::SHIFT | Qt::Key_S);
+    QKeySequence third(Qt::ALT | Qt::SHIFT | Qt::Key_Z);
+    EXPECT_EQ(count(first), 1);
+    EXPECT_EQ(count(second), 1);
+    QAction action(&window);
+    action.setShortcuts({ QKeySequence(Qt::Key_F2), first });
+    window.addAction(&action);
+    QShortcut shortcut(second, &window);
+    window.update_extension_shortcuts();
+    EXPECT_EQ(count(first), 0);
+    EXPECT_EQ(count(second), 1);
+    EXPECT_EQ(count(third), 1);
+}
+
+TEST_CASE(deleting_several_bookmarks_asks_in_the_page)
+{
+    auto& store = Application::bookmark_store();
+    Vector<String> default_bookmarks;
+    for (auto const& item : store.root_items())
+        default_bookmarks.append(item.id);
+    store.remove_items(default_bookmarks);
+    store.add_bookmark(URL::about_blank(), "Blank"_string, {});
+    store.add_folder("Folder"_string);
+
+    auto& window = Application::the().new_window({ URL::about_bookmarks() });
+    VERIFY(QTest::qWaitFor([&] { return QApplication::activeWindow() == &window; }));
+    auto& view = window.view();
+    VERIFY(QTest::qWaitFor([&] { return view.title() == "Bookmarks"_utf16 && !view.is_loading(); }));
+    view.setFocus();
+
+    // Showing the menu runs an event loop of its own, so a timer has to choose from it.
+    bool chose_delete = false;
+    QTimer menu_timer;
+    QObject::connect(&menu_timer, &QTimer::timeout, [&] {
+        auto* menu = qobject_cast<QMenu*>(QApplication::activePopupWidget());
+        if (!menu)
+            return;
+        auto actions = menu->actions();
+        menu->close();
+        if (actions.first()->text() != "Open All in Tabs (1)")
+            return;
+        EXPECT(actions.last()->text() == "Delete");
+        chose_delete = true;
+        actions.last()->trigger();
+    });
+    menu_timer.start(10);
+
+    // The page has nothing to select until it is sent the bookmarks, which can be after it has loaded.
+    for (int attempt = 0; attempt < 10 && !chose_delete; ++attempt) {
+        QKeyEvent select_all(QEvent::KeyPress, Qt::Key_A, Qt::ControlModifier, "a");
+        QApplication::sendEvent(&view, &select_all);
+
+        QPointF first_row { 400, 90 };
+        QMouseEvent press(QEvent::MouseButtonPress, first_row, view.mapToGlobal(first_row), Qt::RightButton, Qt::RightButton, Qt::NoModifier);
+        QApplication::sendEvent(&view, &press);
+        QMouseEvent release(QEvent::MouseButtonRelease, first_row, view.mapToGlobal(first_row), Qt::RightButton, Qt::NoButton, Qt::NoModifier);
+        QApplication::sendEvent(&view, &release);
+        (void)QTest::qWaitFor([&] { return chose_delete; }, 1000);
+    }
+    VERIFY(chose_delete);
+
+    auto* buttons = view.findChild<QDialogButtonBox*>("LadybirdJavaScriptDialogButtons");
+    auto* message = view.findChild<QLabel*>("LadybirdJavaScriptDialogMessage");
+    VERIFY(buttons && message);
+    VERIFY(QTest::qWaitFor([&] { return buttons->isVisible(); }));
+    EXPECT(message->text() == "Delete 2 items? Deleting a folder also deletes everything in it.");
+
+    // With no window manager, the window does not become active again by itself once the menu has closed.
+    window.activateWindow();
+    VERIFY(QTest::qWaitFor([&] { return QApplication::focusWidget() == buttons->button(QDialogButtonBox::Ok); }));
+    press_key_in_focused_widget(Qt::Key_Escape);
+    VERIFY(QTest::qWaitFor([&] { return !buttons->isVisible() && view.hasFocus(); }));
+
+    // The page only learns that the user cancelled after the dialog has closed, but has done so once it asks again.
+    press_key_in_focused_widget(Qt::Key_Delete);
+    VERIFY(QTest::qWaitFor([&] { return buttons->isVisible(); }));
+    EXPECT_EQ(store.root_items().size(), 2u);
+    buttons->button(QDialogButtonBox::Ok)->click();
+    EXPECT(QTest::qWaitFor([&] { return store.root_items().is_empty(); }));
+}
+
+TEST_CASE(menu_for_several_bookmarks_also_opens_the_ones_in_folders)
+{
+    auto& store = Application::bookmark_store();
+    auto folder = store.add_folder("Folder"_string);
+    auto nested_folder = store.add_folder("Nested folder"_string, folder);
+    auto empty_folder = store.add_folder("Empty folder"_string);
+    store.add_bookmark(URL::about_blank(), "In the folder"_string, {}, folder);
+    store.add_bookmark(URL::about_blank(), "In the nested folder"_string, {}, nested_folder);
+    auto bookmark_in_folder = store.find_item_by_id(folder)->folder().children.last().id;
+
+    QWidget parent;
+    auto first_action = [&](std::initializer_list<String> ids) {
+        auto& menu = Application::bookmarks().create_context_menu_for_items(parent, Vector<String> { ids }, [] { }, [] { });
+        return menu.actions().first();
+    };
+    EXPECT(first_action({ folder, empty_folder })->text() == "Open All in Tabs (1)");
+    EXPECT(first_action({ folder, bookmark_in_folder })->text() == "Open All in Tabs (1)");
+    EXPECT(first_action({ empty_folder, nested_folder })->text() == "Open All in Tabs (1)");
+    EXPECT(!first_action({ empty_folder })->text().startsWith("Open"));
+
+    // A bookmark that is deleted while the menu is open does not open anymore.
+    auto& window = Application::the().new_window({ URL::about_blank() });
+    auto* open_all = first_action({ folder, nested_folder });
+    EXPECT(open_all->text() == "Open All in Tabs (2)");
+    store.remove_item(nested_folder);
+    open_all->trigger();
+    EXPECT_EQ(window.tab_count(), 2);
+
+    store.remove_items(Array { folder, empty_folder });
+}
+
 TEST_CASE(middle_click_opens_a_bookmark_in_the_clicked_window)
 {
     Application::settings().set_appearance({ .show_bookmarks_bar = WebView::ShowBookmarksBar::Always });
@@ -377,6 +560,64 @@ static HubWindow* open_popup_window(WebView::WindowRequest const& request)
             return window;
     }
     return nullptr;
+}
+
+class UpdateOfferObserver final : public QObject {
+public:
+    UpdateOfferObserver()
+    {
+        qApp->installEventFilter(this);
+    }
+
+    bool application_active { false };
+    QPointer<QWidget> alerted;
+    QPointer<QWidget> raised;
+
+private:
+    TemporaryChange<Function<bool()>> m_active { Application::the().is_active, [this] { return application_active; } };
+    TemporaryChange<Function<void(QWidget&)>> m_alert { Application::the().alert, [this](QWidget& window) { alerted = &window; } };
+
+    virtual bool eventFilter(QObject* object, QEvent* event) override
+    {
+        auto* widget = qobject_cast<QWidget*>(object);
+        if (event->type() == QEvent::ZOrderChange && widget && widget->isWindow())
+            raised = widget;
+        return false;
+    }
+};
+
+TEST_CASE(background_focus_update_offers)
+{
+    auto& application = Application::the();
+    QPointer window = &application.new_window({});
+    VERIFY(QTest::qWaitFor([&] { return window->isActiveWindow(); }));
+    auto check_offer = [&](auto offer) {
+        UpdateOfferObserver observer;
+        offer();
+        EXPECT(application.update_button_label().has_value());
+        EXPECT(!QApplication::activePopupWidget());
+        EXPECT(!observer.raised);
+        EXPECT(observer.alerted == window);
+        observer.alerted = nullptr;
+        observer.application_active = true;
+        offer();
+        auto* popup = as_if<MessagePopover>(QApplication::activePopupWidget());
+        VERIFY(popup);
+        EXPECT(popup->isVisible());
+        EXPECT(observer.raised == popup);
+        EXPECT(!observer.alerted);
+        popup->close_immediately();
+        VERIFY(QTest::qWaitFor([&] { return window->isActiveWindow(); }));
+    };
+#if defined(LADYBIRD_HAS_UPDATE_CHECK)
+    check_offer([] {
+        HubClientStub& ui = HubConnection::the();
+        ui.app_display_update_check_result(WebView::UpdateCheckResult::Kind::UpdateAvailable, "1.2.3"_string, {}, WebView::InstallMethod::Source, WebView::UpdateCheckTrigger::Automatic);
+    });
+#endif
+    check_offer([&] { application.offer_restart_after_update(WebView::UpdateCheckTrigger::Automatic); });
+    window->close();
+    VERIFY(QTest::qWaitFor([&] { return !window; }));
 }
 
 TEST_CASE(unsigned_extension_install_requires_opt_in_and_confirmation)
@@ -537,6 +778,73 @@ static void send_input_from_user(QWidget& widget, QEvent& event)
     QApplication::instance()->notify(&widget, &event);
 }
 
+TEST_CASE(vertical_text_cursor)
+{
+    auto x11_fallback = draw_vertical_text_cursor(2, true);
+    EXPECT(x11_fallback.pixmap().size() == QSize(48, 48));
+    EXPECT(x11_fallback.hotSpot() == QPoint(24, 24));
+    EXPECT(draw_vertical_text_cursor(2, false).hotSpot() == QPoint(12, 12));
+#if defined(AK_OS_LINUX) && !defined(AK_OS_ANDROID)
+    if (auto native = system_vertical_text_cursor(1, true, 24); native.has_value()) {
+        auto scaled = system_vertical_text_cursor(2, true, 24);
+        VERIFY(scaled.has_value());
+        EXPECT(scaled->pixmap().size() == native->pixmap().size());
+        EXPECT(scaled->hotSpot() == native->hotSpot());
+        EXPECT_EQ(scaled->pixmap().devicePixelRatio(), 2);
+    }
+#endif
+
+    auto& view = Application::the().new_window({ URL::about_blank() }).view();
+    view.load_html("<title>Vertical cursor</title><style>html { cursor: vertical-text }</style>"sv);
+    VERIFY(QTest::qWaitFor([&] { return view.title() == "Vertical cursor"_utf16 && !view.is_loading(); }));
+
+    auto position = view.rect().center();
+    QMouseEvent move(QEvent::MouseMove, position, view.mapToGlobal(position), Qt::NoButton, Qt::NoButton, Qt::NoModifier);
+    send_input_from_user(view, move);
+    if (!QTest::qWaitFor([&] { return view.cursor().shape() == Qt::BitmapCursor; })) {
+        FAIL("Expected a bitmap cursor for vertical text");
+        return;
+    }
+    auto cursor = view.cursor();
+    auto pixmap = cursor.pixmap();
+    EXPECT_EQ(pixmap.devicePixelRatio(), view.devicePixelRatioF());
+#ifdef AK_OS_MACOS
+    Test::check_vertical_text_cursor(cursor);
+#else
+    EXPECT(QRectF(QPointF(), pixmap.deviceIndependentSize()).contains(cursor.hotSpot()));
+#endif
+    auto bounds = QRegion(pixmap.mask()).boundingRect();
+    EXPECT(bounds.width() > bounds.height());
+
+    auto scale = view.device_pixel_ratio() == 1 ? 2 : 1;
+    view.set_device_pixel_ratio(scale);
+    EXPECT_EQ(view.cursor().pixmap().devicePixelRatio(), scale);
+#ifdef AK_OS_MACOS
+    Test::check_vertical_text_cursor(view.cursor());
+#else
+    VERIFY(QTest::qWaitFor([&] { return view.hasFocus(); }));
+    view.on_pointer_lock_change(true, "example.com"_string);
+    view.set_device_pixel_ratio(pixmap.devicePixelRatio());
+    EXPECT_EQ(view.cursor().shape(), Qt::BlankCursor);
+    view.on_pointer_lock_change(false, {});
+    EXPECT_EQ(view.cursor().pixmap().devicePixelRatio(), pixmap.devicePixelRatio());
+
+    view.on_pointer_lock_change(true, "example.com"_string);
+    view.on_cursor_change(Gfx::StandardCursor::Hand);
+    view.set_device_pixel_ratio(scale);
+    view.on_pointer_lock_change(false, {});
+    EXPECT_EQ(view.cursor().shape(), Qt::PointingHandCursor);
+#endif
+
+    for (auto zoom : { Gfx::StandardCursor::ZoomIn, Gfx::StandardCursor::ZoomOut }) {
+        view.on_cursor_change(zoom);
+        EXPECT_EQ(view.cursor().pixmap().devicePixelRatio(), view.device_pixel_ratio());
+        auto new_scale = view.device_pixel_ratio() == 1 ? 2 : 1;
+        view.set_device_pixel_ratio(new_scale);
+        EXPECT_EQ(view.cursor().pixmap().devicePixelRatio(), new_scale);
+    }
+}
+
 static void send_mouse_event(QWidget& widget, QEvent::Type type, Qt::MouseButtons buttons)
 {
     auto position = widget.rect().center();
@@ -548,6 +856,262 @@ static void send_key_event(QWidget& widget, QEvent::Type type, Qt::Key key, Qt::
 {
     QKeyEvent event(type, key, modifiers, text);
     send_input_from_user(widget, event);
+}
+
+TEST_CASE(escape_closes_find_in_page_after_clicking_the_page)
+{
+    Test::PageServer server([](StringView path) {
+        if (path == "/slow"sv)
+            return Test::PageResponse { .hold = true };
+        return Test::PageResponse { .body = R"~~~(
+            <title>Ready</title>
+            one one
+            <img src="/slow">
+            <script>
+                addEventListener("keydown", event => {
+                    if (event.key === "Escape" && document.title === "Ready") {
+                        event.preventDefault();
+                        document.title = "Canceled";
+                    }
+                });
+            </script>
+        )~~~"sv };
+    });
+    auto& window = Application::the().new_window({ server.url("127.0.0.1"sv, "/"sv) });
+    auto& view = window.view();
+    VERIFY(QTest::qWaitFor([&] { return view.title() == "Ready"_utf16 && !server.held_requests_were_cancelled(); }));
+    view.setFocus();
+    VERIFY(view.hasFocus());
+
+    send_key_event(view, QEvent::KeyPress, Qt::Key_F, Qt::ControlModifier, "f");
+    VERIFY(QTest::qWaitFor([&] { return window.findChild<FindInPageWidget*>(); }));
+    auto* bar = window.findChild<FindInPageWidget*>();
+    auto* field = bar->findChild<QLineEdit*>();
+    VERIFY(field && field->hasFocus());
+    press_key_in_focused_widget(Qt::Key_Escape);
+    EXPECT(!bar->isVisible());
+    EXPECT(view.hasFocus());
+
+    send_key_event(view, QEvent::KeyPress, Qt::Key_F, Qt::ControlModifier, "f");
+    VERIFY(QTest::qWaitFor([&] { return field->hasFocus(); }));
+    auto* result = bar->findChild<QLabel*>("LadybirdFindInPageResult");
+    VERIFY(result);
+    send_key_event(*field, QEvent::KeyPress, Qt::Key_O, Qt::NoModifier, "o");
+    VERIFY(QTest::qWaitFor([&] { return result->text() == "1 of 2"; }));
+    press_key_in_focused_widget(Qt::Key_Return);
+    VERIFY(QTest::qWaitFor([&] { return result->text() == "2 of 2"; }));
+    EXPECT(field->hasFocus());
+
+    send_mouse_event(view, QEvent::MouseButtonPress, Qt::LeftButton);
+    send_mouse_event(view, QEvent::MouseButtonRelease, Qt::NoButton);
+    VERIFY(view.hasFocus());
+    VERIFY(view.is_loading());
+    press_key_in_focused_widget(Qt::Key_Escape);
+    EXPECT(QTest::qWaitFor([&] { return view.title() == "Canceled"_utf16; }));
+    EXPECT(bar->isVisible());
+
+    press_key_in_focused_widget(Qt::Key_Escape);
+    EXPECT(QTest::qWaitFor([&] { return !bar->isVisible(); }));
+    EXPECT(view.hasFocus());
+    EXPECT(view.is_loading());
+    press_key_in_focused_widget(Qt::Key_Escape);
+    EXPECT(QTest::qWaitFor([&] { return !view.is_loading(); }));
+}
+
+TEST_CASE(escape_does_not_close_a_find_bar_opened_after_keydown)
+{
+    auto& window = Application::the().new_window({ URL::about_blank() });
+    auto& view = window.view();
+    view.load_html(R"~~~(
+        <title>Ready</title>
+        <script>
+            let escapes = 0;
+            addEventListener("keydown", event => {
+                if (event.key === "Escape") {
+                    const end = performance.now() + 100;
+                    while (performance.now() < end);
+                    ++escapes;
+                }
+            });
+            addEventListener("keyup", event => {
+                if (event.key === "Escape")
+                    document.title = String(escapes);
+            });
+        </script>
+    )~~~"sv);
+    VERIFY(QTest::qWaitFor([&] { return view.title() == "Ready"_utf16 && !view.is_loading(); }));
+    view.setFocus();
+    VERIFY(view.hasFocus());
+
+    auto open_find_bar_and_click_page = [&] {
+        window.show_find_in_page();
+        auto* bar = window.findChild<FindInPageWidget*>();
+        VERIFY(bar && bar->isVisible());
+        send_mouse_event(view, QEvent::MouseButtonPress, Qt::LeftButton);
+        send_mouse_event(view, QEvent::MouseButtonRelease, Qt::NoButton);
+        VERIFY(view.hasFocus());
+        return bar;
+    };
+
+    auto* bar = open_find_bar_and_click_page();
+    press_key_in_focused_widget(Qt::Key_Escape);
+    bar->close_bar();
+    open_find_bar_and_click_page();
+    send_key_event(view, QEvent::KeyRelease, Qt::Key_Escape);
+    VERIFY(QTest::qWaitFor([&] { return view.title() == "1"_utf16; }));
+    EXPECT(bar->isVisible());
+
+    bar->close_bar();
+    press_key_in_focused_widget(Qt::Key_Escape);
+    open_find_bar_and_click_page();
+    send_key_event(view, QEvent::KeyRelease, Qt::Key_Escape);
+    VERIFY(QTest::qWaitFor([&] { return view.title() == "2"_utf16; }));
+    EXPECT(bar->isVisible());
+}
+
+TEST_CASE(alt_mnemonics_in_open_menus)
+{
+#if defined(AK_OS_MACOS)
+    qt_set_sequence_auto_mnemonic(true);
+#endif
+    auto const previous_style = QApplication::style()->name();
+    ChromeStyle::install_application_style();
+    QPointer window = &Application::the().new_window({ URL::about_blank() });
+    window->view().load_html("<title>Ready</title>"sv);
+    VERIFY(QTest::qWaitFor([&] { return window->view().title() == "Ready"_utf16 && !window->view().is_loading(); }));
+    auto* menu = window->ladybird_button().menu();
+    VERIFY(menu);
+    auto* bookmarks = Application::the().bookmarks_menu();
+
+    for (auto modifier : { Qt::NoModifier, Qt::AltModifier }) {
+        QTimer::singleShot(0, menu, [menu, bookmarks, modifier] {
+            VERIFY(QApplication::activePopupWidget() == menu);
+            if (modifier == Qt::AltModifier) {
+                send_key_event(*menu, QEvent::KeyPress, Qt::Key_Alt);
+                EXPECT_EQ(QApplication::activePopupWidget(), menu);
+            }
+            send_key_event(*menu, QEvent::KeyPress, Qt::Key_B, modifier, "b");
+            EXPECT_EQ(QApplication::activePopupWidget(), bookmarks);
+            if (modifier == Qt::NoModifier) {
+                send_key_event(*bookmarks, QEvent::KeyPress, Qt::Key_Alt);
+                EXPECT_EQ(QApplication::activePopupWidget(), bookmarks);
+                send_key_event(*bookmarks, QEvent::KeyRelease, Qt::Key_Alt, Qt::AltModifier);
+
+                auto* new_tab = Application::the().new_tab_action();
+                auto global_position = menu->mapToGlobal(menu->actionGeometry(new_tab).center());
+                QMouseEvent move(QEvent::MouseMove, bookmarks->mapFromGlobal(global_position), global_position, Qt::NoButton, Qt::NoButton, Qt::NoModifier);
+                send_input_from_user(*bookmarks, move);
+                EXPECT_EQ(menu->activeAction(), new_tab);
+                EXPECT_EQ(QApplication::activePopupWidget(), bookmarks);
+                send_key_event(*bookmarks, QEvent::KeyPress, Qt::Key_Alt);
+                EXPECT_EQ(QApplication::activePopupWidget(), bookmarks);
+            }
+            bookmarks->close();
+            menu->close();
+        });
+        send_mouse_event(window->ladybird_button(), QEvent::MouseButtonPress, Qt::LeftButton);
+    }
+
+    auto* bar = window->menuBar();
+#if defined(AK_OS_MACOS)
+    bar->show();
+#endif
+    window->activateWindow();
+    VERIFY(QTest::qWaitFor([&] { return window->isActiveWindow(); }));
+    send_key_event(*window, QEvent::ShortcutOverride, Qt::Key_Alt);
+    send_key_event(*window, QEvent::KeyPress, Qt::Key_Alt);
+    send_key_event(*window, QEvent::KeyRelease, Qt::Key_Alt, Qt::AltModifier);
+    EXPECT(bar->hasFocus());
+
+    auto expect_alt_to_close = [](QMenu& popup) {
+        VERIFY(QApplication::activePopupWidget() == &popup);
+        send_key_event(popup, QEvent::KeyPress, Qt::Key_Alt);
+        EXPECT(!popup.isVisible());
+        popup.close();
+    };
+
+    auto* file = bar->actions().first()->menu();
+    send_key_event(*bar, QEvent::KeyPress, Qt::Key_Down);
+    expect_alt_to_close(*file);
+
+    bar->setActiveAction(bookmarks->menuAction());
+    expect_alt_to_close(*bookmarks);
+
+    QMenu context_menu;
+    context_menu.addAction("Copy");
+    context_menu.popup(window->pos());
+    expect_alt_to_close(context_menu);
+
+    window->close();
+    EXPECT(QTest::qWaitFor([&] { return !window; }));
+    VERIFY(QApplication::setStyle(previous_style));
+#if defined(AK_OS_MACOS)
+    qt_set_sequence_auto_mnemonic(false);
+#endif
+}
+
+TEST_CASE(location_bar_drag_after_double_click_selects_whole_words)
+{
+    auto& window = Application::the().new_window({ URL::Parser::basic_parse("data:text/html,<title>Ready</title>"sv).release_value() });
+    window.resize(1200, 720);
+    VERIFY(QTest::qWaitFor([&] { return QApplication::activeWindow() == &window && window.view().title() == "Ready"_utf16 && !window.view().is_loading(); }));
+    auto& field = window.current_tab()->location_edit();
+    window.view().setFocus();
+    field.set_url(URL::Parser::basic_parse("https://github.com/LadybirdBrowser/ladybird/issues/19210"sv).release_value());
+    send_mouse_event(field, QEvent::MouseButtonPress, Qt::LeftButton);
+    send_mouse_event(field, QEvent::MouseButtonRelease, Qt::NoButton);
+    EXPECT(field.selectedText() == "https://github.com/LadybirdBrowser/ladybird/issues/19210");
+
+    auto mouse = [&](QEvent::Type type, QString const& word, int offset) {
+        auto index = field.text().indexOf(word);
+        VERIFY(index >= 0);
+        QPoint position { 0, field.rect().center().y() };
+        while (position.x() < field.width() && field.cursorPositionAt(position) != index + offset)
+            position.rx()++;
+        VERIFY(position.x() < field.width());
+        auto button = type == QEvent::MouseMove ? Qt::NoButton : Qt::LeftButton;
+        auto buttons = type == QEvent::MouseButtonRelease ? Qt::NoButton : Qt::LeftButton;
+        QMouseEvent event(type, position, field.mapToGlobal(position), button, buttons, Qt::NoModifier);
+        send_input_from_user(field, event);
+    };
+
+    mouse(QEvent::MouseButtonDblClick, "ladybird", 4);
+    EXPECT(field.selectedText() == "ladybird");
+    mouse(QEvent::MouseMove, "/issues", 0);
+    EXPECT(field.selectedText() == "ladybird/");
+    mouse(QEvent::MouseMove, "issues", 2);
+    EXPECT(field.selectedText() == "ladybird/issues");
+    mouse(QEvent::MouseMove, "19210", 2);
+    EXPECT(field.selectedText() == "ladybird/issues/19210");
+    mouse(QEvent::MouseMove, "issues", 4);
+    EXPECT(field.selectedText() == "ladybird/issues");
+    mouse(QEvent::MouseMove, "github", 3);
+    EXPECT(field.selectedText() == "github.com/LadybirdBrowser/ladybird");
+    EXPECT_EQ(field.cursorPosition(), field.selectionStart());
+    mouse(QEvent::MouseMove, "://", 1);
+    EXPECT(field.selectedText() == "://github.com/LadybirdBrowser/ladybird");
+    mouse(QEvent::MouseMove, "ladybird", 2);
+    EXPECT(field.selectedText() == "ladybird");
+    mouse(QEvent::MouseButtonRelease, "ladybird", 2);
+    EXPECT(field.selectedText() == "ladybird");
+
+    mouse(QEvent::MouseButtonPress, "github", 2);
+    mouse(QEvent::MouseMove, "github", 5);
+    mouse(QEvent::MouseButtonRelease, "github", 5);
+    EXPECT(field.selectedText() == "thu");
+
+    field.setText("one two three");
+    mouse(QEvent::MouseButtonDblClick, "two", 1);
+    mouse(QEvent::MouseButtonRelease, "two", 1);
+    EXPECT(field.selectedText() == "two");
+    mouse(QEvent::MouseButtonDblClick, "one", 1);
+    mouse(QEvent::MouseMove, "two", 1);
+    EXPECT(field.selectedText() == "one two");
+
+    mouse(QEvent::MouseButtonPress, "three", 1);
+    mouse(QEvent::MouseMove, "three", 4);
+    mouse(QEvent::MouseButtonRelease, "three", 4);
+    EXPECT(field.selectedText() == "hre");
 }
 
 TEST_CASE(extension_popup_that_is_not_shown_yet_closes_once_the_user_goes_on)
@@ -670,6 +1234,49 @@ TEST_CASE(an_extension_window_moved_before_it_has_its_view_opens)
     EXPECT(QTest::qWaitFor([&] { return !window; }));
 }
 
+TEST_CASE(background_focus_user_initiated_update_offers)
+{
+    auto& application = Application::the();
+    auto& browser = application.new_window({ URL::about_blank() });
+    VERIFY(QTest::qWaitFor([&] { return browser.isActiveWindow(); }));
+    UpdateOfferObserver observer;
+    auto simulate_restart = [&] {
+        for (auto* action : application.debug_menu()->actions()) {
+            if (action->text() == "Simulate Restart After Update")
+                action->trigger();
+        }
+    };
+    auto check_offer = [&](auto offer) {
+        observer.alerted = nullptr;
+        offer();
+        auto* popup = as_if<MessagePopover>(QApplication::activePopupWidget());
+        EXPECT(popup && popup->isVisible());
+        EXPECT(!observer.alerted);
+        if (popup) {
+            EXPECT_EQ(popup->parentWidget()->window(), &browser);
+            popup->close_immediately();
+        }
+    };
+    auto user_request = [&] { application.offer_restart_after_update(WebView::UpdateCheckTrigger::UserInitiated); };
+#if defined(LADYBIRD_HAS_UPDATE_CHECK)
+    check_offer([] {
+        HubClientStub& ui = HubConnection::the();
+        ui.app_display_update_check_result(WebView::UpdateCheckResult::Kind::UpdateAvailable, "1.2.3"_string, {}, WebView::InstallMethod::Source, WebView::UpdateCheckTrigger::UserInitiated);
+    });
+#endif
+    check_offer(user_request);
+    check_offer(simulate_restart);
+
+    observer.application_active = true;
+    auto extension = open_extension_window();
+    VERIFY(extension);
+    VERIFY(QTest::qWaitFor([&] { return extension->isActiveWindow(); }));
+    check_offer(user_request);
+    check_offer(simulate_restart);
+    extension->close();
+    browser.close();
+}
+
 TEST_CASE(only_the_popup_of_an_extension_page_opens_without_a_browser_window)
 {
     auto window = open_extension_window();
@@ -778,13 +1385,23 @@ TEST_CASE(extension_window_tells_what_its_page_uses)
             texts.append(label->text());
         return texts;
     };
-    auto set_in_use = [&](bool microphone, bool camera) {
+    auto set_in_use = [&](bool microphone, bool camera, Vector<ScreenCapture::SourceDescription> shared_display_sources = {}) {
+        auto sharing_display = !shared_display_sources.is_empty();
         auto state = HubConnection::the().view_description(window->view().view_id());
-        state.uses_microphone_indicator_visible = microphone;
-        state.uses_camera_indicator_visible = camera;
+        state.visible_tab_indicators.remove_all_matching([](auto indicator) {
+            return indicator == WebView::TabIndicator::UsingMicrophone || indicator == WebView::TabIndicator::UsingCamera || indicator == WebView::TabIndicator::SharingDisplay;
+        });
+        if (microphone)
+            state.visible_tab_indicators.append(WebView::TabIndicator::UsingMicrophone);
+        if (camera)
+            state.visible_tab_indicators.append(WebView::TabIndicator::UsingCamera);
+        if (sharing_display)
+            state.visible_tab_indicators.append(WebView::TabIndicator::SharingDisplay);
+        state.shared_display_sources = move(shared_display_sources);
         window->view().set_state(move(state));
         window->view().on_tab_indicator_change(WebView::TabIndicator::UsingMicrophone, microphone);
         window->view().on_tab_indicator_change(WebView::TabIndicator::UsingCamera, camera);
+        window->view().on_tab_indicator_change(WebView::TabIndicator::SharingDisplay, sharing_display);
     };
     EXPECT(shown_texts().isEmpty());
 
@@ -800,6 +1417,14 @@ TEST_CASE(extension_window_tells_what_its_page_uses)
         auto needed = in_use_label.fontMetrics().boundingRect(QRect { 0, 0, in_use_label.width(), 1000 }, Qt::TextWordWrap, in_use_label.text());
         return window->width() < 200 && in_use_label.height() >= needed.height();
     }));
+
+    // It says what kind of display the page shares, and a monitor shows the windows on it too.
+    ScreenCapture::SourceDescription window_source { .kind = ScreenCapture::SurfaceKind::Window, .label = "Inbox"_string };
+    ScreenCapture::SourceDescription monitor_source { .kind = ScreenCapture::SurfaceKind::Monitor, .label = "Entire screen"_string };
+    set_in_use(false, true, { window_source });
+    EXPECT_EQ(shown_texts(), QStringList { QStringLiteral("Using your camera \u00B7 Sharing a window") });
+    set_in_use(false, false, { window_source, monitor_source });
+    EXPECT_EQ(shown_texts(), QStringList { "Sharing your screen" });
 
     set_in_use(false, false);
     EXPECT(shown_texts().isEmpty());
@@ -1117,6 +1742,40 @@ TEST_CASE(close_action_closes_the_active_extension_window)
     EXPECT_EQ(browser_window.tab_count(), 1);
 }
 
+TEST_CASE(extension_shortcut_toggles_the_sidebar_through_the_hub)
+{
+    auto& window = Application::the().new_window({ URL::about_blank() });
+    auto& hub = HubConnection::the();
+    hub.async_ui_did_start();
+    auto shortcut = "Alt+Shift+U"_string;
+    VERIFY(QTest::qWaitFor([&] { return hub.extension_shortcuts(false).contains_slow(shortcut); }));
+
+    window.activate_extension_command(shortcut);
+    VERIFY(QTest::qWaitFor([&] { return window.tab_widget().extension_side_panel() != nullptr; }));
+    EXPECT_EQ(window.tab_widget().extension_side_panel()->extension_id(), slow_popup_extension_id);
+    window.activate_extension_command(shortcut);
+    EXPECT(QTest::qWaitFor([&] { return window.tab_widget().extension_side_panel() == nullptr; }));
+}
+
+TEST_CASE(hub_closes_an_extension_sidebar_when_its_view_is_destroyed)
+{
+    auto& window = Application::the().new_window({ URL::about_blank() });
+    auto& hub = HubConnection::the();
+    auto tab_id = window.view().view_id();
+    hub.async_ui_did_start();
+    hub.async_extension_action_clicked(tab_id, MUST(String::from_utf8(slow_popup_extension_id)), true);
+    VERIFY(QTest::qWaitFor([&] { return window.tab_widget().extension_side_panel() != nullptr; }));
+    auto& panel = *window.tab_widget().extension_side_panel();
+    EXPECT_EQ(panel.extension_id(), slow_popup_extension_id);
+    auto panel_id = panel.view().view_id();
+    EXPECT_NE(panel_id, tab_id);
+
+    hub.async_destroy_view(panel_id);
+    EXPECT(QTest::qWaitFor([&] { return !window.extension_side_panel(panel_id); }));
+    EXPECT(!hub.view_session_history_snapshot(panel_id).has_value());
+    EXPECT(hub.view_session_history_snapshot(tab_id).has_value());
+}
+
 TEST_CASE(extension_side_panels_follow_the_window_geometry_even_when_hidden)
 {
     auto& window = Application::the().new_window({ URL::about_blank() });
@@ -1254,4 +1913,198 @@ TEST_CASE(extension_side_panel_header_uses_the_selected_tabs_sidebar_action)
     EXPECT(title->text() == "Updated");
     window.close_extension_side_panel(panel);
     set_extension_actions({}, false);
+}
+
+TEST_CASE(hub_applies_commands_before_answering_queries_for_the_same_view)
+{
+    BrowserWindow window({ URL::about_blank() });
+    auto& hub = HubConnection::the();
+    auto id = window.view().view_id();
+    VERIFY(id != 0);
+
+    hub.async_view_set_viewport(id, { 960, 720 }, 1.5);
+    auto page = hub.view_page_description(id);
+    EXPECT_EQ(page.device_pixel_ratio(), 1.5);
+    EXPECT_EQ(page.viewport_size(), Gfx::IntSize(640, 480));
+
+    auto initial_zoom = hub.view_description(id).zoom_level;
+    hub.async_view_zoom_in(id);
+    EXPECT(hub.view_description(id).zoom_level > initial_zoom);
+    hub.async_view_reset_zoom(id);
+    EXPECT_EQ(hub.view_description(id).zoom_level, initial_zoom);
+}
+
+TEST_CASE(hub_answers_history_queries_relative_to_the_current_step)
+{
+    Test::PageServer server { [](StringView path) {
+        if (path == "/history"sv)
+            return Test::PageResponse { .body = "<script>history.pushState(null, '', '#second')</script>"sv };
+        return Test::PageResponse {};
+    } };
+    BrowserWindow window({ URL::about_blank() });
+    window.view().load(server.url("127.0.0.1"sv, "/history"sv));
+    auto& hub = HubConnection::the();
+    auto id = window.view().view_id();
+    EXPECT(QTest::qWaitFor([&] { return window.view().url().fragment() == "second"sv && window.view().can_navigate_back(); }));
+
+    auto current = hub.view_history_step_at_delta(id, 0);
+    auto previous = hub.view_history_step_at_delta(id, -1);
+    EXPECT(current.has_value());
+    EXPECT(previous.has_value());
+    EXPECT_NE(current, previous);
+    EXPECT(!hub.view_history_step_at_delta(id, 1).has_value());
+    EXPECT(!hub.view_history_step_at_delta(id, NumericLimits<i32>::min()).has_value());
+    EXPECT(!hub.view_history_step_at_delta(id, NumericLimits<i32>::max()).has_value());
+    EXPECT(!hub.view_keep_state_for_discarding(id).has_value());
+
+    hub.async_view_traverse_the_history_by_delta(id, -1);
+    EXPECT(QTest::qWaitFor([&] { return window.view().can_navigate_forward(); }));
+    EXPECT_EQ(hub.view_history_step_at_delta(id, 0), previous);
+    EXPECT_EQ(hub.view_history_step_at_delta(id, 1), current);
+    EXPECT(hub.view_session_history_traversal_items(id, 0).is_empty());
+}
+
+TEST_CASE(hub_stops_routing_when_the_browsing_context_closes)
+{
+    struct InputData final : Web::BrowserInputData {
+        explicit InputData(u32& release_count)
+            : m_release_count(release_count)
+        {
+        }
+        virtual ~InputData() override { ++m_release_count; }
+
+        u32& m_release_count;
+    };
+
+    u32 released_inputs = 0;
+    bool closed = false;
+    BrowserWindow window({ URL::about_blank() });
+    auto& hub = HubConnection::the();
+    auto id = window.view().view_id();
+    EXPECT(hub.view_session_history_snapshot(id).has_value());
+
+    // NB: Hold the UI view open to test messages that race the UI's destroy_view.
+    window.view().on_close = [&] { closed = true; };
+    hub.async_view_request_close(id);
+    EXPECT(QTest::qWaitFor([&] { return closed; }));
+
+    EXPECT(!hub.view_session_history_snapshot(id).has_value());
+    EXPECT(!hub.view_history_step_at_delta(id, 0).has_value());
+
+    // The Hub must release the UI's input data even when it can't deliver the event.
+    window.view().enqueue_input_event(Web::KeyEvent {
+        .type = Web::KeyEvent::Type::KeyDown,
+        .browser_data = make<InputData>(released_inputs),
+    });
+    window.view().enqueue_input_event(Web::MouseEvent {
+        .type = Web::MouseEvent::Type::MouseMove,
+        .position = {},
+        .screen_position = {},
+        .browser_data = make<InputData>(released_inputs),
+    });
+    window.view().enqueue_input_event(Web::DragEvent {
+        .type = Web::DragEvent::Type::DragStart,
+        .position = {},
+        .screen_position = {},
+        .files = {},
+        .browser_data = make<InputData>(released_inputs),
+    });
+    EXPECT_EQ(released_inputs, 0u);
+
+    // The preflight reply follows the releases on the same connection.
+    auto answer = Core::Promise<bool>::construct();
+    window.view().request_close_preflight([answer](bool may_close) { answer->resolve(may_close); });
+    EXPECT(QTest::qWaitFor([&] { return answer->is_resolved(); }));
+    if (answer->is_resolved())
+        EXPECT(MUST(answer->await()));
+    EXPECT_EQ(released_inputs, 3u);
+}
+
+TEST_CASE(hub_ignores_late_commands_and_answers_queries_for_a_closed_view)
+{
+    auto& hub = HubConnection::the();
+    u64 id;
+    {
+        BrowserWindow window({ URL::about_blank() });
+        id = window.view().view_id();
+        VERIFY(id != 0);
+        EXPECT(hub.view_session_history_snapshot(id).has_value());
+    }
+
+    hub.async_view_set_viewport(id, { 800, 600 }, 1.0);
+    hub.async_view_zoom_in(id);
+    hub.async_destroy_view(id);
+    hub.async_pip_did_resize(id, { 320, 240 });
+    hub.async_pip_did_close(id, false);
+    hub.async_view_set_page_host(id, {});
+    auto state = hub.view_description(id);
+    EXPECT_EQ(state.url, URL::about_blank());
+    EXPECT_EQ(state.displayed_url, URL::about_blank());
+    EXPECT_EQ(state.zoom_level, 1.0);
+    auto page = hub.view_page_description(id);
+    EXPECT_EQ(page.url(), URL::about_blank());
+    EXPECT(page.viewport_size().is_empty());
+    EXPECT(hub.extension_button_menu_items(id, "missing"_string).is_empty());
+    EXPECT(!hub.view_session_history_snapshot(id).has_value());
+    EXPECT(!hub.view_needs_beforeunload_check(id));
+    EXPECT(!hub.view_history_step_at_delta(id, 0).has_value());
+    EXPECT(!hub.view_keep_state_for_discarding(id).has_value());
+}
+
+TEST_CASE(hub_rejects_unknown_suggestion_engines_and_unrelated_report_destinations)
+{
+    auto& hub = HubConnection::the();
+    size_t errors = 0;
+    auto expect_error = [&] {
+        return [&](HubConnection::RequestResponse response) {
+            EXPECT(response.had_network_error);
+            EXPECT(!response.response_code.has_value());
+            EXPECT(response.headers.is_empty());
+            EXPECT(response.body.is_empty());
+            ++errors;
+        };
+    };
+    auto suggestions_id = hub.fetch_search_suggestions("Unknown search engine"_string, "test"_string, WebView::IsPrivate::Yes, expect_error());
+    auto report_id = hub.post_report(URL::about_blank(), {}, {}, expect_error());
+    EXPECT(QTest::qWaitFor([&] { return errors == 2; }));
+    hub.stop_request(suggestions_id);
+    hub.stop_request(report_id);
+}
+
+TEST_CASE(hub_forwards_only_the_suggestions_content_type_and_cancels_stopped_requests)
+{
+    bool holding_request = false;
+    Test::PageServer server { [&](StringView path) {
+        if (path == "/suggest?q=hold"sv) {
+            holding_request = true;
+            return Test::PageResponse { .hold = true };
+        }
+        EXPECT_EQ(path, "/suggest?q=a%20b"sv);
+        return Test::PageResponse { .content_type = "application/json"sv, .headers = "Retry-After: 30\r\n"sv, .body = "[]"sv };
+    } };
+    auto url = MUST(String::formatted("{}?q=%s", server.url("127.0.0.1"sv, "/suggest"sv)));
+    WebView::SearchEngine engine { "Local suggestions"_string, url, url };
+    Application::settings().add_custom_search_engine(engine);
+
+    auto& hub = HubConnection::the();
+    auto held_id = hub.fetch_search_suggestions(engine.name, "hold"_string, WebView::IsPrivate::No, [](auto) { FAIL("Cancelled request received a response"); });
+    EXPECT(QTest::qWaitFor([&] { return holding_request; }));
+    hub.stop_request(held_id);
+    EXPECT(QTest::qWaitFor([&] { return server.held_requests_were_cancelled(); }));
+
+    bool received = false;
+    auto id = hub.fetch_search_suggestions(engine.name, "a b"_string, WebView::IsPrivate::No, [&](auto response) {
+        EXPECT(!response.had_network_error);
+        EXPECT_EQ(response.response_code, 200u);
+        EXPECT_EQ(response.headers.size(), 1u);
+        if (!response.headers.is_empty()) {
+            EXPECT_EQ(response.headers.first().name, "Content-Type"sv);
+            EXPECT_EQ(response.headers.first().value, "application/json"sv);
+        }
+        EXPECT_EQ(response.body, "[]"sv);
+        received = true;
+    });
+    EXPECT(QTest::qWaitFor([&] { return received; }));
+    hub.stop_request(id);
+    Application::settings().remove_custom_search_engine(engine);
 }

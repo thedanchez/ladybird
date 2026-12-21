@@ -59,6 +59,14 @@ pub struct RealmStorage {
     /// Whether ToPrimitive of a String object that inherits from %String.prototype% gives its [[StringData]] (see
     /// `runtime::realm_watchpoints`).
     pub(crate) string_objects_convert_to_their_string_data: WatchedCondition,
+    /// Whether strings are iterated with the builtin String iterators (see `runtime::realm_watchpoints`).
+    pub(crate) string_iteration: WatchedCondition,
+    /// Whether Maps and Map iterators are iterated with the builtin Map iterators (see `runtime::realm_watchpoints`).
+    pub(crate) map_iteration: WatchedCondition,
+    /// Whether Sets and Set iterators are iterated with the builtin Set iterators (see `runtime::realm_watchpoints`).
+    pub(crate) set_iteration: WatchedCondition,
+    /// Whether array iterators are iterated as themselves (see `runtime::realm_watchpoints`).
+    pub(crate) array_iterator_iteration: WatchedCondition,
     /// The stack strings that the stack getter built for objects of the realm whose error data the objects of several
     /// realms share, keyed weakly by the object. The stack getter creates the map on the first such read (see
     /// `ErrorData::cached_string()`).
@@ -85,6 +93,10 @@ unsafe impl Trace for Realm {
             .array_prototypes_without_is_concat_spreadable
             .trace(visitor);
         self.storage.string_objects_convert_to_their_string_data.trace(visitor);
+        self.storage.string_iteration.trace(visitor);
+        self.storage.map_iteration.trace(visitor);
+        self.storage.set_iteration.trace(visitor);
+        self.storage.array_iterator_iteration.trace(visitor);
         self.storage.default_array_prototype_chain.trace(visitor);
         self.storage
             .stack_strings_of_objects_with_shared_error_data

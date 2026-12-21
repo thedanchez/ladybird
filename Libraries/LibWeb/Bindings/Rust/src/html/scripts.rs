@@ -218,7 +218,7 @@ unsafe fn realm_from_abi(realm: *mut c_void) -> Option<Gc<Realm>> {
     NonNull::new(realm).map(|realm| unsafe { Gc::from_non_null(realm.cast()) })
 }
 
-fn about_blank() -> Url {
+pub(crate) fn about_blank() -> Url {
     basic_parse("about:blank", BasicParseOptions::new()).expect("about:blank is a valid URL")
 }
 
@@ -436,6 +436,18 @@ pub(crate) fn create_a_classic_script(
         host_defined_slot(new_script.script.non_null()),
         source_line_number,
     );
+
+    if result.is_err() && Utf16View::of_string(&new_script.filename).starts_with(Utf16View::Ascii(b"moz-extension://"))
+    {
+        let source_code = SourceCode::create(new_script.filename.clone(), source);
+        register_javascript_source(
+            new_script.script.non_null(),
+            &source_code,
+            false,
+            is_inline_source,
+            source_line_number,
+        );
+    }
 
     // NB: This runs steps 11 to 13.
     set_classic_script_record(vm, new_script, result, is_inline_source, source_line_number)

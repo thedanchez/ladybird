@@ -34,6 +34,7 @@
 #include <LibWebCommon/UIEvents/PhysicalKey.h>
 #include <LibWebView/Application.h>
 #include <LibWebView/CrashReport.h>
+#include <LibWebView/ExtensionActions.h>
 #include <LibWebView/Utilities.h>
 #include <LibWebView/WebCompatReport.h>
 #include <LibWebView/WebContentClient.h>
@@ -41,6 +42,7 @@
 #include <UI/Qt/ChromeStyle.h>
 #include <UI/Qt/ContextMenus.h>
 #include <UI/Qt/CrashReportReviewWidget.h>
+#include <UI/Qt/FindInPageWidget.h>
 #include <UI/Qt/Icon.h>
 #include <UI/Qt/ReportReview.h>
 #include <UI/Qt/ScreenshotViewer.h>
@@ -57,6 +59,7 @@
 #include <UI/Qt/StringUtils.h>
 #include <UI/Qt/SystemAppearance.h>
 #include <UI/Qt/Theme.h>
+#include <UI/Qt/VerticalTextCursor.h>
 #include <UI/Qt/WaylandPointerLock.h>
 #include <UI/Qt/WebContentView.h>
 #include <UI/Qt/WheelInput.h>
@@ -77,6 +80,7 @@
 #include <QEvent>
 #include <QGuiApplication>
 #include <QHBoxLayout>
+#include <QHash>
 #include <QInputDevice>
 #include <QInputMethod>
 #include <QKeySequence>
@@ -717,6 +721,13 @@ static Web::UIEvents::KeyCode get_keycode_from_qt_key(Qt::Key key)
         { Qt::Key_F10, Web::UIEvents::Key_F10 },
         { Qt::Key_F11, Web::UIEvents::Key_F11 },
         { Qt::Key_F12, Web::UIEvents::Key_F12 },
+        { Qt::Key_F13, Web::UIEvents::Key_F13 },
+        { Qt::Key_F14, Web::UIEvents::Key_F14 },
+        { Qt::Key_F15, Web::UIEvents::Key_F15 },
+        { Qt::Key_F16, Web::UIEvents::Key_F16 },
+        { Qt::Key_F17, Web::UIEvents::Key_F17 },
+        { Qt::Key_F18, Web::UIEvents::Key_F18 },
+        { Qt::Key_F19, Web::UIEvents::Key_F19 },
         { Qt::Key_F2, Web::UIEvents::Key_F2 },
         { Qt::Key_F3, Web::UIEvents::Key_F3 },
         { Qt::Key_F4, Web::UIEvents::Key_F4 },
@@ -860,7 +871,7 @@ static bool is_browser_reserved_shortcut(QKeyEvent const& event, QWidget const& 
     }
 
 #if defined(AK_OS_MACOS)
-    if (modifiers == Qt::ControlModifier && key == Qt::Key_H)
+    if (QKeyCombination(modifiers, static_cast<Qt::Key>(key)) == hide_application_shortcut)
         return true;
 
     if (modifiers == Qt::MetaModifier && key == Qt::Key_Tab)
@@ -893,6 +904,15 @@ static bool is_browser_reserved_shortcut(QKeyEvent const& event, QWidget const& 
     return false;
 }
 
+FindInPageWidget* WebContentView::visible_find_bar() const
+{
+    for (auto const& floating : m_floating_surfaces) {
+        if (auto* bar = qobject_cast<FindInPageWidget*>(floating.surface.data()); bar && bar->isVisible())
+            return bar;
+    }
+    return nullptr;
+}
+
 void WebContentView::keyPressEvent(QKeyEvent* event)
 {
     // NB: Escape is the default unlock gesture of a locked pointer, which the view takes ahead of the shortcuts below.
@@ -919,7 +939,7 @@ void WebContentView::keyPressEvent(QKeyEvent* event)
         return;
     }
 
-    if (event->key() == Qt::Key_Escape && event->modifiers() == Qt::NoModifier && is_loading()) {
+    if (event->key() == Qt::Key_Escape && event->modifiers() == Qt::NoModifier && is_loading() && !visible_find_bar()) {
         stop_loading();
         event->accept();
         return;
@@ -2294,8 +2314,11 @@ void WebContentView::push_viewport_size()
 
 void WebContentView::set_device_pixel_ratio(double device_pixel_ratio)
 {
+    auto scale_changed = device_pixel_ratio != this->device_pixel_ratio();
     set_device_pixel_ratio_and_viewport(device_pixel_ratio, viewport_size());
     update_viewport_size();
+    if (scale_changed && m_scale_dependent_cursor.has_value() && !m_cursor_requested_while_pointer_locked.has_value())
+        on_cursor_change(*m_scale_dependent_cursor);
 #ifdef LADYBIRD_QT_USE_IOSURFACE_LAYER
     schedule_repaint();
 #endif
@@ -2328,6 +2351,15 @@ void WebContentView::set_page_dim(qreal dim)
 {
     m_page_dim = dim;
     // NB: Elsewhere, the dialog dims the page by painting over it.
+#ifdef LADYBIRD_QT_USE_IOSURFACE_LAYER
+    if (is_shown_by_page_host())
+        m_page_host->update_page_dim();
+#endif
+}
+
+void WebContentView::set_page_cover_color(Optional<QColor> cover_color)
+{
+    m_page_cover_color = cover_color;
 #ifdef LADYBIRD_QT_USE_IOSURFACE_LAYER
     if (is_shown_by_page_host())
         m_page_host->update_page_dim();
@@ -3073,8 +3105,45 @@ static QCursor make_zoom_cursor(bool zoom_in, qreal device_pixel_ratio)
     return QCursor { pixmap, qRound(lens_center.x()), qRound(lens_center.y()) };
 }
 
+static QCursor make_vertical_text_cursor(qreal device_pixel_ratio)
+{
+    auto is_x11 = QGuiApplication::platformName() == "xcb";
+#ifdef AK_OS_MACOS
+    if (auto cursor = system_vertical_text_cursor(device_pixel_ratio); cursor.has_value())
+        return cursor.release_value();
+#elif defined(AK_OS_LINUX) && !defined(AK_OS_ANDROID)
+    if (auto cursor = system_vertical_text_cursor(device_pixel_ratio, is_x11, qEnvironmentVariableIntValue("XCURSOR_SIZE")); cursor.has_value())
+        return cursor.release_value();
+#endif
+    return draw_vertical_text_cursor(device_pixel_ratio, is_x11);
+}
+
+QCursor draw_vertical_text_cursor(qreal device_pixel_ratio, bool is_x11)
+{
+    static constexpr int size = 24;
+    QPixmap pixmap { qRound(size * device_pixel_ratio), qRound(size * device_pixel_ratio) };
+    pixmap.setDevicePixelRatio(device_pixel_ratio);
+    pixmap.fill(Qt::transparent);
+
+    QPainter painter { &pixmap };
+    painter.setRenderHint(QPainter::Antialiasing);
+    auto draw_beam = [&](QColor const& color, qreal width) {
+        painter.setPen(QPen { color, width });
+        painter.drawLine(QPointF { 4, 12 }, QPointF { 20, 12 });
+        painter.drawLine(QPointF { 4, 9 }, QPointF { 4, 15 });
+        painter.drawLine(QPointF { 20, 9 }, QPointF { 20, 15 });
+    };
+    draw_beam(Qt::white, 4);
+    draw_beam(Qt::black, 2);
+    painter.end();
+
+    auto hotspot = is_x11 ? pixmap.width() / 2 : size / 2;
+    return QCursor { pixmap, hotspot, hotspot };
+}
+
 void WebContentView::update_cursor(Gfx::Cursor cursor)
 {
+    m_scale_dependent_cursor.clear();
     cursor.visit([this](Gfx::StandardCursor standard_cursor) {
         switch (standard_cursor) {
         case Gfx::StandardCursor::Hidden:
@@ -3089,6 +3158,15 @@ void WebContentView::update_cursor(Gfx::Cursor cursor)
         case Gfx::StandardCursor::IBeam:
             setCursor(Qt::IBeamCursor);
             break;
+        case Gfx::StandardCursor::VerticalIBeam: {
+            m_scale_dependent_cursor = standard_cursor;
+            static QHash<qreal, QCursor> cursors;
+            auto scale = device_pixel_ratio();
+            if (!cursors.contains(scale))
+                cursors.insert(scale, make_vertical_text_cursor(scale));
+            setCursor(cursors.value(scale));
+            break;
+        }
         case Gfx::StandardCursor::ResizeHorizontal:
             setCursor(Qt::SizeHorCursor);
             break;
@@ -3143,10 +3221,9 @@ void WebContentView::update_cursor(Gfx::Cursor cursor)
             setCursor(Qt::ForbiddenCursor);
             break;
         case Gfx::StandardCursor::ZoomIn:
-            setCursor(make_zoom_cursor(true, devicePixelRatioF()));
-            break;
         case Gfx::StandardCursor::ZoomOut:
-            setCursor(make_zoom_cursor(false, devicePixelRatioF()));
+            m_scale_dependent_cursor = standard_cursor;
+            setCursor(make_zoom_cursor(standard_cursor == Gfx::StandardCursor::ZoomIn, device_pixel_ratio()));
             break;
         case Gfx::StandardCursor::Eyedropper:
             // FIXME: No corresponding Qt cursor, default to Arrow
@@ -3179,6 +3256,7 @@ void WebContentView::start_compositor_layer_picker(CompositorLayerPicker picker)
 {
     stop_compositor_layer_picker();
     m_compositor_layer_picker = AK::move(picker);
+    m_scale_dependent_cursor.clear();
     setCursor(Qt::CrossCursor);
     // The page takes the Escape key that cancels the picking.
     window()->activateWindow();
@@ -3449,6 +3527,7 @@ struct KeyData : Web::BrowserInputData {
     }
 
     NonnullOwnPtr<QKeyEvent> event;
+    Optional<u64> find_bar_session_id;
 };
 
 static Web::UIEvents::KeyCode get_physical_key_from_qt_key_event(QKeyEvent const& event)
@@ -3485,6 +3564,21 @@ static Web::UIEvents::KeyCode get_unmodified_key_from_qt_key_event(QKeyEvent con
     return Web::UIEvents::Key_Invalid;
 }
 
+String extension_digit_shortcut(QKeyEvent const& event)
+{
+    using namespace Web::UIEvents;
+    auto key = get_keycode_from_qt_key_event(event);
+    auto physical_key = get_physical_key_from_qt_key_event(event);
+    if (!(physical_key >= Key_0 && physical_key <= Key_9) && !(key >= Key_0 && key <= Key_9))
+        return {};
+    return WebView::ExtensionActions::command_shortcut({
+        .type = Web::KeyEvent::Type::KeyDown,
+        .key = key,
+        .modifiers = get_modifiers_from_qt_key_event(event),
+        .physical_key = physical_key,
+    });
+}
+
 void WebContentView::enqueue_native_event(Web::KeyEvent::Type type, QKeyEvent const& event)
 {
     auto keycode = get_keycode_from_qt_key_event(event);
@@ -3505,7 +3599,12 @@ void WebContentView::enqueue_native_event(Web::KeyEvent::Type type, QKeyEvent co
             return { type, Web::UIEvents::KeyCode::Key_Return, modifiers, '\n', event.isAutoRepeat(), should_insert_text, make<KeyData>(event) };
         }
 
-        return { type, keycode, modifiers, code_point, event.isAutoRepeat(), should_insert_text, make<KeyData>(event) };
+        auto key_data = make<KeyData>(event);
+        if (type == Web::KeyEvent::Type::KeyDown && event.key() == Qt::Key_Escape && event.modifiers() == Qt::NoModifier) {
+            if (auto* bar = visible_find_bar())
+                key_data->find_bar_session_id = bar->session_id();
+        }
+        return { type, keycode, modifiers, code_point, event.isAutoRepeat(), should_insert_text, AK::move(key_data) };
     };
 
     auto web_event = to_web_event();
@@ -3528,6 +3627,12 @@ void WebContentView::finish_handling_key_event(Web::KeyEvent const& key_event)
 
     switch (key_event.type) {
     case Web::KeyEvent::Type::KeyDown:
+        if (browser_data.find_bar_session_id.has_value() && hasFocus()) {
+            if (auto* bar = visible_find_bar(); bar && bar->session_id() == browser_data.find_bar_session_id.value()) {
+                bar->close_bar();
+                return;
+            }
+        }
         WebContentViewBase::keyPressEvent(&event);
         break;
     case Web::KeyEvent::Type::KeyUp:

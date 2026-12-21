@@ -26,11 +26,13 @@
 #include <LibGfx/SharedImage.h>
 #include <LibHTTP/Header.h>
 #include <LibIPC/ConnectionToServer.h>
+#include <LibIPC/File.h>
 #include <LibIPC/Transport.h>
 #include <LibMediaClient/MediaServerControllerClient.h>
 #include <LibRequests/CacheState.h>
 #include <LibRequests/NetworkError.h>
 #include <LibRequests/RequestTimingInfo.h>
+#include <LibScreenCapture/ScreenCaptureTypes.h>
 #include <LibURL/Origin.h>
 #include <LibURL/URL.h>
 #include <LibWebCommon/Bindings/Navigation.h>
@@ -64,6 +66,7 @@
 #include <LibWebView/AudioServerActivity.h>
 #include <LibWebView/BlobURLStore.h>
 #include <LibWebView/BrowsingSession.h>
+#include <LibWebView/CaptureAuthorizer.h>
 #include <LibWebView/ChildIdentity.h>
 #include <LibWebView/Forward.h>
 #include <LibWebView/IndexedDBRegistry.h>
@@ -95,7 +98,7 @@ public:
     static Optional<WebContentClient&> client_for_compositor_context_id(Web::CompositorContextId);
 
     virtual Messages::WebContentClient::DidRequestFileSystemOperationResponse did_request_file_system_operation(Web::PageId page_id, Web::HTML::EnvironmentId environment_id, Web::FileSystem::Request request) override;
-    virtual Messages::WebContentClient::DidAddBlobUrlEntryResponse did_add_blob_url_entry(Web::PageId page_id, Web::HTML::EnvironmentId environment_id, Utf16String url, Web::FileAPI::SerializedBlobURLEntry entry) override;
+    virtual Messages::WebContentClient::DidAddBlobUrlEntryResponse did_add_blob_url_entry(Web::PageId page_id, Web::HTML::EnvironmentId environment_id, Web::FileAPI::SerializedBlobURLEntry entry) override;
     virtual void did_remove_blob_url_entries(Web::PageId page_id, Web::HTML::EnvironmentId environment_id, Vector<Utf16String> urls) override;
     virtual void close_worker_agent(Web::PageId page_id, Web::HTML::WorkerAgentId agent_id, Web::HTML::WorkerAgentOwnerToken owner_token) override;
     virtual void did_request_service_worker_registration(Web::PageId page_id, Web::HTML::EnvironmentId environment_id, u64 request_id, URL::URL client_url) override;
@@ -133,6 +136,8 @@ public:
     void close_page_of_closed_tab(Web::PageId page_id);
 
     void set_compositor_connection_id(Badge<Application>, i32);
+    u64 last_keyboard_dispatch_id() const { return m_next_keyboard_dispatch_id - 1; }
+    u64 allocate_keyboard_dispatch_id(Badge<ViewImplementation>) { return m_next_keyboard_dispatch_id++; }
     Optional<i32> compositor_connection_id(Badge<Application>) const { return m_compositor_connection_id; }
 
     virtual void did_misbehave(StringView message_name, StringView reason) override;
@@ -241,6 +246,18 @@ public:
     static void set_preferred_camera(ByteString device_id);
     // Both, for a change that says nothing of which.
     void update_capture_permissions();
+    // The ScreenCaptureServer of this process, from the first time a page of it asks to capture a display until the
+    // server or the process ends.
+    ScreenCaptureServerControlClient* screen_capture_server() const { return m_screen_capture_server_client.ptr(); }
+    // Launches the server if the process has none, and has it ask the user to select a source for the session.
+    ErrorOr<void> start_display_capture_selection(u64 session_id, ScreenCapture::SelectionOptions);
+    // Launches the server if the process has none, and hands it the source that the user chose for the session, along
+    // with the file that the server needs to capture it, if it needs one.
+    ErrorOr<void> use_chosen_display_capture_source(u64 session_id, ScreenCapture::ChosenSource, Optional<IPC::File> platform_file);
+    // Forgets a server whose connection closed before its end was heard of, so that the next selection launches another.
+    void forget_screen_capture_server_if_it_is_gone();
+    // Launches the server if the process has none, for a test to script its synthetic sources.
+    ScreenCaptureServerControlClient* ensure_screen_capture_server_for_testing();
     u64 audio_capture_decision_count() const { return m_audio_capture_decision_count; }
     u64 audio_capture_refusal_count() const { return m_audio_capture_refusal_count; }
     // Stands in for the AudioServer reporting a capture stream with the given label, which the renderer chooses.
@@ -315,6 +332,7 @@ private:
     virtual void request_media_server_connection() override;
     virtual Messages::WebContentClient::RequestAudioServerConnectionResponse request_audio_server_connection() override;
     virtual Messages::WebContentClient::RequestCameraServerConnectionResponse request_camera_server_connection() override;
+    virtual Messages::WebContentClient::RequestScreenCaptureServerConnectionResponse request_screen_capture_server_connection() override;
     virtual Messages::WebContentClient::RequestWebrtcClientConnectionResponse request_webrtc_client_connection() override;
     virtual Messages::WebContentClient::RequestImageDecoderConnectionResponse request_image_decoder_connection() override;
     virtual void did_release_image_decoder() override;
@@ -381,6 +399,7 @@ private:
     HashMap<u64, Function<void(bool was_taken)>> m_unacknowledged_webdriver_bidi_network_interception_answers;
     u64 m_next_webdriver_bidi_network_interception_answer_id { 1 };
     Optional<i32> m_compositor_connection_id;
+    u64 m_next_keyboard_dispatch_id { 1 };
     Optional<Web::PageId> m_unassigned_initial_page_id;
     Web::HTML::CrossProcessId m_root_navigable_id;
     Optional<Web::HTML::SessionHistoryEntryDescriptor> m_initial_top_level_history_entry;
@@ -401,11 +420,13 @@ private:
     bool page_permits_audio_capture(WebContentPage const&) const;
     void decide_audio_capture_request(u64 request_id, Audio::PlaybackGroupId);
     void send_audio_capture_decision(u64 request_id, bool allowed);
-    void update_audio_capture_indicators();
     // Whether the tab the page is part of has the permission, by the site's decision or, for a file, by its own grant.
     bool page_may_capture(WebContentPage const&, Web::Permissions::PermissionName, HashTable<String> const& file_grants) const;
     // Whether the page's documents may use what the tab was granted, too.
     bool page_permits_capture(WebContentPage const&, Web::Permissions::PermissionName, Web::PermissionsPolicy::PolicyControlledFeature, HashTable<String> const& file_grants) const;
+    bool page_permits_capture_from(WebContentPage const&, CaptureDevice) const;
+    Vector<Web::PageId> capture_stream_labels(CaptureDevice) const;
+    void update_capture_indicators(CaptureDevice);
 
     ErrorOr<IPC::TransportHandle> connect_camera_server_client();
     ErrorOr<void> ensure_camera_server_controller();
@@ -413,7 +434,9 @@ private:
     bool page_permits_camera_capture(WebContentPage const&) const;
     WebContentPage* page_permitting_camera_capture() const;
     void decide_camera_capture_request(u64 request_id, u64 page_label);
-    void update_camera_capture_indicators();
+
+    ErrorOr<void> ensure_screen_capture_server();
+    void forget_screen_capture_server();
 
     // The controller connections to the MediaServer and AudioServer spawned for this process, from its first media use
     // until it exits. The AudioServer mixes for this process alone, so a compromised one hears only its own site.
@@ -433,7 +456,7 @@ private:
     HashTable<Audio::PlaybackGroupId> m_muted_audio_playback_groups;
     AudioServerActivity m_audio_server_activity {
         [this](Audio::PlaybackGroupId group, Audio::Audibility audibility) { did_change_audio_playback_audibility(group, audibility); },
-        [this] { update_audio_capture_indicators(); },
+        [this] { update_capture_indicators(CaptureDevice::Microphone); },
     };
     // The CameraServer spawned for this process, from the first time it looks for a camera until it exits; it is told
     // what the AudioServer is of the microphone, and rules on nothing itself either.
@@ -442,6 +465,9 @@ private:
     bool m_camera_capture_permitted { false };
     // The labels the CameraServer holds capture streams for, which the renderer chose.
     HashTable<u64> m_camera_capturing_labels;
+    // The ScreenCaptureServer spawned for this process, see screen_capture_server(). The DisplayCaptureManager rules on
+    // what it captures, and it rules on nothing itself.
+    RefPtr<ScreenCaptureServerControlClient> m_screen_capture_server_client;
     RefPtr<Core::Timer> m_detached_page_close_timer;
 
     bool all_tabs_are_hidden() const;

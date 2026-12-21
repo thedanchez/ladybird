@@ -27,6 +27,7 @@ pub use info::OpInfo;
 
 pub use dump::dump;
 pub use dump::node_text;
+pub use libjs_abi::Builtin;
 pub use libjs_abi::SuspendKind;
 
 use ak::Zone;
@@ -153,6 +154,11 @@ pub enum BranchCondition {
     /// The input is the `Repr::Pointer` of an object: is it a Proxy exotic
     /// object?
     ProxyObject,
+    /// The input is a tagged value: is it a Date object, like `Op::CheckDate`
+    /// checks?
+    Date,
+    /// The input is the `Repr::Pointer` of an object: is it a DataView?
+    DataView,
     /// The input is the `Repr::Pointer` of an object: is it an array whose
     /// prototype is the realm's `%Array.prototype%`, and do that and
     /// `%Object.prototype%` have no indexed properties and nothing that may
@@ -195,9 +201,9 @@ pub enum BranchCondition {
     /// rope or substring whose characters are elsewhere (see
     /// `Op::LoadStringCodeUnit`)?
     ResolvedString,
-    /// The input is a tagged value: is it the function object of builtin
-    /// function `id` (`Builtin` in the runtime), of any realm?
-    Builtin(u8),
+    /// The input is a tagged value: is it the function object of the builtin
+    /// function, of any realm?
+    Builtin(Builtin),
     /// Input 0 is an object, input 1 the address of the property iterator cache of a for-in
     /// loop over it (`ObjectPropertyIteratorCacheData`): are the keys the
     /// cache holds still those of the object, because it has the shape (and
@@ -260,6 +266,23 @@ impl TypedArrayElement {
         TypedArrayElement::Float32,
         TypedArrayElement::Float64,
     ];
+
+    /// How many bytes an element takes.
+    pub fn size(self) -> u8 {
+        match self {
+            TypedArrayElement::Uint8 | TypedArrayElement::Uint8Clamped | TypedArrayElement::Int8 => 1,
+            TypedArrayElement::Uint16 | TypedArrayElement::Int16 => 2,
+            TypedArrayElement::Int32 | TypedArrayElement::Uint32 | TypedArrayElement::Float32 => 4,
+            TypedArrayElement::Float64 => 8,
+        }
+    }
+
+    /// Whether the elements are floats, which loads and stores of typed
+    /// arrays and DataViews take as a `Repr::Float64`, and not integers,
+    /// which they take as a `Repr::Int32` of their bits.
+    pub fn is_float(self) -> bool {
+        matches!(self, TypedArrayElement::Float32 | TypedArrayElement::Float64)
+    }
 
     /// Whether the elements are integers that fit in an int32.
     pub fn is_int32(self) -> bool {
@@ -471,7 +494,7 @@ define_ops! {
     ///
     /// Refinements: a check that exits unless its input 0 passes it (`CheckObject`, `CheckObjectOrNull`,
     /// `CheckShape`, `CheckValue`, `CheckClosure`, `CheckAccessorFunction`,
-    /// `CheckElements`, `CheckTypedArray`, `CheckArray`, `CheckNonNegativeInt32`, `CheckUint32IsInt32`,
+    /// `CheckElements`, `CheckTypedArray`, `CheckArray`, `CheckDate`, `CheckNonNegativeInt32`, `CheckUint32IsInt32`,
     /// `CheckIdentityComparable`, `CheckAppendableArray`, `CheckBounds`,
     /// `CheckTypedArrayStorage`, `CheckNotHole`, `CheckInitialized`,
     /// `CheckPropertyAbsenceCacheable`), and a
@@ -732,7 +755,8 @@ define_ops! {
             equal: bool,
         },
         /// Exits with `ExitKind::BadElements` unless input 0 is an object with
-        /// elements of `kind`. For `ElementsKind::Holey`, packed ones qualify too.
+        /// elements of `kind`. An array without indexed storage qualifies
+        /// as packed with zero capacity. For `ElementsKind::Holey`, packed ones qualify too.
         CheckElements {
             kind: ElementsKind,
         },
@@ -742,6 +766,9 @@ define_ops! {
         /// Exits with `ExitKind::BadType` unless input 0 is an object with
         /// the magical length property of an array.
         CheckArray,
+        /// Exits with `ExitKind::BadType` unless input 0 is a Date object,
+        /// one with a `[[DateValue]]` internal slot, of any realm.
+        CheckDate,
         /// Exits with `ExitKind::BadShape` unless the object in input 0 has no
         /// other properties than those of its shape, for the names a
         /// `GetMissingProperty` cache entry can be for, like the interpreter
@@ -766,6 +793,11 @@ define_ops! {
         /// invalid: accesses must first check the index against
         /// `LoadTypedArrayLength`, which is zero without cached storage.
         LoadTypedArrayDataOffset,
+        /// The `[[DateValue]]` of the Date object at the `Repr::Pointer` input
+        /// 0, the address of what a `CheckDate` or a branch on
+        /// `BranchCondition::Date` checked, as a `Repr::Float64`: a time
+        /// value, or NaN for an invalid date.
+        LoadDateValue,
         /// The address of the elements of a typed array whose storage offset is
         /// the `Repr::Pointer` input 0: the primitive storage cage base plus the
         /// offset masked into the cage, as a `Repr::Pointer`. Whatever the
@@ -805,6 +837,27 @@ define_ops! {
         /// `LoadElementAt`.
         StoreElementAt {
             kind: ElementsKind,
+        },
+        /// The value of `element` in the bytes of a DataView from input 1, a
+        /// `Repr::Int32` byte index that must be below the view's
+        /// `LoadTypedArrayLength` (its byte length), back to `element.size()`
+        /// bytes before it, in little-endian byte order where the
+        /// `Repr::Int32` input 2 is not zero and in big-endian order where it
+        /// is: a `Repr::Float64` of floats, and a `Repr::Int32` of the bits of
+        /// integers, sign-extended for signed ones. Bounds checks refine the
+        /// index of the last byte, so the load depends on them. Input 0 is the
+        /// view's `TypedArrayDataAddress`, and the last input the
+        /// `Repr::Pointer` address of the view, like for `LoadElementAt`. It
+        /// reads the elements of the buffer, which typed arrays may share.
+        LoadDataViewValue {
+            element: TypedArrayElement,
+        },
+        /// Stores input 2, a `Repr::Float64` for floats and a `Repr::Int32`
+        /// of the bits of integers otherwise, as an `element` in the bytes of
+        /// a DataView, in the byte order of input 3. The other inputs are
+        /// those of `LoadDataViewValue`. It writes the elements of the buffer.
+        StoreDataViewValue {
+            element: TypedArrayElement,
         },
         /// The tagged input 0, which is known to be no hole (the empty value
         /// `LoadElementAt` finds there) from here on. Exits with
@@ -1124,6 +1177,9 @@ define_ops! {
         /// The absolute value of the `Repr::Int32` input 0, which must not be
         /// `i32::MIN`, as a `Repr::Int32`.
         Int32Abs,
+        /// The number of leading zero bits of the `Repr::Int32` input 0, 32
+        /// for zero, as a `Repr::Int32`: `Math.clz32` of its bits.
+        Int32CountLeadingZeros,
         /// The smaller and the larger of the `Repr::Int32` inputs 0 and 1, as a
         /// `Repr::Int32`.
         Int32Min,
@@ -1156,10 +1212,11 @@ define_ops! {
         /// `Repr::Float64`: NaN if either is NaN, and -0 below +0.
         Float64Min,
         Float64Max,
-        /// `Math.<function>` of the `Repr::Float64` inputs (two for Pow, one for
-        /// the others), as a `Repr::Float64`, through the runtime's function of
-        /// doubles for it (see `RuntimeInfo::float64_functions`), which only
-        /// computes.
+        /// `Math.<function>` of the `Repr::Float64` inputs (as many as
+        /// `Float64Function::argument_count()` says), as a `Repr::Float64`,
+        /// through the runtime's function of doubles for it (see
+        /// `RuntimeInfo::float64_functions`), which only computes. `Random`
+        /// and `DateNow` take no number (see `Float64Function`).
         CallFloat64Function {
             function: Float64Function,
         },
@@ -1248,6 +1305,13 @@ define_ops! {
         /// element. The node's value is the new number of elements, as a
         /// `Repr::Int32`.
         AppendElement,
+        /// Takes the last element of the object at the `Repr::Pointer` input 0,
+        /// whose packed elements number one more than the `Repr::Int32` input 1,
+        /// which is below their capacity: stores the empty value in its place
+        /// and counts the elements as input 1, like the runtime does where it
+        /// keeps the elements (see `Object::truncate_indexed_elements()`). The
+        /// node's value is the element, as a tagged value.
+        PopElement,
         /// `Array.prototype.push` of the tagged input 1 to the array input 0, of
         /// a kind `CheckAppendableArray` accepts, through
         /// `RuntimeInfo::array_push`, which grows its elements. It saves the
@@ -1405,8 +1469,11 @@ define_ops! {
     }
 }
 
-/// What `Op::Float64Unary` computes. Floor, Ceil and Round are those of
-/// `Math`: Round rounds halves up, and zeros keep the sign of the input.
+/// What `Op::Float64Unary` computes. Floor, Ceil, Round, Trunc, Sign, Fround
+/// and F16round are those of `Math`: Round rounds halves up, zeros keep the
+/// sign of the input, Sign is -1 or 1 but for NaN and the zeros, which are
+/// their own sign, Fround rounds to the nearest float, and F16round to the
+/// nearest half, ties to even.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Float64UnaryOp {
     Abs,
@@ -1414,6 +1481,10 @@ pub enum Float64UnaryOp {
     Floor,
     Ceil,
     Round,
+    Trunc,
+    Sign,
+    Fround,
+    F16round,
     Sqrt,
 }
 
@@ -1425,13 +1496,17 @@ impl Float64UnaryOp {
             Float64UnaryOp::Floor => "Floor",
             Float64UnaryOp::Ceil => "Ceil",
             Float64UnaryOp::Round => "Round",
+            Float64UnaryOp::Trunc => "Trunc",
+            Float64UnaryOp::Sign => "Sign",
+            Float64UnaryOp::Fround => "Fround",
+            Float64UnaryOp::F16round => "F16round",
             Float64UnaryOp::Sqrt => "Sqrt",
         }
     }
 }
 
 /// What `Op::CallFloat64Function` computes: the `Math` function of that
-/// name, of numbers.
+/// name, of numbers, or the result of a `Date` builtin.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Float64Function {
     Exp,
@@ -1440,10 +1515,102 @@ pub enum Float64Function {
     Cos,
     Tan,
     Pow,
+    Acos,
+    Acosh,
+    Asin,
+    Asinh,
+    Atan,
+    Atanh,
+    Atan2,
+    /// `Math.hypot` of two, three or four numbers.
+    Hypot2,
+    Hypot3,
+    Hypot4,
+    Cbrt,
+    Cosh,
+    Expm1,
+    Log1p,
+    Log10,
+    Log2,
+    Sinh,
+    Tanh,
     /// `Math.random`, which takes no number and draws a new one each time,
     /// from the generator of the realm of the `Math.random` function whose
     /// address is in input 0.
     Random,
+    /// `Date.now()`, which takes no number and reads the system clock.
+    DateNow,
+    /// A getter of `Date.prototype` of the time value of a Date object.
+    DateGetter(DateGetter),
+    /// TimeClip of a number: the time value `new Date(number)` and
+    /// `Date.prototype.setTime` make of it.
+    TimeClip,
+}
+
+/// The getters of `Date.prototype` that compute a number from the time value
+/// of a Date object, with the same function as the builtin does. The local
+/// ones (all but the UTC ones) depend on the system time zone too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DateGetter {
+    Date,
+    Day,
+    FullYear,
+    /// `getYear` of Annex B: the local year minus 1900.
+    Year,
+    Hours,
+    Milliseconds,
+    Minutes,
+    Month,
+    Seconds,
+    TimezoneOffset,
+    UtcDate,
+    UtcDay,
+    UtcFullYear,
+    UtcHours,
+    UtcMilliseconds,
+    UtcMinutes,
+    UtcMonth,
+    UtcSeconds,
+}
+
+impl DateGetter {
+    pub fn name(self) -> &'static str {
+        match self {
+            DateGetter::Date => "DateGetDate",
+            DateGetter::Day => "DateGetDay",
+            DateGetter::FullYear => "DateGetFullYear",
+            DateGetter::Year => "DateGetYear",
+            DateGetter::Hours => "DateGetHours",
+            DateGetter::Milliseconds => "DateGetMilliseconds",
+            DateGetter::Minutes => "DateGetMinutes",
+            DateGetter::Month => "DateGetMonth",
+            DateGetter::Seconds => "DateGetSeconds",
+            DateGetter::TimezoneOffset => "DateGetTimezoneOffset",
+            DateGetter::UtcDate => "DateGetUTCDate",
+            DateGetter::UtcDay => "DateGetUTCDay",
+            DateGetter::UtcFullYear => "DateGetUTCFullYear",
+            DateGetter::UtcHours => "DateGetUTCHours",
+            DateGetter::UtcMilliseconds => "DateGetUTCMilliseconds",
+            DateGetter::UtcMinutes => "DateGetUTCMinutes",
+            DateGetter::UtcMonth => "DateGetUTCMonth",
+            DateGetter::UtcSeconds => "DateGetUTCSeconds",
+        }
+    }
+
+    /// Whether the result depends on the system time zone.
+    pub fn is_local(self) -> bool {
+        !matches!(
+            self,
+            DateGetter::UtcDate
+                | DateGetter::UtcDay
+                | DateGetter::UtcFullYear
+                | DateGetter::UtcHours
+                | DateGetter::UtcMilliseconds
+                | DateGetter::UtcMinutes
+                | DateGetter::UtcMonth
+                | DateGetter::UtcSeconds
+        )
+    }
 }
 
 impl Float64Function {
@@ -1455,15 +1622,38 @@ impl Float64Function {
             Float64Function::Cos => "Cos",
             Float64Function::Tan => "Tan",
             Float64Function::Pow => "Pow",
+            Float64Function::Acos => "Acos",
+            Float64Function::Acosh => "Acosh",
+            Float64Function::Asin => "Asin",
+            Float64Function::Asinh => "Asinh",
+            Float64Function::Atan => "Atan",
+            Float64Function::Atanh => "Atanh",
+            Float64Function::Atan2 => "Atan2",
+            Float64Function::Hypot2 => "Hypot2",
+            Float64Function::Hypot3 => "Hypot3",
+            Float64Function::Hypot4 => "Hypot4",
+            Float64Function::Cbrt => "Cbrt",
+            Float64Function::Cosh => "Cosh",
+            Float64Function::Expm1 => "Expm1",
+            Float64Function::Log1p => "Log1p",
+            Float64Function::Log10 => "Log10",
+            Float64Function::Log2 => "Log2",
+            Float64Function::Sinh => "Sinh",
+            Float64Function::Tanh => "Tanh",
             Float64Function::Random => "Random",
+            Float64Function::DateNow => "DateNow",
+            Float64Function::DateGetter(getter) => getter.name(),
+            Float64Function::TimeClip => "TimeClip",
         }
     }
 
     /// How many numbers the function takes.
     pub fn argument_count(self) -> usize {
         match self {
-            Float64Function::Pow => 2,
-            Float64Function::Random => 0,
+            Float64Function::Pow | Float64Function::Atan2 | Float64Function::Hypot2 => 2,
+            Float64Function::Hypot3 => 3,
+            Float64Function::Hypot4 => 4,
+            Float64Function::Random | Float64Function::DateNow => 0,
             _ => 1,
         }
     }

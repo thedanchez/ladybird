@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/AllOf.h>
 #include <AK/AnyOf.h>
 #include <AK/Hex.h>
 #include <AK/Random.h>
@@ -23,6 +24,7 @@
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/HighResolutionTime/TimeOrigin.h>
 #include <LibWeb/MediaCapture/CameraVideoSource.h>
+#include <LibWeb/MediaCapture/DisplayCaptureVideoSource.h>
 #include <LibWeb/MediaCapture/MediaDeviceInfo.h>
 #include <LibWeb/MediaCapture/MediaDevices.h>
 #include <LibWeb/MediaCapture/MediaStream.h>
@@ -50,10 +52,58 @@ static Utf16FlyString const& AUDIO_INPUT_KIND = *new Utf16FlyString("audioinput"
 static Utf16FlyString const& AUDIO_OUTPUT_KIND = *new Utf16FlyString("audiooutput"_utf16_fly_string);
 static Utf16FlyString const& VIDEO_INPUT_KIND = *new Utf16FlyString("videoinput"_utf16_fly_string);
 
-using ConstrainDOMString = Variant<Utf16String, Vector<Utf16String>, ConstrainDOMStringParameters>;
+struct CaptureDeviceKindProperties {
+    // What the document has to hold to capture from a device of the kind. The user's choice in the picker of the system
+    // is the consent to capture a display, so no permission is kept for one.
+    Optional<Web::Permissions::PermissionName> permission_name;
+    // The kind of the device's MediaDeviceInfo, which is also that of its entry in the device list. A display has none,
+    // as it is not a device that a page may list.
+    Optional<Utf16FlyString> media_device_kind;
+};
 
-static Optional<DeviceIdConstraint> extract_device_id_constraint(Optional<ConstrainDOMString> const& device_id_value);
-static Camera::StreamRequest stream_request_from(MediaTrackConstraints const&);
+static CaptureDeviceKindProperties properties_of(CaptureDeviceKind kind)
+{
+    switch (kind) {
+    case CaptureDeviceKind::Microphone:
+        return { .permission_name = Web::Permissions::PermissionName::Microphone, .media_device_kind = AUDIO_INPUT_KIND };
+    case CaptureDeviceKind::Camera:
+        return { .permission_name = Web::Permissions::PermissionName::Camera, .media_device_kind = VIDEO_INPUT_KIND };
+    case CaptureDeviceKind::Display:
+        return { .permission_name = {}, .media_device_kind = {} };
+    }
+    VERIFY_NOT_REACHED();
+}
+
+// Bindings/Rust/src/media_capture/media_devices.rs shares these layouts.
+struct DeviceIdConstraintABI {
+    ReadonlySpan<FlatPtr> device_ids;
+    bool is_required;
+};
+
+struct VideoRequestABI {
+    DeviceIdConstraintABI const* device_id_constraint;
+    Camera::StreamRequest stream_request;
+    RequiredRange width;
+    RequiredRange height;
+    RequiredRange frame_rate;
+};
+
+// A limit of zero is no limit.
+struct DisplayMediaRequestABI {
+    bool offers_monitors;
+    bool shows_cursor;
+    u32 max_width;
+    u32 max_height;
+    double max_frame_rate;
+};
+
+extern "C" {
+// Called by Bindings/Rust/src/media_capture/media_devices.rs.
+void web_media_devices_enumerate_devices(MediaDevices*, WebIDL::Promise*);
+void web_media_devices_get_user_media(MediaDevices*, bool audio_requested, DeviceIdConstraintABI const* audio_device_id_constraint, VideoRequestABI const* video_request, WebIDL::Promise*);
+void web_media_devices_get_display_media(MediaDevices*, DisplayMediaRequestABI const*, WebIDL::Promise*);
+}
+
 static Optional<StringView> unsatisfied_required_video_constraint(VideoRequest const&, u32 width, u32 height, double frame_rate);
 
 GC_DEFINE_ALLOCATOR(MediaDevices);
@@ -133,12 +183,6 @@ void MediaDevices::visit_edges(Cell::Visitor& visitor)
     visitor.visit(m_awaiting_camera_device_list);
 }
 
-MediaTrackSupportedConstraints MediaDevices::get_supported_constraints()
-{
-    // Returns a dictionary whose members are the constrainable properties known to the User Agent.
-    return {};
-}
-
 // https://w3c.github.io/mediacapture-main/#device-information-exposure
 bool MediaDevices::device_information_can_be_exposed()
 {
@@ -177,6 +221,12 @@ bool MediaDevices::can_use_camera_feature() const
 {
     auto const& document = m_window->associated_document();
     return document.is_allowed_to_use_feature(DOM::PolicyControlledFeature::Camera);
+}
+
+bool MediaDevices::can_use_display_capture_feature() const
+{
+    auto const& document = m_window->associated_document();
+    return document.is_allowed_to_use_feature(DOM::PolicyControlledFeature::DisplayCapture);
 }
 
 bool MediaDevices::device_enumeration_can_proceed()
@@ -225,7 +275,7 @@ bool MediaDevices::has_live_device_of_kind(Utf16FlyString const& kind) const
 {
     for (auto const& weak_track : m_media_stream_track_sources) {
         auto track = weak_track.ptr();
-        if (track && track->track_ready_state() == MediaStreamTrackState::Live && track->is_video() == (kind == VIDEO_INPUT_KIND))
+        if (track && track->track_ready_state() == MediaStreamTrackState::Live && properties_of(track->media().capture_device_kind().value()).media_device_kind == kind)
             return true;
     }
     return false;
@@ -629,7 +679,7 @@ void MediaDevices::queue_get_user_media_task(GC::Ref<WebIDL::Promise> promise, O
                     Utf16String::from_utf8_with_replacement_character(granted_device.label.view()));
 
                 track->set_microphone_settings(salted_identifier(media_devices->device_id_salt(), granted_device_id), granted_device.sample_rate_hz, granted_device.channel_count);
-                track->media().set_media_devices({}, *media_devices, granted_device_id);
+                track->media().set_media_devices({}, *media_devices, CaptureDeviceKind::Microphone, granted_device_id);
 
                 track->media().start_audio_capture(GC::create_function(GC::Heap::the(), GC::captures(promise, media_devices, stream, track, move(granted_device_id), video_request), [](auto& promise, auto& media_devices, auto& stream, auto& track, auto& granted_device_id, auto& video_request, ErrorOr<void> access) {
                     HTML::TemporaryExecutionContext execution_context { WebIDL::promise_relevant_settings_object(*promise), HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
@@ -785,53 +835,45 @@ void MediaDevices::run_device_change_notification_steps(Vector<StoredDevice> con
         }));
 }
 
-// https://w3c.github.io/mediacapture-main/#dom-mediadevices-getusermedia
-void MediaDevices::get_user_media(Optional<MediaStreamConstraints> const& constraints, GC::Ref<WebIDL::Promise> promise)
+static Optional<DeviceIdConstraint> device_id_constraint_from_abi(DeviceIdConstraintABI const* constraint)
 {
-    bool audio_requested = false;
-    bool video_requested = false;
-    Optional<DeviceIdConstraint> device_id_constraint;
-    Optional<VideoRequest> video_request;
+    if (!constraint)
+        return {};
+    Vector<Utf16String> device_ids;
+    device_ids.ensure_capacity(constraint->device_ids.size());
+    for (auto device_id : constraint->device_ids)
+        device_ids.unchecked_append(Utf16String::from_raw(device_id));
+    return DeviceIdConstraint { .device_ids = move(device_ids), .is_required = constraint->is_required };
+}
 
-    // 1. Let constraints be the method's first argument.
-    if (!constraints.has_value()) {
-        WebIDL::reject_promise(promise, WebIDL::SimpleException { WebIDL::SimpleExceptionType::TypeError, "getUserMedia requires constraints"_utf16 });
-        return;
-    }
+void web_media_devices_enumerate_devices(MediaDevices* media_devices, WebIDL::Promise* promise)
+{
+    media_devices->enumerate_devices(*promise);
+}
 
-    // 2. Let requestedMediaTypes be the set of media types in constraints with either a dictionary value or a value of true.
-    auto const& constraints_value = constraints.value();
-    auto const& audio_value = constraints_value.audio;
-    if (audio_value.has<bool>()) {
-        audio_requested = audio_value.get<bool>();
-    } else {
-        audio_requested = true;
-        auto const& audio_constraints = audio_value.get<MediaTrackConstraints>();
-        device_id_constraint = extract_device_id_constraint(audio_constraints.device_id);
-    }
-
-    auto const& video_value = constraints_value.video;
-    if (video_value.has<bool>()) {
-        video_requested = video_value.get<bool>();
-        if (video_requested)
-            video_request = VideoRequest {};
-    } else {
-        video_requested = true;
-        auto const& video_constraints = video_value.get<MediaTrackConstraints>();
-        video_request = VideoRequest {
-            .device_id_constraint = extract_device_id_constraint(video_constraints.device_id),
-            .stream_request = stream_request_from(video_constraints),
-            .width = video_constraints.width,
-            .height = video_constraints.height,
-            .frame_rate = video_constraints.frame_rate,
+void web_media_devices_get_user_media(MediaDevices* media_devices, bool audio_requested, DeviceIdConstraintABI const* audio_device_id_constraint, VideoRequestABI const* video_request, WebIDL::Promise* promise)
+{
+    Optional<VideoRequest> requested_video;
+    if (video_request) {
+        auto stream_request = video_request->stream_request;
+        stream_request.width = min(stream_request.width, Camera::MAXIMUM_PICTURE_DIMENSION);
+        stream_request.height = min(stream_request.height, Camera::MAXIMUM_PICTURE_DIMENSION);
+        requested_video = VideoRequest {
+            .device_id_constraint = device_id_constraint_from_abi(video_request->device_id_constraint),
+            .stream_request = stream_request,
+            .width = video_request->width,
+            .height = video_request->height,
+            .frame_rate = video_request->frame_rate,
         };
     }
+    media_devices->get_user_media(*promise, audio_requested, device_id_constraint_from_abi(audio_device_id_constraint), move(requested_video));
+}
 
-    // 3. If requestedMediaTypes is the empty set, return a promise rejected with a TypeError.
-    if (!audio_requested && !video_requested) {
-        WebIDL::reject_promise(promise, WebIDL::SimpleException { WebIDL::SimpleExceptionType::TypeError, "No media types requested"_utf16 });
-        return;
-    }
+// https://w3c.github.io/mediacapture-main/#dom-mediadevices-getusermedia
+void MediaDevices::get_user_media(GC::Ref<WebIDL::Promise> promise, bool audio_requested, Optional<DeviceIdConstraint> device_id_constraint, Optional<VideoRequest> video_request)
+{
+    // NB: Bindings/Rust/src/media_capture/media_devices.rs runs steps 1 to 3.
+    auto video_requested = video_request.has_value();
 
     // 4. Let document be the relevant global object's associated Document.
     auto const& document = m_window->associated_document();
@@ -1073,7 +1115,7 @@ void MediaDevices::acquire_video_track(GC::Ref<WebIDL::Promise> promise, GC::Ref
                         auto track = MediaStreamTrack::create(MediaStreamTrackKind::Video, Utf16String::from_utf8_with_replacement_character(device.label.view()));
                         // NB: Use the CameraServer's output settings after cropping and scaling to the request.
                         track->set_camera_settings(salted_identifier(media_devices->device_id_salt(), granted_device_id), source->width(), source->height(), source->frame_rate());
-                        track->media().set_media_devices({}, *media_devices, granted_device_id);
+                        track->media().set_media_devices({}, *media_devices, CaptureDeviceKind::Camera, granted_device_id);
                         track->media().set_video_picture_source(source);
 
                         // 11.9.6 Add track to stream's track set.
@@ -1188,12 +1230,7 @@ void MediaDevices::run_with_fresh_audio_device_list(GC::Ref<GC::Function<void()>
 // https://w3c.github.io/mediacapture-main/#track-ended
 void MediaDevices::end_tracks_of_removed_devices()
 {
-    Vector<Utf16String> present_microphone_ids;
-    for (auto const& device : Audio::AudioDevices::the().input_devices())
-        present_microphone_ids.append(Utf16String::from_utf8_with_replacement_character(device.dom_device_id.view()));
-    Vector<Utf16String> present_camera_ids;
-    for (auto const& device : Camera::Devices::the().devices())
-        present_camera_ids.append(Utf16String::from_utf8_with_replacement_character(device.dom_device_id.view()));
+    auto present_devices = current_device_snapshot();
 
     GC::RootVector<GC::Ref<MediaStreamTrack>> tracks_to_end;
     m_media_stream_track_sources.remove_all_matching([&](GC::Weak<MediaStreamTrack> const& weak_track) {
@@ -1201,8 +1238,15 @@ void MediaDevices::end_tracks_of_removed_devices()
         if (!track || track->track_ready_state() == MediaStreamTrackState::Ended)
             return true;
         auto device_id = track->media().device_id();
-        auto const& present_device_ids = track->is_video() ? present_camera_ids : present_microphone_ids;
-        if (!device_id.has_value() || present_device_ids.contains_slow(device_id.value()))
+        if (!device_id.has_value())
+            return false;
+        auto media_device_kind = properties_of(track->media().capture_device_kind().value()).media_device_kind;
+        if (!media_device_kind.has_value())
+            return false;
+        auto device_is_present = any_of(present_devices, [&](StoredDevice const& device) {
+            return device.kind == media_device_kind.value() && device.dom_device_id == device_id.value();
+        });
+        if (device_is_present)
             return false;
         tracks_to_end.append(*track);
         return true;
@@ -1218,8 +1262,8 @@ void MediaDevices::end_tracks_without_permission()
         m_can_expose_microphone_info = false;
     if (PermissionsAPI::permission_state(Web::Permissions::PermissionName::Camera, settings) != PermissionsAPI::PermissionState::Granted)
         m_can_expose_camera_info = false;
-    // NB: A track's source is the microphone or a camera, so every live track ends once the document may no longer use
-    //     the one it has.
+    // NB: A live track of the microphone or of a camera ends once the document may no longer use the one it has. A track
+    //     of a display has no permission to lose.
     GC::RootVector<GC::Ref<MediaStreamTrack>> tracks_to_end;
     m_media_stream_track_sources.remove_all_matching([&](GC::Weak<MediaStreamTrack> const& weak_track) {
         auto track = weak_track.ptr();
@@ -1235,9 +1279,11 @@ void MediaDevices::end_tracks_without_permission()
 
 bool MediaDevices::may_capture_for(MediaStreamTrack const& track) const
 {
+    auto name = properties_of(track.media().capture_device_kind().value()).permission_name;
+    if (!name.has_value())
+        return true;
     auto& settings = HTML::relevant_settings_object(*m_window);
-    auto name = track.is_video() ? Web::Permissions::PermissionName::Camera : Web::Permissions::PermissionName::Microphone;
-    return PermissionsAPI::permission_state(name, settings) == PermissionsAPI::PermissionState::Granted;
+    return PermissionsAPI::permission_state(name.value(), settings) == PermissionsAPI::PermissionState::Granted;
 }
 
 // A clone of a device's track captures from the device too, so it ends with the permission like its original. A clone
@@ -1294,124 +1340,203 @@ void MediaDevices::stop_all_sources()
     }
 }
 
-// https://w3c.github.io/mediacapture-main/#dfn-fitness-distance
-// NB: What a constraint would most like, which is as far as this goes: the camera is asked for it and gives the closest
-//     it does. A bare value is an ideal one, and a range without one is taken for its upper end, or else its lower.
-template<typename T, typename Range>
-static Optional<T> preferred_value(Optional<Variant<T, Range>> const& constraint)
-{
-    if (!constraint.has_value())
-        return {};
-    if (constraint->template has<T>())
-        return constraint->template get<T>();
-    auto const& range = constraint->template get<Range>();
-    if (range.exact.has_value())
-        return range.exact;
-    if (range.ideal.has_value())
-        return range.ideal;
-    if (range.max.has_value())
-        return range.max;
-    return range.min;
-}
-
-// https://w3c.github.io/mediacapture-main/#dfn-fitness-distance
-// If the constraint is required (constraintValue either contains one or more members named 'min', 'max', or 'exact',
-// or is itself a bare value and bare values are to be treated as 'exact'), and the settings dictionary's value for the
-// constraint does not satisfy the constraint, the fitness distance is positive infinity.
-// NB: A bare value is an ideal one here.
-template<typename T, typename Range>
-static bool satisfies_required(Optional<Variant<T, Range>> const& constraint, double value)
-{
-    if (!constraint.has_value() || !constraint->template has<Range>())
-        return true;
-    auto const& range = constraint->template get<Range>();
-    if (range.exact.has_value() && value != static_cast<double>(*range.exact))
-        return false;
-    if (range.min.has_value() && value < static_cast<double>(*range.min))
-        return false;
-    if (range.max.has_value() && value > static_cast<double>(*range.max))
-        return false;
-    return true;
-}
-
 static Optional<StringView> unsatisfied_required_video_constraint(VideoRequest const& request, u32 width, u32 height, double frame_rate)
 {
-    if (!satisfies_required(request.width, width))
+    if (!request.width.contains(width))
         return "width"sv;
-    if (!satisfies_required(request.height, height))
+    if (!request.height.contains(height))
         return "height"sv;
-    if (!satisfies_required(request.frame_rate, frame_rate))
+    if (!request.frame_rate.contains(frame_rate))
         return "frameRate"sv;
     return {};
 }
 
-static Camera::StreamRequest stream_request_from(MediaTrackConstraints const& constraints)
+static GC::Ref<WebIDL::DOMException> exception_for_denial(ScreenCapture::DisplayCaptureDenial denial)
 {
-    // FIXME: Take the advanced constraint sets, aspectRatio, facingMode and resizeMode into account.
-    Camera::StreamRequest request;
-    request.width = min(preferred_value(constraints.width).value_or(0), Camera::MAXIMUM_PICTURE_DIMENSION);
-    request.height = min(preferred_value(constraints.height).value_or(0), Camera::MAXIMUM_PICTURE_DIMENSION);
-    if (auto frame_rate = preferred_value(constraints.frame_rate); frame_rate.has_value() && *frame_rate >= 1)
-        request.frame_rate = static_cast<u32>(min(*frame_rate, 240.0));
-    return request;
-}
-
-static Optional<Vector<Utf16String>> dom_string_values_from_variant(Variant<Utf16String, Vector<Utf16String>> const& value)
-{
-    Vector<Utf16String> values;
-    if (value.has<Utf16String>()) {
-        auto const& string_value = value.get<Utf16String>();
-        if (!string_value.is_empty())
-            values.append(string_value);
-    } else {
-        for (auto const& entry : value.get<Vector<Utf16String>>()) {
-            if (!entry.is_empty())
-                values.append(entry);
-        }
+    switch (denial) {
+    case ScreenCapture::DisplayCaptureDenial::CancelledByUser:
+        // If the result is "denied", jump to the step labeled Permission Failure below.
+        return WebIDL::NotAllowedError::create("The user selected no display"_utf16);
+    case ScreenCapture::DisplayCaptureDenial::NotAllowed:
+        return WebIDL::NotAllowedError::create("The document may not capture a display"_utf16);
+    // Optionally, e.g., based on a previously-established user preference, for security reasons, or due to platform
+    // limitations, jump to the step labeled Permission Failure below.
+    // NB: The system may have no way to capture a display, or may not let the browser, and its picker is shown once at
+    //     a time.
+    case ScreenCapture::DisplayCaptureDenial::NotAvailable:
+        return WebIDL::NotAllowedError::create("No display can be captured"_utf16);
+    case ScreenCapture::DisplayCaptureDenial::AnotherRequestPending:
+        return WebIDL::NotAllowedError::create("Another selection of a display is under way"_utf16);
+    // AD-HOC: The picker failed, which is neither the user's refusal nor a failure to capture what they selected.
+    case ScreenCapture::DisplayCaptureDenial::Failed:
+        return WebIDL::AbortError::create("No display could be selected"_utf16);
     }
-    return values.is_empty() ? Optional<Vector<Utf16String>> {} : Optional<Vector<Utf16String>> { move(values) };
+    VERIFY_NOT_REACHED();
 }
 
-static Optional<Vector<Utf16String>> extract_dom_string_constraint_values(ConstrainDOMString const& constraint)
+static GC::Ref<WebIDL::DOMException> exception_for_start_failure(DisplayCaptureVideoSource::StartFailure failure)
 {
-    // https://w3c.github.io/mediacapture-main/#dom-constraindomstring
-    // ConstrainDOMString is (DOMString or sequence<DOMString> or ConstrainDOMStringParameters).
-    // https://w3c.github.io/mediacapture-main/#dom-constraindomstringparameters
-    // ConstrainDOMStringParameters members:
-    // - exact: (DOMString or sequence<DOMString>) The exact required value for this property.
-    // - ideal: (DOMString or sequence<DOMString>) The ideal (target) value for this property.
-    // https://w3c.github.io/mediacapture-main/#constraint-types
-    // List values MUST be interpreted as disjunctions.
-    if (constraint.has<ConstrainDOMStringParameters>()) {
-        auto const& parameters = constraint.get<ConstrainDOMStringParameters>();
-        if (parameters.exact.has_value())
-            return dom_string_values_from_variant(*parameters.exact);
-        if (parameters.ideal.has_value())
-            return dom_string_values_from_variant(*parameters.ideal);
-        return {};
+    switch (failure) {
+    // If the user grants permission but a hardware error such as an OS/program/webpage lock prevents access, queue a
+    // task on the user interaction task source to reject p with a new DOMException object whose name attribute has
+    // the value NotReadableError, and abort these steps.
+    case DisplayCaptureVideoSource::StartFailure::Failed:
+        return WebIDL::NotReadableError::create("The display could not be captured"_utf16);
+    // If the result is "granted" but device access fails for any reason other than those listed above, queue a task on
+    // the user interaction task source to reject p with a new DOMException object whose name attribute has the value
+    // AbortError, and abort these steps.
+    case DisplayCaptureVideoSource::StartFailure::SessionEnded:
+        return WebIDL::AbortError::create("The capture of the display ended before it started"_utf16);
+    case DisplayCaptureVideoSource::StartFailure::TooManyStreams:
+        return WebIDL::AbortError::create("The display is captured too many times"_utf16);
+    case DisplayCaptureVideoSource::StartFailure::ServerGone:
+        return WebIDL::AbortError::create("The screen capture server went away"_utf16);
+    }
+    VERIFY_NOT_REACHED();
+}
+
+void web_media_devices_get_display_media(MediaDevices* media_devices, DisplayMediaRequestABI const* request, WebIDL::Promise* promise)
+{
+    ScreenCapture::StreamConfiguration configuration;
+    if (request->max_width != 0)
+        configuration.max_width = request->max_width;
+    if (request->max_height != 0)
+        configuration.max_height = request->max_height;
+    if (request->max_frame_rate != 0)
+        configuration.max_frame_rate = request->max_frame_rate;
+    configuration.show_cursor = request->shows_cursor;
+    media_devices->get_display_media(*promise, request->offers_monitors, configuration);
+}
+
+// https://w3c.github.io/mediacapture-screen-share/#dom-mediadevices-getdisplaymedia
+void MediaDevices::get_display_media(GC::Ref<WebIDL::Promise> promise, bool offers_monitors, ScreenCapture::StreamConfiguration configuration)
+{
+    // NB: Bindings/Rust/src/media_capture/media_devices.rs runs steps 1 to 9.
+
+    // 10. If the current settings object's relevant global object's associated Document is NOT fully active or does
+    //     NOT have focus, return a promise rejected with a DOMException object whose name attribute has the value
+    //     InvalidStateError.
+    auto const& document = m_window->associated_document();
+    if (!document.is_fully_active() || !document.has_focus()) {
+        WebIDL::reject_promise(promise, WebIDL::InvalidStateError::create("Capturing a display needs a fully active document that has focus"_utf16));
+        return;
     }
 
-    if (constraint.has<Utf16String>())
-        return dom_string_values_from_variant(Variant<Utf16String, Vector<Utf16String>> { constraint.get<Utf16String>() });
+    // 11. Consume user activation with this's relevant global object.
+    m_window->consume_user_activation();
 
-    return dom_string_values_from_variant(Variant<Utf16String, Vector<Utf16String>> { constraint.get<Vector<Utf16String>>() });
+    // AD-HOC: The display-capture feature is enforced by the prompt the user to choose algorithm, which the browser
+    //         runs. A document that may not use it is refused here, before a selection is asked for.
+    if (!can_use_display_capture_feature()) {
+        WebIDL::reject_promise(promise, WebIDL::NotAllowedError::create("The document may not capture a display"_utf16));
+        return;
+    }
+
+    // 12. Let p be a new promise.
+    // 13. Run the following steps in parallel:
+    // NB: The browser has the user select a display, which is the consent to capture it, and checks again that the
+    //     document may capture one.
+    m_window->page().request_display_capture(document.id(), { .offer_monitors = offers_monitors, .offer_windows = true }, configuration.show_cursor,
+        GC::create_function(heap(), GC::captures(GC::Ref { *this }, promise, move(configuration)), [](auto& media_devices, auto& promise, auto& configuration, Page::DisplayCaptureOutcome outcome) {
+            outcome.visit(
+                [&](ScreenCapture::DisplayCaptureDenial denial) {
+                    HTML::TemporaryExecutionContext execution_context { WebIDL::promise_relevant_settings_object(*promise), HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
+                    WebIDL::reject_promise(*promise, exception_for_denial(denial));
+                },
+                [&](ScreenCapture::DisplayCaptureGrant grant) {
+                    auto granted_configuration = configuration;
+                    granted_configuration.show_cursor = grant.shows_cursor;
+                    media_devices->start_display_capture(promise, grant, granted_configuration);
+                });
+        }));
 }
 
-static Optional<DeviceIdConstraint> extract_device_id_constraint(Optional<ConstrainDOMString> const& device_id_value)
+static Utf16String display_capture_track_label(ScreenCapture::SurfaceKind surface_kind)
 {
-    if (!device_id_value.has_value())
-        return {};
+    // NB: The label says what kind of display the track is of, and never what the user selected, such as the title of
+    //     a window.
+    switch (surface_kind) {
+    case ScreenCapture::SurfaceKind::Monitor:
+        return "Monitor"_utf16;
+    case ScreenCapture::SurfaceKind::Window:
+        return "Window"_utf16;
+    }
+    VERIFY_NOT_REACHED();
+}
 
-    // https://w3c.github.io/mediacapture-main/#dfn-required-constraints
-    // A bare value is an ideal one, so only exact makes the device a requirement.
-    auto is_required = device_id_value->has<ConstrainDOMStringParameters>() && device_id_value->get<ConstrainDOMStringParameters>().exact.has_value();
-    auto device_ids = extract_dom_string_constraint_values(*device_id_value).value_or({});
+void MediaDevices::start_display_capture(GC::Ref<WebIDL::Promise> promise, ScreenCapture::DisplayCaptureGrant grant, ScreenCapture::StreamConfiguration const& configuration)
+{
+    HTML::TemporaryExecutionContext execution_context { WebIDL::promise_relevant_settings_object(promise), HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
 
-    // NB: Device ids are never empty, so an exact constraint without any other id is one that no device satisfies, such
-    //     as the empty ids that enumerateDevices() exposes before the page may capture.
-    if (device_ids.is_empty() && !is_required)
-        return {};
-    return DeviceIdConstraint { .device_ids = move(device_ids), .is_required = is_required };
+    // AD-HOC: The user may have left the document while selecting a display. The browser ends the session as the
+    //         document goes away.
+    if (!m_window->associated_document().is_fully_active()) {
+        reject_granted_display_capture(promise, grant.session_id, WebIDL::InvalidStateError::create("Document is not fully active"_utf16));
+        return;
+    }
+
+    // Let track be the result of creating a MediaStreamTrack with source and mediaDevices.
+    // AD-HOC: The track is the source's from the start, so that it has the source's first frame, and the page sees it
+    //         once the source shows the display.
+    auto track = MediaStreamTrack::create(MediaStreamTrackKind::Video, display_capture_track_label(grant.kind));
+    track->media().set_media_devices({}, *this, CaptureDeviceKind::Display, {});
+    auto source = DisplayCaptureVideoSource::create(*m_window, grant.session_id, grant.kind, configuration,
+        [media_devices = GC::Root(*this), promise = GC::Root(promise), session_id = grant.session_id, track = GC::Root(track)](DisplayCaptureVideoSource& source, ErrorOr<void, DisplayCaptureVideoSource::StartFailure> started) {
+            GC::Ptr<WebIDL::DOMException> failure;
+            if (started.is_error())
+                failure = exception_for_start_failure(started.error());
+            media_devices->finish_display_capture(*promise, session_id, *track, source, failure);
+        });
+    if (source.is_error()) {
+        reject_granted_display_capture(promise, grant.session_id, WebIDL::AbortError::create(Utf16String::formatted("{}", source.error())));
+        return;
+    }
+    track->media().set_video_picture_source(source.release_value());
+}
+
+void MediaDevices::finish_display_capture(WebIDL::Promise& promise, u64 session_id, MediaStreamTrack& track, DisplayCaptureVideoSource& source, GC::Ptr<WebIDL::DOMException> failure)
+{
+    HTML::TemporaryExecutionContext execution_context { WebIDL::promise_relevant_settings_object(promise), HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
+
+    if (failure) {
+        track.stop();
+        reject_granted_display_capture(promise, session_id, GC::Ref { *failure });
+        return;
+    }
+    // AD-HOC: The user may have left the document while the display was being opened.
+    if (!m_window->associated_document().is_fully_active()) {
+        track.stop();
+        reject_granted_display_capture(promise, session_id, WebIDL::InvalidStateError::create("Document is not fully active"_utf16));
+        return;
+    }
+
+    // Let stream be a MediaStream object.
+    auto stream = MediaStream::create();
+
+    // Add track to stream's track set.
+    source.apply_settings_to(track);
+    stream->add_track(track);
+
+    // Tie track source to MediaDevices with source and mediaDevices.
+    m_media_stream_track_sources.append(track);
+
+    // FIXME: Run the ApplyConstraints algorithm on all tracks in stream with the appropriate constraints.
+
+    // Queue a task on the user interaction task source to run the following steps:
+    // NB: This runs in a task of the event loop already.
+    // FIXME: 1. If controller is not null, run the following steps:
+
+    // 2. Set the last activation timestamp to the current high resolution time.
+    m_window->set_last_activation_timestamp(HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(*m_window)));
+
+    // 3. Resolve p with stream.
+    resolve_media_stream_promise(promise, stream);
+}
+
+void MediaDevices::reject_granted_display_capture(WebIDL::Promise& promise, u64 session_id, GC::Ref<WebIDL::DOMException> exception)
+{
+    m_window->page().client().page_did_fail_to_start_display_capture(session_id);
+    WebIDL::reject_promise(promise, exception);
 }
 
 }

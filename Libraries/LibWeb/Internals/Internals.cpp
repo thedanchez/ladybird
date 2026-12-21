@@ -28,6 +28,7 @@
 #include <LibGfx/Cursor.h>
 #include <LibHTTP/Cache/Utilities.h>
 #include <LibHTTP/HSTS/ParsedHSTSPolicy.h>
+#include <LibMediaCodecs/Limits.h>
 #include <LibURL/Parser.h>
 #include <LibWeb/Animations/RecordHandles.h>
 #include <LibWeb/Bindings/Internals.h>
@@ -101,6 +102,7 @@
 #include <LibWeb/Layout/NodeArena.h>
 #include <LibWeb/Layout/TreeBuilderRustFFI.h>
 #include <LibWeb/Loader/ResourceLoader.h>
+#include <LibWeb/Loader/SourceHighlighter.h>
 #include <LibWeb/MediaCapture/EncodedVideoSource.h>
 #include <LibWeb/MediaCapture/MediaStreamTrack.h>
 #include <LibWeb/MediaClient/Client.h>
@@ -1852,6 +1854,15 @@ struct EncodedVideoFilePlayer final : public RefCounted<EncodedVideoFilePlayer> 
 
 }
 
+void Internals::deliver_audio_frames(MediaCapture::MediaStreamTrack& track, u32 sample_rate, Vector<float> const& samples, u32 channels)
+{
+    if (!track.is_audio() || track.media().device_id().has_value() || Media::audio_sample_rate_is_outside_limits(sample_rate))
+        return;
+    if (channels == 0 || channels > 2 || samples.size() % channels != 0 || samples.size() / channels > sample_rate)
+        return;
+    track.media().deliver_audio_frames(samples.data(), samples.size() / channels, static_cast<u8>(channels), sample_rate, MonotonicTime::now());
+}
+
 WebIDL::ExceptionOr<GC::Ref<MediaCapture::MediaStreamTrack>> Internals::create_encoded_video_track(ErrorOr<ByteBuffer> media)
 {
     static constexpr AK::Duration DEFAULT_FRAME_DURATION = AK::Duration::from_milliseconds(33);
@@ -2681,6 +2692,51 @@ GC::Ref<WebIDL::Promise> Internals::set_permission(Utf16String const& name, Utf1
     return apply_snapshot_then_resolve(window(), move(snapshot));
 }
 
+static StringView display_capture_outcome_description(Page::DisplayCaptureOutcome const& outcome)
+{
+    return outcome.visit(
+        [](ScreenCapture::DisplayCaptureGrant const& grant) {
+            switch (grant.kind) {
+            case ScreenCapture::SurfaceKind::Monitor:
+                return "granted monitor"sv;
+            case ScreenCapture::SurfaceKind::Window:
+                return "granted window"sv;
+            }
+            VERIFY_NOT_REACHED();
+        },
+        [](ScreenCapture::DisplayCaptureDenial denial) {
+            switch (denial) {
+            case ScreenCapture::DisplayCaptureDenial::CancelledByUser:
+                return "denied cancelled-by-user"sv;
+            case ScreenCapture::DisplayCaptureDenial::NotAllowed:
+                return "denied not-allowed"sv;
+            case ScreenCapture::DisplayCaptureDenial::NotAvailable:
+                return "denied not-available"sv;
+            case ScreenCapture::DisplayCaptureDenial::AnotherRequestPending:
+                return "denied another-request-pending"sv;
+            case ScreenCapture::DisplayCaptureDenial::Failed:
+                return "denied failed"sv;
+            }
+            VERIFY_NOT_REACHED();
+        });
+}
+
+WebIDL::ExceptionOr<GC::Ref<WebIDL::Promise>> Internals::request_display_capture(bool monitors, bool windows)
+{
+    if (!monitors && !windows)
+        return WebIDL::SimpleException { .type = WebIDL::SimpleExceptionType::TypeError, .message = "A display capture request offers monitors, windows, or both"_utf16 };
+
+    auto promise = WebIDL::create_promise_for(window());
+    auto& document = window().associated_document();
+    auto& settings = document.relevant_settings_object();
+    auto show_cursor = true;
+    page().request_display_capture(document.id(), { .offer_monitors = monitors, .offer_windows = windows }, show_cursor, GC::create_function(heap(), GC::captures(settings, promise), [](auto& settings, auto& promise, Page::DisplayCaptureOutcome outcome) {
+        HTML::TemporaryExecutionContext execution_context { settings };
+        WebIDL::resolve_promise(promise, Utf16String::from_utf8_without_validation(display_capture_outcome_description(outcome)));
+    }));
+    return promise;
+}
+
 bool Internals::audio_capture_is_pending()
 {
     return Audio::ClientConnection::capture_is_pending_for_testing();
@@ -3427,6 +3483,23 @@ Utf16String Internals::canvas_color_scheme()
     Layout::ForcedReadScope read { document };
     document.update_layout(DOM::UpdateLayoutReason::Debugging);
     return CSS::preferred_color_scheme_to_utf16_fly_string(document.canvas_color_scheme(read)).to_utf16_string();
+}
+
+String Internals::highlighted_source(DOM::Document const& document) const
+{
+    return highlight_source(document.url(), document.base_url(), document.source().to_utf8(), Syntax::Language::HTML);
+}
+
+Vector<Utf16String> Internals::debugger_sources(DOM::Document const& document) const
+{
+    Vector<Utf16String> sources;
+    auto const& registry = document.script_registry();
+    auto source = document.source();
+    for (auto const& entry : registry.scripts()) {
+        if (auto content = registry.script_content(entry.key, source.utf16_view()); content.has_value())
+            sources.append(move(content->text));
+    }
+    return sources;
 }
 
 Vector<String> Internals::image_request_urls(DOM::Document const& document) const

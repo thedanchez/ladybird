@@ -8,6 +8,7 @@
 
 #include <AK/HashMap.h>
 #include <AK/HashTable.h>
+#include <AK/Math.h>
 #include <AK/Optional.h>
 #include <AK/Utf16FlyString.h>
 #include <AK/Utf16String.h>
@@ -16,7 +17,7 @@
 #include <LibGC/Forward.h>
 #include <LibGC/Root.h>
 #include <LibGC/Weak.h>
-#include <LibWeb/Bindings/MediaStreamConstraints.h>
+#include <LibScreenCapture/DisplayCaptureRequest.h>
 #include <LibWeb/DOM/EventTarget.h>
 #include <LibWeb/MediaCapture/MediaStreamTrack.h>
 #include <LibWeb/WebIDL/CallbackType.h>
@@ -24,13 +25,9 @@
 
 namespace Web::MediaCapture {
 
+class DisplayCaptureVideoSource;
 class MediaDeviceInfo;
 class MediaStream;
-
-using ConstrainDOMStringParameters = Bindings::ConstrainDOMStringParameters;
-using MediaStreamConstraints = Bindings::MediaStreamConstraints;
-using MediaTrackConstraints = Bindings::MediaTrackConstraints;
-using MediaTrackSupportedConstraints = Bindings::MediaTrackSupportedConstraints;
 
 // https://w3c.github.io/mediacapture-main/#dfn-required-constraints
 struct DeviceIdConstraint final {
@@ -39,14 +36,21 @@ struct DeviceIdConstraint final {
     bool is_required { false };
 };
 
+struct RequiredRange final {
+    bool contains(double value) const { return value >= min && value <= max; }
+
+    double min { -AK::Infinity<double> };
+    double max { AK::Infinity<double> };
+};
+
 // What a getUserMedia() call wants of its "video": which camera, and what to ask it for.
 struct VideoRequest final {
     Optional<DeviceIdConstraint> device_id_constraint;
     Camera::StreamRequest stream_request;
     // What the constraints require of the track's settings, which the camera is only asked to come close to.
-    decltype(MediaTrackConstraints::width) width;
-    decltype(MediaTrackConstraints::height) height;
-    decltype(MediaTrackConstraints::frame_rate) frame_rate;
+    RequiredRange width;
+    RequiredRange height;
+    RequiredRange frame_rate;
 };
 
 // https://w3c.github.io/mediacapture-main/#mediadevices
@@ -55,22 +59,23 @@ class MediaDevices final : public DOM::EventTarget {
     GC_DECLARE_ALLOCATOR(MediaDevices);
 
 public:
-    // Ends every live track whose device the document may no longer use: the microphone's, the camera's, or both.
+    // Ends every live track whose device the document may no longer use: the microphone's, the camera's, or both. A
+    // track of a display is held to no permission.
     void end_tracks_without_permission();
     void track_was_cloned(Badge<TrackMedia>, MediaStreamTrack& clone);
     void track_source_ended(Badge<TrackMedia>, MediaStreamTrack&);
     HTML::Window& window() const { return m_window; }
     // getUserMedia() waits while the page lacks system focus, and the Window sees no event when that changes.
     void system_focus_changed();
-    // Whether a track of the camera or the microphone is live.
+    // Whether a track of the camera, the microphone or a display is live.
     bool is_capturing() const;
 
     [[nodiscard]] static GC::Ref<MediaDevices> create(HTML::Window&);
     void stop_all_sources();
 
-    MediaTrackSupportedConstraints get_supported_constraints();
     void enumerate_devices(GC::Ref<WebIDL::Promise>);
-    void get_user_media(Optional<MediaStreamConstraints> const& constraints, GC::Ref<WebIDL::Promise>);
+    void get_user_media(GC::Ref<WebIDL::Promise>, bool audio_requested, Optional<DeviceIdConstraint>, Optional<VideoRequest>);
+    void get_display_media(GC::Ref<WebIDL::Promise>, bool offers_monitors, ScreenCapture::StreamConfiguration);
 
 private:
     struct StoredDevice final {
@@ -103,6 +108,7 @@ private:
     bool microphone_information_can_be_exposed();
     bool can_use_microphone_feature() const;
     bool can_use_camera_feature() const;
+    bool can_use_display_capture_feature() const;
     bool device_information_can_be_exposed();
     bool device_enumeration_can_proceed();
     bool get_user_media_can_proceed() const;
@@ -117,6 +123,12 @@ private:
     void acquire_video_track(GC::Ref<WebIDL::Promise>, GC::Ref<MediaStream>, VideoRequest);
     // Rejects the promise and stops any tracks acquired before the failure.
     void fail_get_user_media(WebIDL::Promise&, MediaStream&, GC::Ref<WebIDL::DOMException>);
+    // Has the display that the user selected captured for the session, and resolves the promise once a track shows it.
+    void start_display_capture(GC::Ref<WebIDL::Promise>, ScreenCapture::DisplayCaptureGrant, ScreenCapture::StreamConfiguration const&);
+    void finish_display_capture(WebIDL::Promise&, u64 session_id, MediaStreamTrack&, DisplayCaptureVideoSource&, GC::Ptr<WebIDL::DOMException> failure);
+    // Rejects the promise of a display capture whose session was granted, which the browser keeps live until it hears
+    // that the page is done with it.
+    void reject_granted_display_capture(WebIDL::Promise&, u64 session_id, GC::Ref<WebIDL::DOMException>);
     void process_pending_enumerate_devices_requests();
     void process_pending_get_user_media_requests();
     GC::RootVector<GC::Ref<MediaDeviceInfo>> create_list_of_device_info_objects(Vector<StoredDevice> const& device_list);
@@ -174,3 +186,4 @@ private:
 
 GC_UNTRACED_CAPTURE(Web::MediaCapture::DeviceIdConstraint);
 GC_UNTRACED_CAPTURE(Web::MediaCapture::VideoRequest);
+GC_UNTRACED_CAPTURE(ScreenCapture::StreamConfiguration);

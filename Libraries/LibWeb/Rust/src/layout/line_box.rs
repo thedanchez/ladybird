@@ -54,7 +54,6 @@ impl StaticPositionMarker {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct InlineBoxBaseline {
-    pub(crate) box_: Node,
     pub(crate) baseline: CssPixels,
     pub(crate) accumulated_vertical_shift: CssPixels,
 }
@@ -113,7 +112,7 @@ pub(crate) struct LineBoxData {
     pub(crate) start: super::fragmentation::LinePosition,
     pub(crate) fragments: Vec<line_box_fragment::LineBoxFragmentData>,
     pub(crate) static_position_markers: Vec<StaticPositionMarker>,
-    pub(crate) inline_box_baselines: Vec<InlineBoxBaseline>,
+    pub(crate) inline_box_baselines: HashMap<Node, InlineBoxBaseline>,
     /// The inline boxes that are on the line whether or not a fragment on it belongs to them. One that no fragment
     /// belongs to takes part in the height and alignment of the line box by its strut (a box as wide as nothing, with
     /// its font and line height) — but only where the line holds content or ends in a forced break.
@@ -172,7 +171,7 @@ impl LineBoxData {
             start,
             fragments: Vec::new(),
             static_position_markers: Vec::new(),
-            inline_box_baselines: Vec::new(),
+            inline_box_baselines: HashMap::default(),
             inline_box_struts: Vec::new(),
             text_overflow_elision: None,
             block_level_box: None,
@@ -236,6 +235,8 @@ impl LineBoxData {
         }
         if let Some(glyphs) = glyphs.as_ref()
             && !text_align_is_justify
+            && leading_margin == CssPixels::default()
+            && leading_size == CssPixels::default()
             && let Some(last) = self.fragments.last_mut()
             && !last.has_soft_wrap_opportunity_after
             && last.layout_node == layout_node
@@ -575,22 +576,14 @@ impl LineBoxData {
         baseline: CssPixels,
         accumulated_vertical_shift: CssPixels,
     ) -> bool {
-        if self.inline_box_baselines.iter().any(|entry| entry.box_ == box_) {
+        let std::collections::hash_map::Entry::Vacant(entry) = self.inline_box_baselines.entry(box_) else {
             return false;
-        }
-        self.inline_box_baselines.push(InlineBoxBaseline {
-            box_,
+        };
+        entry.insert(InlineBoxBaseline {
             baseline,
             accumulated_vertical_shift,
         });
         true
-    }
-
-    pub(crate) fn inline_box_baseline(&self, box_: Node) -> Option<InlineBoxBaseline> {
-        self.inline_box_baselines
-            .iter()
-            .find(|entry| entry.box_ == box_)
-            .copied()
     }
 
     /// Puts `box_` on the line, with its content beginning `leading_edges` past the content the line holds so far.
@@ -747,6 +740,35 @@ impl LineBoxData {
 
     pub(crate) fn trailing_whitespace_inline_size(&mut self) -> CssPixels {
         self.calculate_or_trim_trailing_whitespace(false)
+    }
+
+    /// Compresses the line to `inline_size` where it is longer, by drawing its fragments and their glyphs narrower.
+    // https://drafts.csswg.org/css-writing-modes-4/#text-combine-compression
+    // "The UA must ensure that the combined advance width of the composition fits within 1em by compressing the
+    //  combined text if necessary. [...] the UA may use any means to compress the text, including [...] scaling the
+    //  text geometrically [...]"
+    pub(crate) fn compress_to_inline_size(&mut self, inline_size: CssPixels) {
+        if self.inline_length <= inline_size || inline_size <= CssPixels::default() {
+            return;
+        }
+        let scale = inline_size.to_float() / self.inline_length.to_float();
+        let scaled = |length: CssPixels| CssPixels::nearest_value_for_f32(length.to_float() * scale);
+        for fragment in &mut self.fragments {
+            fragment.record.inline_offset = scaled(fragment.record.inline_offset);
+            fragment.record.inline_length = scaled(fragment.record.inline_length);
+            for whitespace in [
+                &mut fragment.trailing_whitespace,
+                &mut fragment.record.trimmed_trailing_whitespace,
+            ] {
+                whitespace.inline_size = scaled(whitespace.inline_size);
+                whitespace.ascii_inline_size = scaled(whitespace.ascii_inline_size);
+            }
+            if let Some(glyphs) = &mut fragment.glyphs {
+                glyphs.horizontal_scale *= scale;
+            }
+        }
+        self.hanging_space_inline_size = scaled(self.hanging_space_inline_size);
+        self.inline_length = inline_size;
     }
 
     pub(crate) fn trim_trailing_whitespace(&mut self) {

@@ -75,6 +75,46 @@ private:
     WeakPtr<BrowsingSession> m_session;
 };
 
+class SessionAuthenticationEntries final : public Web::Fetch::Engine::AuthenticationEntries {
+public:
+    explicit SessionAuthenticationEntries(BrowsingSession& session)
+        : m_session(session)
+    {
+    }
+
+    virtual void look_up(Web::Fetch::Infrastructure::FetchParams const& fetch_params, URL::URL const& url, ByteString const& realm, Function<void(Optional<u64> entry_id)> on_answer) override
+    {
+        Optional<u64> entry_id;
+        auto site = top_level_site(fetch_params);
+        if (auto session = m_session.strong_ref(); session && site.has_value())
+            entry_id = session->authentication_store.entry_for_realm(*site, url, realm);
+        on_answer(entry_id);
+    }
+
+    // Navigating prompts for a navigation request, and no other fetch of this process has a user to prompt.
+    virtual Function<void()> prompt(Web::Fetch::Infrastructure::FetchParams const&, URL::URL const&, ByteString const&, Function<void(Optional<u64> entry_id)> on_complete) override
+    {
+        on_complete({});
+        return [] { };
+    }
+
+    virtual void store_url_credentials(Web::Fetch::Infrastructure::FetchParams const& fetch_params, URL::URL const& url, ByteString const& realm) override
+    {
+        auto site = top_level_site(fetch_params);
+        if (auto session = m_session.strong_ref(); session && site.has_value())
+            session->authentication_store.set_credentials(*site, url, realm, AuthenticationStore::credentials_of(url));
+    }
+
+private:
+    static Optional<Utf16String> top_level_site(Web::Fetch::Infrastructure::FetchParams const& fetch_params)
+    {
+        auto network_isolation_key = Web::Fetch::Infrastructure::determine_the_network_partition_key(fetch_params.request());
+        return network_isolation_key.map([](auto const& key) { return key.top_level_site; });
+    }
+
+    WeakPtr<BrowsingSession> m_session;
+};
+
 }
 
 Web::Fetch::Engine::FetchExecutor& fetch_executor(BrowsingSession& session)
@@ -83,6 +123,7 @@ Web::Fetch::Engine::FetchExecutor& fetch_executor(BrowsingSession& session)
         Web::Fetch::Engine::FetchExecutorServices services {
             .event_loop = Core::EventLoop::current_weak(),
             .known_hsts_host_provider = make_ref_counted<SessionKnownHSTSHostProvider>(session),
+            .authentication_entries = make_ref_counted<SessionAuthenticationEntries>(session),
             .preflight_cache = make_ref_counted<Web::Fetch::Infrastructure::PreflightCache>(),
         };
         auto engine = make<Web::Fetch::Fetching::FetchEngine>(ui_process_network_activity_observers(), make<Web::Fetch::Engine::FetchEngineRecords::Agent>());
@@ -122,7 +163,7 @@ NetworkLoader::ClientProvider NetworkLoader::client_provider_for(BrowsingSession
         if (previous_client && sites.has_value() && previous_client->sites() == sites && previous_client->client().is_open()) {
             auto id = previous_client->client_id();
             auto instance = RequestServerManager::the().instance_for_client(id);
-            if (instance && &instance->session() == session.ptr() && instance->navigation_client_matches(id, performance_owner, frame))
+            if (instance && instance->session() == session.ptr() && instance->navigation_client_matches(id, performance_owner, frame))
                 return NonnullRefPtr { *previous_client };
         }
         return PartitionedRequestServerClient::connect(*session, sites, performance_owner, frame);
@@ -221,7 +262,7 @@ RefPtr<Web::Fetch::Engine::NetworkTransportHandle> NetworkLoader::load_over_the_
             m_silent_auth_cookie_status = HTTP::Cookie::SameSiteStatus::CrossSite;
         request.set_same_site_context({ .status = *m_silent_auth_cookie_status, .is_top_level_navigation = false, .is_safe_method = request.same_site_context().is_safe_method });
     }
-    auto protocol_request = client->client().start_request(request.method(), request.url().value(), request.same_site_context(), *headers, request.body(), request.cache_mode(), request.include_credentials(), transfer_lease, {}, Requests::RequestClient::CacheMissNotification::No, originating_page_id, request.network_isolation_key(), request.web_request_type(), request.web_request_document_url(), {}, {}, request.redirect_chain_id(), request.allows_http_authentication());
+    auto protocol_request = client->client().start_request(request.method(), request.url().value(), request.same_site_context(), *headers, request.body(), request.cache_mode(), request.include_credentials(), transfer_lease, {}, Requests::RequestClient::CacheMissNotification::No, originating_page_id, request.network_isolation_key(), request.web_request_type(), request.web_request_document_url(), {}, {}, request.redirect_chain_id(), request.allows_http_authentication(), request.authentication_entry_id());
     if (!protocol_request) {
         on_complete(false, {}, "Failed to start network request"sv, {});
         return nullptr;
@@ -519,15 +560,12 @@ NonnullRefPtr<FetchController> fetch(BrowsingSession& session, NonnullRefPtr<Web
     //     2. Append record to request's client's fetch group's fetch records.
     // AD-HOC: A client another process hosts has its fetch group there.
 
-    // AD-HOC: The blob URL entry of request's URL is resolved when the fetch starts, from the session's store.
-    if (auto const& url = request->url(); url.scheme() == "blob"sv && session.blob_url_store) {
-        Optional<URL::BlobURLEntry::Token> token;
-        if (auto const& entry = url.blob_url_entry(); entry.has_value()) {
-            if (auto const* blob = entry->object.get_pointer<URL::BlobURLEntry::Blob>())
-                token = blob->token;
-        }
-        auto url_string = Utf16String::from_utf8(url.serialize(URL::ExcludeFragment::Yes));
-        fetch_params->set_blob_url_entry(session.blob_url_store->resolve(url_string, token, &controller->m_blob_content_script_precursor));
+    auto& url_list = request->url_list();
+    for (size_t i = 0; i < url_list.size(); ++i) {
+        if (i == 0)
+            fetch_params->set_blob_url_entry(rebind_blob_url_entry(session.blob_url_store.ptr(), url_list[i], &controller->m_blob_content_script_precursor));
+        else
+            (void)rebind_blob_url_entry(session.blob_url_store.ptr(), url_list[i]);
     }
 
     // 17. Run main fetch given fetchParams.

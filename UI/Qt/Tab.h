@@ -21,6 +21,7 @@
 #include <LibWebCommon/Page/ScreenWakeLockState.h>
 #include <LibWebView/FileDownloader.h>
 #include <LibWebView/Settings.h>
+#include <LibWebView/SingleWordHostLookup.h>
 #include <LibWebView/TabPerformanceStats.h>
 #include <UI/Qt/FindInPageWidget.h>
 #include <UI/Qt/LocationEdit.h>
@@ -46,6 +47,7 @@ class BookmarkPopover;
 class BrowserWindow;
 enum class ChromeIcon;
 class MessagePopover;
+class NotificationBar;
 class PageDialogs;
 class PagePrompts;
 
@@ -203,6 +205,8 @@ private:
     void initialize(Optional<u64> hub_view_id);
     FindInPageWidget& ensure_find_in_page();
 
+    void dismiss_host_suggestion();
+    void show_host_suggestion(URL::URL const&);
     void location_edit_return_pressed(String, Optional<URL::URL>, WebView::OmniboxDestinationKind);
     virtual void resizeEvent(QResizeEvent*) override;
     virtual void hideEvent(QHideEvent*) override;
@@ -217,6 +221,8 @@ private:
     void refresh_site_settings_popover();
     void show_zoom_popover(QAction& zoom_level);
     void show_translation_menu();
+    void describe_display_sharing();
+    void show_display_sharing_menu();
 
     void update_chrome_style();
     void update_tab_title();
@@ -238,10 +244,18 @@ private:
     QTimer* m_content_blocking_update_timer { nullptr };
     QPointer<Popover> m_zoom_popover;
     QPointer<QMenu> m_translation_menu;
+    QPointer<QMenu> m_display_sharing_menu;
     QPointer<BookmarkPopover> m_bookmark_popover;
     QPointer<Tab> m_tab_to_activate_on_close;
     QPointer<LocationEdit> m_location_edit;
     WebContentView* m_view { nullptr };
+    struct SingleWordSearch {
+        URL::URL search_url;
+        String input;
+    };
+    Optional<SingleWordSearch> m_single_word_search;
+    WebView::SingleWordHostLookup m_host_lookup;
+    NotificationBar* m_host_suggestion { nullptr };
     FindInPageWidget* m_find_in_page { nullptr };
     Optional<WakeLock::DisplaySleepInhibitor> m_screen_display_sleep_inhibitor;
     BrowserWindow* m_window { nullptr };

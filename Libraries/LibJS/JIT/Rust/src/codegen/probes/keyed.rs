@@ -127,7 +127,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         let CacheRegisters { object, entry, .. } = registers;
         self.masm.load64(entry, &property);
         self.branch_on_tag(Condition::Equal, entry, value::ACCESSOR_TAG, entry, miss);
-        self.masm.store64(&property, source);
+        self.store_value_in_cell(&property, source);
         self.masm.jump(done);
         let Some(addition) = addition else {
             return;
@@ -224,6 +224,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             KeyName::Value(key) => {
                 self.branch_on_tag(Condition::NotEqual, key, value::STRING_TAG, scratch, miss);
                 self.emit_unbox_cell(name, key);
+                self.branch_if_string_is_deferred(name, miss);
                 self.masm
                     .load64(name, &Address::new(name, layout.primitive_string_storage as i32));
             }
@@ -478,7 +479,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         let property = self.keyed_cache_property_address(object, entry, shape);
         self.masm.load64(entry, &property);
         self.branch_on_tag(Condition::Equal, entry, value::ACCESSOR_TAG, entry, fail);
-        self.masm.store64(&property, source);
+        self.store_value_in_cell(&property, source);
         self.masm.jump(stored);
 
         self.masm.bind(add);
@@ -544,8 +545,8 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
     /// where the VM can tell without running code. Inline: own properties
     /// the VM's keyed lookup cache has for the shape and a string key,
     /// absent ones of plain objects (which have only the properties of
-    /// their shape), and for `in`, elements of packed or holey storage.
-    /// The runtime's helper answers out of line otherwise.
+    /// their shape), and elements of packed or holey storage. The
+    /// runtime's helper answers out of line otherwise.
     pub(in crate::codegen) fn emit_probe_has_property(&mut self, node: NodeId, own: bool) {
         let (object, key, output) = (self.input(node, 0), self.input(node, 1), self.output(node));
         let scratch = self.pinned.scratch;
@@ -582,7 +583,14 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             );
             self.masm.bind(probe_cache);
         }
-        if !own {
+        // NB: An element of the storage is an own property. A constant key
+        //     that is no int32 names none.
+        let key_node = self.graph.node(node).inputs[1];
+        if self
+            .graph
+            .constant_value(key_node)
+            .is_none_or(|bits| value::tag(bits) == value::INT32_TAG)
+        {
             self.emit_has_element(object, key, &registers, output, probe, done);
         }
         if self.emit_vm_keyed_cache_entry(

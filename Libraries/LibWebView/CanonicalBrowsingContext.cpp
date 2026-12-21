@@ -18,7 +18,7 @@
 namespace WebView {
 
 // https://html.spec.whatwg.org/multipage/browsers.html#determining-the-creation-sandboxing-flags
-Web::HTML::SandboxingFlagSet determine_the_creation_sandboxing_flags(CanonicalBrowsingContext const& browsing_context, Optional<Web::HTML::ReplicatedContainerState const&> embedder)
+Web::HTML::SandboxingFlagSet determine_the_creation_sandboxing_flags(CanonicalBrowsingContext const& browsing_context, Optional<CanonicalNavigableContainer const&> embedder)
 {
     // To determine the creation sandboxing flags for a browsing context browsing context, given null or an element
     // embedder, return the union of the flags that are present in the following sandboxing flag sets:
@@ -29,11 +29,11 @@ Web::HTML::SandboxingFlagSet determine_the_creation_sandboxing_flags(CanonicalBr
 
     // - If embedder is an element, then: the flags set on embedder's iframe sandboxing flag set.
     // - If embedder is an element, then: the flags set on embedder's node document's active sandboxing flag set.
-    return embedder->iframe_sandboxing_flag_set | embedder->document_active_sandboxing_flag_set;
+    return embedder->element.iframe_sandboxing_flag_set | embedder->node_document->active_sandboxing_flag_set();
 }
 
 // https://html.spec.whatwg.org/multipage/document-sequences.html#creating-a-new-browsing-context
-CanonicalBrowsingContext::BrowsingContextAndDocument CanonicalBrowsingContext::create_a_new_browsing_context_and_document(CanonicalDocument const* creator, Optional<Web::HTML::ReplicatedContainerState const&> embedder, CanonicalBrowsingContextGroup& group, Web::HTML::CrossProcessId document_id, Optional<Web::HTML::EnvironmentId> environment_id, Optional<URL::Origin> given_origin, Web::HTML::SandboxingFlagSet popup_sandboxing_flags)
+CanonicalBrowsingContext::BrowsingContextAndDocument CanonicalBrowsingContext::create_a_new_browsing_context_and_document(CanonicalDocument const* creator, Optional<CanonicalNavigableContainer const&> embedder, CanonicalBrowsingContextGroup& group, Web::HTML::CrossProcessId document_id, Optional<Web::HTML::EnvironmentId> environment_id, Optional<URL::Origin> given_origin, Web::HTML::SandboxingFlagSet popup_sandboxing_flags)
 {
     // 1. Let browsingContext be a new browsing context.
     auto browsing_context = adopt_ref(*new CanonicalBrowsingContext);
@@ -61,23 +61,27 @@ CanonicalBrowsingContext::BrowsingContextAndDocument CanonicalBrowsingContext::c
     // 7. Let origin be the result of determining the origin given about:blank, sandboxFlags, and creatorOrigin.
     // NB: An origin determined earlier, by the UI process for a traversable's first document or by a process creating
     //     the document before the UI process hears of it, is taken when determining the origin could have given it:
-    //     creatorOrigin, or a new opaque origin that no document holds.
+    //     creatorOrigin, or a new opaque origin that no document holds. Only its identity is taken: the rest of the
+    //     origin is what determining the origin gave here, since the process that sent it may be compromised.
+    // FIXME: Every origin a WebContent process sends can carry an opaque origin's type and precursor origin that the
+    //        UI process never gave it, and is_same_origin() only compares nonces. Resolve such origins against the
+    //        origins the UI process has given that process, instead of checking them at each place that takes one.
     auto about_blank = URL::about_blank();
     auto is_a_new_opaque_origin = has_flag(sandbox_flags, Web::HTML::SandboxingFlagSet::SandboxedOrigin) || !creator_origin.has_value();
     auto origin = Web::HTML::determine_the_origin(about_blank, sandbox_flags, move(creator_origin));
-    if (given_origin.has_value()) {
-        auto could_be_determined = is_a_new_opaque_origin
-            ? given_origin->is_opaque() && !CanonicalTraversable::is_origin_held_by_a_document(*given_origin)
-            : given_origin->is_same_origin(origin);
-        if (could_be_determined)
-            origin = given_origin.release_value();
+    if (given_origin.has_value() && is_a_new_opaque_origin && given_origin->is_opaque() && !CanonicalTraversable::is_origin_held_by_a_document(*given_origin)) {
+        VERIFY(origin.is_opaque());
+        auto opaque_data = origin.opaque_data();
+        opaque_data.nonce = given_origin->opaque_data().nonce;
+        origin = URL::Origin { move(opaque_data) };
     }
+    // NB: Otherwise, a given origin that could have been determined is creatorOrigin, which origin already is.
 
     // 8. Let permissionsPolicy be the result of creating a permissions policy given embedder and origin.
     // NB: embedder's node document is creator, and the process holding embedder reports its container policy.
     Optional<Web::PermissionsPolicy::NavigableContainerPolicyInputs> container;
     if (embedder.has_value())
-        container.emplace(creator->permissions_policy(), creator->origin(), embedder->container_policy);
+        container.emplace(creator->permissions_policy(), creator->origin(), embedder->element.container_policy);
     auto permissions_policy = Web::PermissionsPolicy::create_a_permissions_policy_for_a_navigable(container, origin);
 
     // 9. Let agent be the result of obtaining a similar-origin window agent given origin, group, and false.
@@ -93,8 +97,9 @@ CanonicalBrowsingContext::BrowsingContextAndDocument CanonicalBrowsingContext::c
     //     1. If embedder is non-null, then return embedder's relevant settings object's top-level creation URL.
     //     2. If creator is non-null, then return creator's relevant settings object's top-level creation URL.
     //     3. Return about:blank.
+    // AD-HOC: A popup does not take its creator's top-level creation URL: https://github.com/whatwg/html/pull/13110
     // NB: An embedder's relevant settings object is that of its node document, which is creator.
-    auto top_level_creation_url = creator ? creator->relevant_global_object().relevant_settings_object().top_level_creation_url().value() : about_blank;
+    auto top_level_creation_url = embedder.has_value() ? creator->relevant_global_object().relevant_settings_object().top_level_creation_url().value() : about_blank;
 
     // 13. Set up a window environment settings object with about:blank, realm execution context, null,
     //     topLevelCreationURL, and topLevelOrigin.
@@ -120,7 +125,7 @@ CanonicalBrowsingContext::BrowsingContextAndDocument CanonicalBrowsingContext::c
     // 16. Let iframeReferrerPolicy be the result of determining the iframe element referrer policy given embedder.
     // NB: The process holding embedder reports that policy with its container state.
     if (embedder.has_value())
-        document->set_iframe_referrer_policy(embedder->iframe_referrer_policy);
+        document->set_iframe_referrer_policy(embedder->element.iframe_referrer_policy);
 
     // 19. If creator is non-null:
     //     2. Set document's policy container to a clone of creator's policy container.

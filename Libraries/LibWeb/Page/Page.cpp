@@ -46,7 +46,6 @@
 #include <LibWeb/HTML/HistoryExecutor.h>
 #include <LibWeb/HTML/LocalTraversableNavigable.h>
 #include <LibWeb/HTML/NavigableContainer.h>
-#include <LibWeb/HTML/Navigator.h>
 #include <LibWeb/HTML/OffscreenCanvas.h>
 #include <LibWeb/HTML/RemoteNavigable.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
@@ -191,6 +190,7 @@ void Page::visit_edges(GC::Cell::Visitor& visitor)
     for (auto const& request : m_pending_geolocation_requests)
         visitor.visit(request.value.callback);
     visitor.visit(m_pending_permission_requests);
+    visitor.visit(m_pending_display_capture_requests);
     visitor.visit(m_pending_make_credential_requests);
     visitor.visit(m_pending_get_assertion_requests);
     visitor.visit(m_notifications_list);
@@ -259,10 +259,8 @@ void Page::system_focus_changed()
         auto window = document->window();
         if (!window)
             continue;
-        if (auto navigator = window->navigator_if_created(); navigator) {
-            if (auto media_devices = navigator->media_devices_if_created())
-                media_devices->system_focus_changed();
-        }
+        if (auto media_devices = window->media_devices_if_created())
+            media_devices->system_focus_changed();
     }
 
     if (auto focused_navigable = hosted_focused_navigable()) {
@@ -1317,7 +1315,7 @@ GC::Ptr<HTML::LocalNavigable> Page::fullscreen_element_and_its_containers(GC::Re
         // 3. If element is this and this is an iframe element, then set element's iframe fullscreen flag.
         if (fullscreen_element == element && element_is_requested_element == ElementIsRequestedElement::Yes) {
             if (auto* iframe = as_if<HTML::HTMLIFrameElement>(*fullscreen_element))
-                iframe->set_iframe_fullscreen_flag(true);
+                DOM::RustFFI::rust_html_iframe_element_set_fullscreen_flag(iframe);
         }
 
         // 4. Fullscreen element within doc.
@@ -1518,10 +1516,10 @@ void Page::alert_closed()
     }
 }
 
-bool Page::did_request_before_unload(String const& source, HTML::EventLoop& event_loop)
+bool Page::did_request_before_unload(HTML::CrossProcessId check_id, String const& source, HTML::EventLoop& event_loop)
 {
     m_pending_dialog = PendingDialog::BeforeUnload;
-    m_client->page_did_request_before_unload(source);
+    m_client->page_did_request_before_unload(check_id, source);
 
     return spin_event_loop_until_dialog_closed<&Page::m_pending_before_unload_response>(*this, &event_loop);
 }
@@ -2048,6 +2046,20 @@ void Page::permission_request_completed(u64 request_id, Web::Permissions::Effect
 {
     if (auto callback = m_pending_permission_requests.take(request_id); callback.has_value())
         callback.value()->function()(state);
+}
+
+void Page::request_display_capture(HTML::CrossProcessId requesting_document_id, ScreenCapture::SelectionOptions options, bool show_cursor, DisplayCaptureCallback callback)
+{
+    VERIFY(options.offer_monitors || options.offer_windows);
+    auto request_id = m_next_display_capture_request_id++;
+    m_pending_display_capture_requests.set(request_id, callback);
+    client().page_did_request_display_capture(request_id, requesting_document_id, options, show_cursor);
+}
+
+void Page::display_capture_request_completed(u64 request_id, DisplayCaptureOutcome outcome)
+{
+    if (auto callback = m_pending_display_capture_requests.take(request_id); callback.has_value())
+        callback.value()->function()(move(outcome));
 }
 
 void Page::add_unloading_canceled_check(Badge<HTML::CheckUnloadingCanceledState>, GC::Ref<HTML::CheckUnloadingCanceledState> check)
@@ -3166,8 +3178,16 @@ void Page::set_find_in_page_active_match(GC::Ptr<DOM::Range> active_match)
 void Page::enqueue_fullscreen_enter(GC::Ref<DOM::Element> element, GC::Ref<DOM::Document> pending_doc, DOM::RequestFullscreenError error, GC::Ptr<WebIDL::Promise> promise, Fullscreen::RequestType request_type)
 {
     m_pending_fullscreen_operations.enqueue(PendingFullscreenEnter { element, pending_doc, error, promise, request_type });
-    // NOTE: Processing is deferred because the spec says "run the remaining steps in parallel",
-    //       meaning the caller's synchronous JS should complete before we process the operation.
+    // NB: If this request is first in line and must wait for the UI process, we can send it while the caller's
+    //     script is still running. Processing stops at step 8 until the UI process answers.
+    if (m_pending_fullscreen_operations.size() == 1
+        && error == DOM::RequestFullscreenError::False
+        && m_viewport_is_fullscreen == ViewportIsFullscreen::No) {
+        process_pending_fullscreen_operations();
+        return;
+    }
+
+    // NB: Otherwise defer processing so we don't settle the promise synchronously.
     Platform::EventLoopPlugin::the().deferred_invoke(GC::create_function(GC::Heap::the(), GC::captures(*this), [](Page& self) {
         self.process_pending_fullscreen_operations();
     }));
@@ -3351,6 +3371,11 @@ void Page::set_viewport_is_fullscreen(ViewportIsFullscreen is_fullscreen)
 {
     if (m_viewport_is_fullscreen == is_fullscreen)
         return;
+
+    // NB: Resolving a fullscreen promise can run script that reads the new viewport dimensions immediately.
+    if (has_local_traversable())
+        local_traversable()->take_viewport_size_held_for_rendering_update_in_flight();
+
     m_viewport_is_fullscreen = is_fullscreen;
     m_fullscreen_ipc_sent_to_ui = false;
     process_pending_fullscreen_operations();
@@ -3397,12 +3422,12 @@ Optional<MediaSession::MediaSessionState> PageClient::page_did_request_now_playi
     return {};
 }
 
-void PageClient::request_navigation_start(HTML::LocalNavigable&, NavigationTarget, URL::URL const&, Utf16String, Optional<HTML::NavigationStartRequest>)
+void PageClient::request_navigation_start(HTML::LocalNavigable&, URL::URL const&, Utf16String, Optional<HTML::NavigationStartRequest>)
 {
     VERIFY_NOT_REACHED();
 }
 
-void PageClient::changing_navigable_history_job_reached_population(HTML::CrossProcessId, HTML::CrossProcessId, HTML::NavigationSourceSnapshot)
+void PageClient::changing_navigable_history_job_reached_population(HTML::CrossProcessId, HTML::CrossProcessId, Optional<HTML::NavigationSourceSnapshot>)
 {
     VERIFY_NOT_REACHED();
 }
@@ -3617,7 +3642,7 @@ void Page::when_translation_settled(GC::Ref<GC::Function<void()>> callback)
     notify_translation_progress();
 }
 
-NonnullRefPtr<Camera::CaptureStream::CreatePromise> PageClient::create_camera_capture_stream(StringView, Camera::StreamRequest, Camera::CaptureStream::FrameCallback)
+NonnullRefPtr<Camera::CaptureStream::CreatePromise> PageClient::create_camera_capture_stream(StringView, Camera::StreamRequest)
 {
     return Camera::CaptureStream::CreatePromise::rejected(Error::from_errno(EIO));
 }

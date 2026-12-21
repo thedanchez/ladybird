@@ -90,10 +90,10 @@
                     "HTML::HTMLUListElement": "shell",
                     "HTML::HTMLUnknownElement": "shell",
                     "HTML::NavigableContainer": {
-                        "HTML::HTMLEmbedElement": {},
-                        "HTML::HTMLFrameElement": {},
-                        "HTML::HTMLIFrameElement": {},
-                        "HTML::HTMLObjectElement": {}
+                        "HTML::HTMLEmbedElement": ["shell", "post-connection steps", "removing steps", "adopting steps"],
+                        "HTML::HTMLFrameElement": ["shell", "post-connection steps", "removing steps"],
+                        "HTML::HTMLIFrameElement": ["shell", "inlines", "post-connection steps", "removing steps"],
+                        "HTML::HTMLObjectElement": ["shell", "removing steps", "adopting steps"]
                     }
                 },
                 "MathML::MathMLElement": {

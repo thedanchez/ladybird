@@ -27,6 +27,7 @@ from Generators.libweb_bindings.named_and_indexed_properties import interface_su
 from Generators.libweb_bindings.named_and_indexed_properties import legacy_platform_object_info_functions
 from Generators.libweb_bindings.overload_resolution import parameter_list_length
 from Generators.libweb_bindings.rust_bindings import direct_getter_fields
+from Generators.libweb_bindings.rust_bindings import rust_host_class_flag
 from Generators.libweb_bindings.rust_bindings import wrapper_class_path
 from Generators.libweb_bindings.rust_bindings import write_rust_host_class
 from Generators.libweb_bindings.rust_bindings import write_rust_wrapper_host_class
@@ -75,12 +76,6 @@ def snake(interface: Interface) -> str:
 
 def upper(interface: Interface) -> str:
     return snake(interface).upper()
-
-
-def html_constructor_interface_symbol(interface: Interface) -> str:
-    """The C symbol of the HTMLConstructorInterface of an interface implemented in C++ with an [HTMLConstructor], which
-    the C++ bindings define, see constructors.write_html_constructor()."""
-    return f"web_bindings_{snake(interface)}_html_constructor_interface"
 
 
 def direct_getter_offset_symbol(interface: Interface, attribute: Attribute) -> str:
@@ -420,17 +415,21 @@ fn initialize_{name}_constructor(vm: &Vm, _realm: Gc<Realm>, object: Gc<Object>)
         return function
 
     def write_html_constructor(self, interface: Interface) -> str:
-        symbol = html_constructor_interface_symbol(interface)
+        if interface.constructors[0].parameters:
+            raise RuntimeError(f"Unsupported [HTMLConstructor] with parameters on '{interface.name}'")
+        constant = f"{upper(interface)}_HTML_CONSTRUCTOR_INTERFACE"
         function = f"construct_{snake(interface)}"
         self.out.write(
             f"""
-unsafe extern "C" {{
-    static {symbol}: HtmlConstructorInterface;
-}}
+static {constant}: HtmlConstructorInterface = HtmlConstructorInterface {{
+    name: "{interface.name}",
+    interface_name: {self.value(interface.name)},
+    element_class: NodeClassId::{interface.name},
+}};
 
 unsafe extern "C" fn {function}(_constructor: *mut c_void, new_target: *mut c_void) -> RawNativeFunctionResult {{
-    // SAFETY: The runtime passes the new target of a construction, and the C++ bindings define the interface.
-    unsafe {{ construct_with_html_constructor(new_target, &{symbol}) }}
+    // SAFETY: The runtime passes the new target of a construction, and the interface is this one.
+    unsafe {{ construct_with_html_constructor(new_target, &{constant}) }}
 }}
 """
         )
@@ -489,7 +488,7 @@ static {constant}_LEGACY_FACTORY_FUNCTION: LegacyFactoryFunctionDefinition = Leg
             if function is not None:
                 unforgeable = f"Some({function})"
         elif has_unforgeable_members(interface):
-            unforgeable = f"Some({self.module_of(interface)}::define_unforgeable_attributes)"
+            unforgeable = f"Some({self.module_of(interface)}::define_unforgeable_members)"
         out.write(
             f"""
 static {constant}_METADATA: InterfaceObjectMetadata = InterfaceObjectMetadata {{
@@ -603,6 +602,7 @@ static {constant}: NamespaceDefinition = NamespaceDefinition {{
 IMPORTS = """    use core::ffi::c_void;
 
     use libjs_rust::api::{Gc, JSHostClass, JSObject, Object, RawNativeFunctionResult, Realm, Vm, object_from_abi};
+    use libweb_rust::dom::node_class::NodeClassId;
 
     use crate::bindings::event_handlers::define_event_handler_attribute;
     use crate::bindings::interface::{
@@ -762,17 +762,9 @@ def cpp_wrapper_creation(context: GenerationContext, interface: Interface) -> st
     """How the bindings create a new wrapper of an interface implemented in C++, as a WrapperCreation."""
     if "Global" in interface.extended_attributes:
         return "WrapperCreation::Global"
-    if interface.name == "Location":
-        return "WrapperCreation::Location"
     if wrapper_keeps_shape(context, interface):
         return "WrapperCreation::WithKeptShape"
     return "WrapperCreation::WithOwnShape"
-
-
-def rust_host_class_flag(flag: str) -> str:
-    if flag == "platform_object_host_class_flags":
-        return "PLATFORM_OBJECT_HOST_CLASS_FLAGS"
-    return flag
 
 
 def write_cpp_wrapper_host_class(out: TextIO, context: GenerationContext, interface: Interface) -> None:

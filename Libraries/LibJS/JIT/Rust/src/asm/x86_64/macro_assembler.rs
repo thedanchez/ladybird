@@ -769,6 +769,22 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
         self.assembler.neg(W32, dst);
     }
 
+    fn count_leading_zeros32(&mut self, dst: Gpr, src: Gpr) {
+        // NB: Without lzcnt, the assembler counts with bsr.
+        self.assembler.bit_count(BitCount::Lzcnt, W32, dst, src);
+    }
+
+    fn byte_swap32(&mut self, dst: Gpr, src: Gpr) {
+        // NB: The 32-bit bswap zero-extends, like the 32-bit move.
+        self.mov_if_needed(W32, dst, src);
+        self.assembler.bswap(W32, dst);
+    }
+
+    fn byte_swap64(&mut self, dst: Gpr, src: Gpr) {
+        self.mov_if_needed(W64, dst, src);
+        self.assembler.bswap(W64, dst);
+    }
+
     fn shl32(&mut self, dst: Gpr, src: Gpr, amount: Gpr) {
         self.shift_register(ShiftOp::Shl, W32, dst, src, amount);
     }
@@ -1068,6 +1084,16 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
         self.assembler.movq_rx(dst, src);
     }
 
+    fn move_float_bits_to_double(&mut self, dst: Fpr, src: Gpr) {
+        self.assembler.movd_xr(dst, src);
+        self.assembler.cvtss2sd(dst, dst);
+    }
+
+    fn move_double_as_float_bits(&mut self, dst: Gpr, src: Fpr) {
+        self.assembler.cvtsd2ss(FP_SCRATCH, src);
+        self.assembler.movd_rx(dst, FP_SCRATCH);
+    }
+
     fn add_double(&mut self, dst: Fpr, lhs: Fpr, rhs: Fpr) {
         self.double_operation(Assembler::addsd, true, dst, lhs, rhs);
     }
@@ -1102,6 +1128,55 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
 
     fn ceil_double(&mut self, dst: Fpr, src: Fpr) {
         self.assembler.roundsd(dst, src, 0b1010);
+    }
+
+    fn trunc_double(&mut self, dst: Fpr, src: Fpr) {
+        self.assembler.roundsd(dst, src, 0b1011);
+    }
+
+    fn round_double_to_float(&mut self, dst: Fpr, src: Fpr) {
+        self.assembler.cvtsd2ss(dst, src);
+        self.assembler.cvtss2sd(dst, dst);
+    }
+
+    fn round_double_to_half(&mut self, dst: Fpr, src: Fpr) {
+        // NB: x86-64 has no conversion of a double to a half (only of a float,
+        //     which would round twice), so this rounds the magnitude to a
+        //     multiple of its half quantum: 2^(e - 10) for the exponent e of
+        //     the magnitude, and 2^-24 (the quantum of subnormal halves) below
+        //     the smallest normal half, 2^-14. Scaling by a power of two is
+        //     exact; only roundsd rounds, to the nearest integer, ties to
+        //     even. Infinities and NaN get a finite quantum and stay what they
+        //     are.
+        self.assembler.movq_rx(SCRATCH, src);
+        let label = self.constant(!(1 << 63));
+        self.assembler.movsd_r_label(FP_SCRATCH, label);
+        self.assembler.andpd(FP_SCRATCH, src);
+        let label = self.constant(2f64.powi(-14).to_bits());
+        self.assembler.movsd_r_label(dst, label);
+        self.assembler.maxsd(dst, FP_SCRATCH);
+        self.assembler.movq_rx(SCRATCH2, dst);
+        self.assembler.shr_ri(W64, SCRATCH2, 52);
+        self.assembler.sub_ri(W64, SCRATCH2, 10);
+        self.assembler.shl_ri(W64, SCRATCH2, 52);
+        self.assembler.movq_xr(dst, SCRATCH2);
+        self.assembler.divsd(FP_SCRATCH, dst);
+        self.assembler.roundsd(FP_SCRATCH, FP_SCRATCH, 0b1000);
+        self.assembler.mulsd(FP_SCRATCH, dst);
+        // NB: Rounded magnitudes above the largest finite half, 65504, are at
+        //     least 2^16, which overflow to infinity when scaled by 2^1008;
+        //     the others scale there and back exactly.
+        let label = self.constant(2f64.powi(1008).to_bits());
+        self.assembler.movsd_r_label(dst, label);
+        self.assembler.mulsd(FP_SCRATCH, dst);
+        let label = self.constant(2f64.powi(-1008).to_bits());
+        self.assembler.movsd_r_label(dst, label);
+        self.assembler.mulsd(FP_SCRATCH, dst);
+        self.assembler.shr_ri(W64, SCRATCH, 63);
+        self.assembler.shl_ri(W64, SCRATCH, 63);
+        self.assembler.movq_rx(SCRATCH2, FP_SCRATCH);
+        self.assembler.or_rr(W64, SCRATCH2, SCRATCH);
+        self.assembler.movq_xr(dst, SCRATCH2);
     }
 
     fn neg_double(&mut self, dst: Fpr, src: Fpr) {

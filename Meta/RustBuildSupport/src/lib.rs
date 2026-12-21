@@ -136,6 +136,24 @@ pub fn place_library_for_tests(library: &Path) -> (&'static str, String) {
     (kind, name.to_owned())
 }
 
+/// Make libyuv and its JPEG dependency available to the capture helpers' unit tests.
+pub fn find_libyuv_for_tests() {
+    println!("cargo::rerun-if-env-changed=LADYBIRD_LIBYUV_LIBRARY");
+    let library = env::var_os("LADYBIRD_LIBYUV_LIBRARY").map(PathBuf::from).or_else(|| {
+        find_in_vcpkg_dependencies(&["lib/libyuv.so", "lib/libyuv.dylib", "lib/libyuv.a", "lib/libyuv.lib"])
+    });
+    if let Some(library) = library {
+        place_library_for_tests(&library);
+        // libyuv loads the libjpeg beside it, which the system may not have.
+        let libjpeg = library
+            .with_file_name("libjpeg")
+            .with_extension(library.extension().unwrap_or_default());
+        if libjpeg.exists() {
+            place_library_for_tests(&libjpeg);
+        }
+    }
+}
+
 /// Links the library `environment_variable` names, else one from vcpkg, else the system's, into binaries cargo runs.
 pub fn link_library_for_tests(environment_variable: &str, vcpkg_paths: &[&str], system_name: &str) {
     println!("cargo::rerun-if-env-changed={environment_variable}");
@@ -210,6 +228,13 @@ fn place(source: &Path, destination: &Path) {
     placed.unwrap_or_else(|error| panic!("Placing {} in {}: {error}", source.display(), destination.display()));
 }
 
+/// The interpreter selected by CMake, or the host's Python when running a build script on its own.
+pub fn python_executable() -> PathBuf {
+    non_empty_environment_path("LADYBIRD_PYTHON")
+        .or_else(|| non_empty_environment_path("PYTHON"))
+        .unwrap_or_else(|| if cfg!(windows) { "python" } else { "python3" }.into())
+}
+
 /// Generates the Rust module of each IPC definition, from `(definition, module)` pairs.
 pub fn generate_ipc_rust_modules(
     definitions: impl IntoIterator<Item = (PathBuf, PathBuf)>,
@@ -224,8 +249,7 @@ pub fn generate_ipc_rust_modules(
         );
     }
 
-    println!("cargo:rerun-if-env-changed=PYTHON");
-    let python = env::var_os("PYTHON").unwrap_or_else(|| if cfg!(windows) { "python" } else { "python3" }.into());
+    let python = python_executable();
     for (definition, module) in definitions {
         println!("cargo:rerun-if-changed={}", definition.display());
         let status = Command::new(&python)

@@ -1400,8 +1400,11 @@ void HTMLMediaElement::update_download_suspension()
         m_remote_fetch_data->stream->set_may_idle(should_suspend);
 
     // NB: When the download resumes, processing the next media data sets the networkState back to NETWORK_LOADING.
-    if (!should_suspend)
+    if (!should_suspend) {
+        // NB: Data beyond the current playback position may no longer be enough.
+        update_ready_state();
         return;
+    }
 
     // When a media element's download has been suspended, the user agent must queue a media element task given the
     // media element to set the networkState to NETWORK_IDLE and fire an event named suspend at the element.
@@ -1409,6 +1412,8 @@ void HTMLMediaElement::update_download_suspension()
         if (!self.m_remote_fetch_data || self.m_remote_fetch_data->id != fetch_data_id || !self.m_remote_fetch_data->download_is_suspended)
             return;
         self.set_network_state(NetworkState::Idle);
+        // NB: A suspended download lets the readyState reach HAVE_ENOUGH_DATA.
+        self.update_ready_state();
         self.dispatch_event(DOM::Event::create(HTML::relevant_settings_object(self), HTML::EventNames::suspend));
     }),
         Task::Retention::KeptUntilRunnable);
@@ -2501,9 +2506,49 @@ void HTMLMediaElement::handle_playback_manager_error(Utf16String error_descripti
         }
 
         // -> If the media data can be fetched but is found by inspection to be in an unsupported format, or can otherwise not be rendered at all
-        VERIFY(self.m_playback_manager_failure_callback);
-        auto failure_callback = exchange(self.m_playback_manager_failure_callback, nullptr);
-        failure_callback->function()(move(error_description));
+        self.run_playback_manager_failure_callback(move(error_description));
+    }),
+        Task::Retention::KeptUntilRunnable);
+}
+
+void HTMLMediaElement::run_playback_manager_failure_callback(Utf16String error_description)
+{
+    // The callback is taken by the first failure. Later failures find the dedicated media source failure steps already
+    // queued, and those set the error.
+    auto failure_callback = exchange(m_playback_manager_failure_callback, nullptr);
+    if (!failure_callback)
+        return;
+    failure_callback->function()(move(error_description));
+}
+
+void HTMLMediaElement::queue_media_source_failure_steps(MediaSourceFailureSteps failure_steps)
+{
+    if (!has_playback_manager())
+        return;
+
+    // The MediaSource runs its end of stream algorithm from within media client callbacks, so the steps run in a task
+    // as the playback manager's errors do.
+    queue_a_media_element_task(GC::create_function(GC::Heap::the(), GC::captures(failure_steps, m_media_core.playback_manager.generation()), [](auto& failure_steps, auto& playback_manager_generation, HTMLMediaElement& self) {
+        if (self.m_error)
+            return;
+        if (!self.has_playback_manager() || self.m_media_core.playback_manager.generation() != playback_manager_generation)
+            return;
+
+        switch (failure_steps) {
+        case MediaSourceFailureSteps::MediaDataCannotBeFetched:
+            self.run_playback_manager_failure_callback("MediaSource ended with a network error"_utf16);
+            return;
+        case MediaSourceFailureSteps::ConnectionInterrupted:
+            self.process_media_data(DOM::RustFFI::MediaFetchingStatus::Interrupted);
+            return;
+        case MediaSourceFailureSteps::UnsupportedFormat:
+            self.run_playback_manager_failure_callback("MediaSource ended with a decode error"_utf16);
+            return;
+        case MediaSourceFailureSteps::MediaDataIsCorrupted:
+            self.set_decoder_error("MediaSource ended with a decode error"_utf16);
+            return;
+        }
+        VERIFY_NOT_REACHED();
     }),
         Task::Retention::KeptUntilRunnable);
 }
@@ -2581,8 +2626,12 @@ void HTMLMediaElement::process_media_data(DOM::RustFFI::MediaFetchingStatus fetc
 void HTMLMediaElement::handle_media_source_failure(Utf16String const& error_message)
 {
     auto promises = take_pending_play_promises();
-    if (!DOM::RustFFI::rust_html_media_dedicated_media_source_failure_steps(this, error_message.raw_identity()))
+    if (!DOM::RustFFI::rust_html_media_dedicated_media_source_failure_steps(this, error_message.raw_identity())) {
+        // AD-HOC: The load algorithm aborted these steps after the promises were taken, so it couldn't reject them.
+        //         Reject them as it rejects pending play promises.
+        reject_pending_play_promises<WebIDL::AbortError>(promises, "Media playback was aborted"_utf16);
         return;
+    }
 
     // 6. Reject pending play promises with promises and a "NotSupportedError" DOMException.
     reject_pending_play_promises<WebIDL::NotSupportedError>(promises, "Media is not supported"_utf16);

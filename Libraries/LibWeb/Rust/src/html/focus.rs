@@ -19,14 +19,13 @@ use core::ptr::NonNull;
 use libgc_api::Trace;
 
 use crate::css::state_invalidation::{
-    invalidate_after_pseudo_class_state_change, record_focus_of_elements_that_have_the_focus,
+    invalidate_after_pseudo_class_state_change, push_focus_within_chain, record_focus_of_elements_that_have_the_focus,
 };
 use crate::css::style::bridge::FfiStateFact;
 use crate::css::style::dom_inputs::record_element_state_changed;
 use crate::dom::cssom_view::document_element;
 use crate::dom::dispatch::{self, FocusEventAt, FocusEventType};
 use crate::dom::element::as_element;
-use crate::dom::element_core::ELEMENT_EXTRA_RENDERED_IN_TOP_LAYER;
 use crate::dom::element_core::ELEMENT_IS_INERT;
 use crate::dom::element_core::{
     INPUT_TYPE_STATE_BUTTON, INPUT_TYPE_STATE_CHECKBOX, INPUT_TYPE_STATE_COLOR, INPUT_TYPE_STATE_FILE_UPLOAD,
@@ -1522,24 +1521,6 @@ pub(crate) fn focus_chain(main_thread: &mut MainThread<'_>, subject: Option<Node
     // 4. Return output.
 }
 
-/// Appends to `chain` the elements whose :focus-within the focus of `source` holds on: its flat tree inclusive ancestors
-/// that are elements, up to and including the first one rendered in the top layer.
-fn build_focus_within_chain(source: Option<NodeRef>, chain: &mut RootedNodes<'_>) {
-    let mut current = source;
-    while let Some(node) = current {
-        if node.is_element() {
-            chain.push(node);
-            if node
-                .element_core()
-                .is_some_and(|core| core.extra_flags() & ELEMENT_EXTRA_RENDERED_IN_TOP_LAYER != 0)
-            {
-                break;
-            }
-        }
-        current = flat_tree_parent(node);
-    }
-}
-
 /// The CSS focus state of the old focused area that the focus update steps keep pending, see run_focus_update_steps().
 struct FocusTransition<'list, 'nodes> {
     source: Option<NodeRef>,
@@ -1586,7 +1567,7 @@ impl FocusTransition<'_, '_> {
 
         let old_focus_within_chain = &*self.old_focus_within_chain;
         with_rooted_nodes(main_thread, |main_thread, new_focus_within_chain| {
-            build_focus_within_chain(destination, new_focus_within_chain);
+            push_focus_within_chain(destination, new_focus_within_chain);
             with_rooted_nodes(main_thread, |_, changed| {
                 for &element in old_focus_within_chain.as_slice() {
                     if !new_focus_within_chain.as_slice().contains(&element) {
@@ -1800,7 +1781,7 @@ pub(crate) fn run_focus_update_steps(
                     if preserve_focus_state {
                         transition.source = Some(entry);
                         transition.old_focus_within_chain.truncate(0);
-                        build_focus_within_chain(Some(entry), transition.old_focus_within_chain);
+                        push_focus_within_chain(Some(entry), transition.old_focus_within_chain);
                         transition.source_indicated_focus =
                             hooks::focus_step(main_thread, entry, FocusStep::ShouldIndicateFocus).0;
                     }
@@ -2066,23 +2047,6 @@ pub(crate) fn run_focus_fixup_rule(main_thread: &mut MainThread<'_>, document: N
     set_focus_changed_during_ongoing_navigation(main_thread, document, false);
 }
 
-/// Has the focused element of `document` indicate focus as `focus_visible` asks, where it asks anything.
-fn request_focus_visibility_for_focused_element(
-    main_thread: &mut MainThread<'_>,
-    document: NodeRef,
-    focus_visible: RequestedFocusVisibility,
-) {
-    if focus_visible == RequestedFocusVisibility::Unspecified {
-        return;
-    }
-    hooks::focus_action(
-        main_thread,
-        document,
-        FocusAction::RequestFocusVisibilityForFocusedElement,
-        u8::from(focus_visible == RequestedFocusVisibility::Visible),
-    );
-}
-
 /// https://html.spec.whatwg.org/multipage/interaction.html#focusing-steps
 // FIXME: This should accept more types.
 pub(crate) fn run_focusing_steps(
@@ -2152,10 +2116,7 @@ pub(crate) fn run_focusing_steps(
 
         // AD-HOC: Match Chromium and WebKit: refocusing the container preserves descendant focus.
         //         https://github.com/whatwg/html/issues/11873
-        if container_has_explicit_focus(explicitly_focused_container)
-            && let Some(container) = explicitly_focused_container
-        {
-            request_focus_visibility_for_focused_element(main_thread, container.document(), focus_visible);
+        if container_has_explicit_focus(explicitly_focused_container) {
             return;
         }
 
@@ -2174,9 +2135,7 @@ pub(crate) fn run_focusing_steps(
             let old_area = focused_area(document).unwrap_or(document);
             let explicitly_focused_container =
                 explicitly_focused_container.filter(|container| *container == new_focus_target);
-            if old_area == new_focus_target && explicitly_focused_container.is_none() {
-                request_focus_visibility_for_focused_element(main_thread, document, focus_visible);
-            } else {
+            if old_area != new_focus_target || explicitly_focused_container.is_some() {
                 hooks::focus_action(
                     main_thread,
                     new_focus_target,
@@ -2218,9 +2177,6 @@ pub(crate) fn run_focusing_steps(
         let (_, currently_or_otherwise_focused_area) =
             hooks::focus_step(main_thread, document, FocusStep::CurrentlyFocusedAreaOfFocusRoot);
         if currently_or_otherwise_focused_area == Some(new_focus_target) && explicitly_focused_container.is_none() {
-            // NB: focus()'s focusVisible option still applies to the element that already has focus, e.g. the delegate
-            //     a shadow host resolved to.
-            request_focus_visibility_for_focused_element(main_thread, document, focus_visible);
             return;
         }
 
@@ -2302,8 +2258,8 @@ pub(crate) fn run_focusing_steps(
         }
 
         // https://html.spec.whatwg.org/multipage/interaction.html#dom-focus
-        // 4. If options["preventScroll"] is false, then scroll a target into view given this, "auto",
-        //    "center", and "center".
+        // 4. If focusUpdated is true and options["preventScroll"] is false, then scroll a target into view given this,
+        //    "auto", "center", and "center".
         // AD-HOC: Use the same alignment for sequential keyboard focus, for interoperability. Any other focus scrolls
         //         the element to the nearest edge.
         let (alignment, scroll_mode) = if matches!(focus_trigger, FocusTrigger::Script | FocusTrigger::Key) {
@@ -2799,21 +2755,17 @@ pub(crate) fn focus(
     let (has_root, currently_focused_area) =
         currently_focused_area_of_top_level_traversable(main_thread, element.document());
     if has_root && currently_focused_area == Some(element) {
-        // NB: Step 3 still applies to an element that already has focus, since it doesn't depend on the focusing
-        //     steps having moved focus.
-        request_focus_visibility_for_focused_element(main_thread, element.document(), focus_visible);
         return;
     }
 
-    // 2. Run the focusing steps for this.
-    // 4. If options["preventScroll"] is false, then scroll a target into view given this, "auto", "center", and
-    //    "center".
-    // NB: The scroll into view of step 4 is performed by the focus update steps, which scroll the newly focused
-    //     element into  view for every way of focusing it.
-    // 3. If options["focusVisible"] is true, or does not exist but in an implementation-defined way the user agent
-    //    determines it would be best to do so, then indicate focus.
-    // NB: The focusing steps record the option, and Element::should_indicate_focus() answers with it while the element
-    //     stays focused.
+    // 2. Let focusUpdated be the result of running the focusing steps for this.
+    // 3. If focusUpdated is true, and options["focusVisible"] is true or does not exist but in an
+    //    implementation-defined way the user agent determines it would be best to do so, then indicate focus.
+    // NB: The focusing steps record the option when they move focus, and Element::should_indicate_focus() answers with
+    //     it while the element stays focused.
+    // 4. If focusUpdated is true and options["preventScroll"] is false, then scroll a target into view given this,
+    //    "auto", "center", and "center".
+    // NB: The focusing steps scroll the newly focused element into view themselves, for every way of focusing it.
     run_focusing_steps(
         main_thread,
         Some(element),

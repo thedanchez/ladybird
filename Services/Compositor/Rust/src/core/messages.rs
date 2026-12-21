@@ -10,6 +10,7 @@
 use super::{CompositorCore, ContextOwnerCheckResult};
 use crate::async_scroll_update_outbox::FIRST_OPERATION_ID_THE_MAIN_THREAD_REQUESTS;
 use crate::canvas_2d_contexts::ContextCreation;
+use crate::canvas_capture::CapturedContent;
 use crate::client_work_queues::Completed;
 use crate::context_state::{ContextState, PreparedDisplayListInstallation};
 use crate::display_list_chunk_stores::DisplayListChunkStores;
@@ -41,22 +42,22 @@ use libcompositing_rust::ipc_types::compositor_presentation_server::messages::{
     SetReducesMotion, SetScrollbarTrackPressJumps, SetScrollbarsAlwaysShown,
 };
 use libcompositing_rust::ipc_types::compositor_web_content_server::messages::{
-    ApplyScrollRequests, BeginInputTraceForTesting, BeginInputTraceForTestingResponse,
-    ClearPerTestInputStateForTesting, ClearPerTestInputStateForTestingResponse, CreateCanvas2dContext, CreateSnapshot,
-    CreateWebglContext, CreateWebglContextResponse, DestroyCanvas2dContext, DestroyWebglContext,
-    HurryRenderingOpportunity, InvalidateKeyboardScrollState, InvalidateKeyboardScrollStateResponse,
-    InvalidateWheelEventListenerState, PresentFrame, RasterizeDisplayList, RasterizeDisplayListResponse,
-    RasterizeDisplayListWithoutReply, ReadBackCanvas2dPixels, ReadBackCanvas2dPixelsResponse, ReleaseSnapshot,
-    RequestRenderingOpportunity, ReserveCanvasIds, ReserveCanvasIdsResponse, RouteFirstWheelStepForTesting,
-    RouteFirstWheelStepForTestingResponse, ScrollStateForTesting, ScrollStateForTestingResponse, SetParentContext,
-    ShowDragImage, StopPresentingToClient, TakeInputTraceForTesting, TakeInputTraceForTestingResponse,
-    TakePendingAsyncScrollUpdates, TakePendingAsyncScrollUpdatesResponse, TakeWheelEventFromMainThread,
-    TakeWheelEventFromMainThreadResponse, UpdateCanvas2dStream, UpdateDisplayList, UpdateScrollState,
-    UpdateVisualContextTree, WebglClearDrawingBuffer, WebglCommands, WebglCommandsFromSharedBuffer,
-    WebglDrainCommandBuffer, WebglDrainCommandBufferResponse, WebglPresentCanvas, WebglReadBackDrawingBuffer,
-    WebglReadBackDrawingBufferResponse, WebglReadBufferSubData, WebglReadBufferSubDataResponse, WebglReadPixels,
-    WebglReadPixelsResponse, WebglSetCommandBuffer, WebglSyncCall, WebglSyncCallResponse, WheelEventCanceled,
-    WheelEventLetThrough, WheelEventLetThroughResponse,
+    ApplyScrollRequests, AttachCanvasCaptureReader, BeginInputTraceForTesting, BeginInputTraceForTestingResponse,
+    CaptureCanvas, CaptureImageFrame, ClearPerTestInputStateForTesting, ClearPerTestInputStateForTestingResponse,
+    CreateCanvas2dContext, CreateSnapshot, CreateWebglContext, CreateWebglContextResponse, DestroyCanvas2dContext,
+    DestroyWebglContext, HurryRenderingOpportunity, InvalidateKeyboardScrollState,
+    InvalidateKeyboardScrollStateResponse, InvalidateWheelEventListenerState, PresentFrame, RasterizeDisplayList,
+    RasterizeDisplayListResponse, RasterizeDisplayListWithoutReply, ReadBackCanvas2dPixels,
+    ReadBackCanvas2dPixelsResponse, ReleaseSnapshot, RequestRenderingOpportunity, ReserveCanvasIds,
+    ReserveCanvasIdsResponse, RouteFirstWheelStepForTesting, RouteFirstWheelStepForTestingResponse,
+    ScrollStateForTesting, ScrollStateForTestingResponse, SetParentContext, ShowDragImage, StopCanvasCapture,
+    StopPresentingToClient, TakeInputTraceForTesting, TakeInputTraceForTestingResponse, TakePendingAsyncScrollUpdates,
+    TakePendingAsyncScrollUpdatesResponse, TakeWheelEventFromMainThread, TakeWheelEventFromMainThreadResponse,
+    UpdateCanvas2dStream, UpdateDisplayList, UpdateScrollState, UpdateVisualContextTree, WebglClearDrawingBuffer,
+    WebglCommands, WebglCommandsFromSharedBuffer, WebglDrainCommandBuffer, WebglDrainCommandBufferResponse,
+    WebglPresentCanvas, WebglReadBackDrawingBuffer, WebglReadBackDrawingBufferResponse, WebglReadBufferSubData,
+    WebglReadBufferSubDataResponse, WebglReadPixels, WebglReadPixelsResponse, WebglSetCommandBuffer, WebglSyncCall,
+    WebglSyncCallResponse, WheelEventCanceled, WheelEventLetThrough, WheelEventLetThroughResponse,
 };
 use libcompositing_rust::ipc_types::render_clock_client::messages::WorkerDisplayTickRefused;
 use libcompositing_rust::ipc_types::render_clock_server::messages::{RequestClockTick, RequestWorkerDisplayTick};
@@ -167,10 +168,7 @@ fn is_valid_modifiers(modifiers: KeyModifier) -> bool {
 }
 
 fn is_valid_key_event(event: &KeyEvent) -> bool {
-    is_valid_modifiers(event.modifiers)
-        && event.code_point <= 0x10ffff
-        // Only the compositor sets this, on its way to WebContent.
-        && !event.async_scroll_performed_default_action
+    is_valid_modifiers(event.modifiers) && event.code_point <= 0x10ffff && !event.async_scroll_performed_default_action
 }
 
 fn is_valid_mouse_event(event: &MouseEvent) -> bool {
@@ -768,6 +766,60 @@ impl compositor_web_content_server::Stub for MessagesFromWebContent<'_> {
         Ok(WebglReadBufferSubDataResponse { success })
     }
 
+    fn capture_canvas(&mut self, message: CaptureCanvas) -> Result<(), Misbehavior> {
+        self.core.add_canvas_frame_to_capture(
+            self.client_id,
+            message.capture_id,
+            CapturedContent::Canvas(message.canvas_id),
+            message.maximum_frame_rate,
+            message.is_requested,
+            self.now,
+        );
+        Ok(())
+    }
+
+    fn capture_image_frame(&mut self, message: CaptureImageFrame) -> Result<(), Misbehavior> {
+        let raster = self.core.raster();
+        if raster
+            .image_frame_size_for_capture(self.client_id, message.image_frame_id)
+            .is_none()
+        {
+            return Err(Misbehavior(
+                "WebContent asked for a capture of an image frame it has not registered",
+            ));
+        }
+        self.core.add_canvas_frame_to_capture(
+            self.client_id,
+            message.capture_id,
+            CapturedContent::ImageFrame(message.image_frame_id),
+            message.maximum_frame_rate,
+            message.is_requested,
+            self.now,
+        );
+        Ok(())
+    }
+
+    fn attach_canvas_capture_reader(&mut self, message: AttachCanvasCaptureReader) -> Result<(), Misbehavior> {
+        self.core
+            .canvas_captures
+            .borrow_mut()
+            .attach(self.client_id, message.capture_id, message.pictures);
+        self.core.capture_due_canvas_frames(self.now);
+        self.core
+            .canvas_captures
+            .borrow_mut()
+            .send_latest(self.client_id, message.capture_id);
+        Ok(())
+    }
+
+    fn stop_canvas_capture(&mut self, message: StopCanvasCapture) -> Result<(), Misbehavior> {
+        self.core
+            .canvas_captures
+            .borrow_mut()
+            .stop(self.client_id, message.capture_id);
+        Ok(())
+    }
+
     fn read_back_canvas_2d_pixels(
         &mut self,
         message: ReadBackCanvas2dPixels,
@@ -1186,6 +1238,7 @@ impl compositor_presentation_server::Stub for MessagesFromPresentation<'_> {
         if self.sender_gives_input_to(message.context_id, message.event.id) {
             self.core.handle_and_dispatch_key_event(
                 message.context_id,
+                message.dispatch_id,
                 message.event,
                 message.allow_keyboard_scroll,
                 self.now,

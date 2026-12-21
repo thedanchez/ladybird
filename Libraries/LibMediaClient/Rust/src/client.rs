@@ -8,8 +8,12 @@ use crate::connection::{CancellableWait, ServerConnection, ServerDispatcherSlot,
 use crate::event_loop::current_event_loop;
 use crate::ipc_types::{media_client, media_server};
 use crate::promise::Promise;
+use crate::remote_audio_encoder::RemoteAudioEncoder;
+use crate::remote_live_audio_source::RemoteLiveAudioSource;
+use crate::remote_live_picture_source::RemoteLivePictureSource;
 use crate::remote_media_stream::RemoteMediaStream;
 use crate::remote_playback_manager::RemotePlaybackManager;
+use crate::remote_video_encoder::RemoteVideoEncoder;
 use ak::error::Error;
 use ak::time::{Duration, MonotonicTime};
 use libaudio_rust::channel_map::ChannelMap;
@@ -152,6 +156,10 @@ pub struct Client {
     pending_decoder_capabilities_requests: RefCell<HashMap<u64, Rc<DecoderCapabilitiesPromise>>>,
     media_streams: RefCell<HashMap<u64, Weak<RemoteMediaStream>>>,
     playback_managers: RefCell<HashMap<u64, Weak<RemotePlaybackManager>>>,
+    live_audio_sources: RefCell<HashMap<u64, Weak<RemoteLiveAudioSource>>>,
+    live_picture_sources: RefCell<HashMap<u64, Weak<RemoteLivePictureSource>>>,
+    audio_encoders: RefCell<HashMap<u64, Weak<RemoteAudioEncoder>>>,
+    video_encoders: RefCell<HashMap<u64, Weak<RemoteVideoEncoder>>>,
     idle_timer: RefCell<Option<Timer>>,
 }
 
@@ -217,6 +225,10 @@ impl Client {
                 pending_decoder_capabilities_requests: RefCell::new(HashMap::new()),
                 media_streams: RefCell::new(HashMap::new()),
                 playback_managers: RefCell::new(HashMap::new()),
+                live_audio_sources: RefCell::default(),
+                live_picture_sources: RefCell::default(),
+                audio_encoders: RefCell::default(),
+                video_encoders: RefCell::new(HashMap::new()),
                 idle_timer: RefCell::new(None),
             }
         })
@@ -257,7 +269,14 @@ impl Client {
     }
 
     pub(crate) fn post<M: EndpointMessage<Endpoint = media_server::Endpoint>>(&self, message: M) {
-        let _ = self.connection.post(message);
+        let _ = self.try_post(message);
+    }
+
+    pub(crate) fn try_post<M: EndpointMessage<Endpoint = media_server::Endpoint>>(
+        &self,
+        message: M,
+    ) -> Result<(), libipc_rust::PostError> {
+        self.connection.post(message)
     }
 
     // A server found gone during a wait ends the connection before the wait returns. A request that could not be sent
@@ -301,6 +320,19 @@ impl Client {
         drop(forgotten_client);
 
         let _media_streams = std::mem::take(&mut *self.media_streams.borrow_mut());
+        let video_encoders = std::mem::take(&mut *self.video_encoders.borrow_mut());
+        for encoder in video_encoders.values().filter_map(Weak::upgrade) {
+            encoder.connection_lost();
+        }
+        self.audio_encoders.borrow_mut().clear();
+        let audio_sources = std::mem::take(&mut *self.live_audio_sources.borrow_mut());
+        for source in audio_sources.values().filter_map(Weak::upgrade) {
+            source.connection_lost();
+        }
+        let picture_sources = self.live_picture_sources.take();
+        for source in picture_sources.values().filter_map(Weak::upgrade) {
+            source.connection_lost();
+        }
         let playback_managers = std::mem::take(&mut *self.playback_managers.borrow_mut());
         for playback_manager in playback_managers.values() {
             if let Some(playback_manager) = playback_manager.upgrade() {
@@ -601,9 +633,63 @@ impl Client {
         self.update_idle_timer();
     }
 
+    pub(crate) fn register_live_audio_source(&self, source: &Rc<RemoteLiveAudioSource>) {
+        self.live_audio_sources
+            .borrow_mut()
+            .insert(source.id, Rc::downgrade(source));
+        self.update_idle_timer();
+    }
+
+    pub(crate) fn unregister_live_audio_source(&self, id: u64) {
+        self.live_audio_sources.borrow_mut().remove(&id);
+        self.update_idle_timer();
+    }
+
+    pub(crate) fn register_live_picture_source(&self, source: &Rc<RemoteLivePictureSource>) {
+        self.live_picture_sources
+            .borrow_mut()
+            .insert(source.id, Rc::downgrade(source));
+        self.update_idle_timer();
+    }
+
+    pub(crate) fn unregister_live_picture_source(&self, id: u64) {
+        self.live_picture_sources.borrow_mut().remove(&id);
+        self.update_idle_timer();
+    }
+
+    pub(crate) fn register_audio_encoder(&self, encoder: &Rc<RemoteAudioEncoder>) {
+        self.audio_encoders
+            .borrow_mut()
+            .insert(encoder.id, Rc::downgrade(encoder));
+        self.update_idle_timer();
+    }
+
+    pub(crate) fn unregister_audio_encoder(&self, id: u64) {
+        self.audio_encoders.borrow_mut().remove(&id);
+        self.update_idle_timer();
+    }
+
+    pub(crate) fn register_video_encoder(&self, encoder: &Rc<RemoteVideoEncoder>) {
+        self.video_encoders
+            .borrow_mut()
+            .insert(encoder.id(), Rc::downgrade(encoder));
+        self.update_idle_timer();
+    }
+
+    pub(crate) fn unregister_video_encoder(&self, encoder_id: u64) {
+        self.video_encoders.borrow_mut().remove(&encoder_id);
+        self.update_idle_timer();
+    }
+
     fn update_idle_timer(&self) {
         let is_idle = || {
-            if !self.media_streams.borrow().is_empty() || !self.playback_managers.borrow().is_empty() {
+            if !self.media_streams.borrow().is_empty()
+                || !self.playback_managers.borrow().is_empty()
+                || !self.live_audio_sources.borrow().is_empty()
+                || !self.live_picture_sources.borrow().is_empty()
+                || !self.audio_encoders.borrow().is_empty()
+                || !self.video_encoders.borrow().is_empty()
+            {
                 return false;
             }
             if !self.pending_audio_data_decodes.borrow().is_empty() {
@@ -890,6 +976,68 @@ impl media_client::Handler for MessagesFromServer {
     ) -> Result<(), Misbehavior> {
         if let Some(playback_manager) = self.client.find_playback_manager(message.session_id) {
             playback_manager.live_source_keyframe_needed(message.source_id);
+        }
+        Ok(())
+    }
+
+    fn live_audio_samples_taken(
+        &mut self,
+        message: media_client::messages::LiveAudioSamplesTaken,
+    ) -> Result<(), Misbehavior> {
+        if let Some(source) = self
+            .client
+            .live_audio_sources
+            .borrow()
+            .get(&message.audio_source_id)
+            .and_then(Weak::upgrade)
+        {
+            source.samples_taken();
+        }
+        Ok(())
+    }
+
+    fn audio_encoder_refused(
+        &mut self,
+        message: media_client::messages::AudioEncoderRefused,
+    ) -> Result<(), Misbehavior> {
+        let encoder = self.client.audio_encoders.borrow_mut().remove(&message.encoder_id);
+        if let Some(encoder) = encoder.and_then(|encoder| encoder.upgrade()) {
+            encoder.refused();
+        }
+        Ok(())
+    }
+
+    fn audio_frame_encoded(&mut self, message: media_client::messages::AudioFrameEncoded) -> Result<(), Misbehavior> {
+        let encoder = self
+            .client
+            .audio_encoders
+            .borrow()
+            .get(&message.encoder_id)
+            .and_then(Weak::upgrade);
+        if let Some(encoder) = encoder {
+            self.client.post(media_server::messages::AudioFrameTaken {
+                encoder_id: message.encoder_id,
+            });
+            // A stalled page can leave packets waiting even after the encoder has sent them.
+            if MonotonicTime::now() - message.encoded_at <= Duration::from_milliseconds(100) {
+                encoder.frame_encoded(message.first_sample_index, &message.data);
+            }
+        }
+        Ok(())
+    }
+
+    fn video_encoder_frame_encoded(
+        &mut self,
+        message: media_client::messages::VideoEncoderFrameEncoded,
+    ) -> Result<(), Misbehavior> {
+        let encoder = self
+            .client
+            .video_encoders
+            .borrow()
+            .get(&message.encoder_id)
+            .and_then(Weak::upgrade);
+        if let Some(encoder) = encoder {
+            encoder.frame_encoded(message.is_keyframe, message.captured_at, &message.data);
         }
         Ok(())
     }

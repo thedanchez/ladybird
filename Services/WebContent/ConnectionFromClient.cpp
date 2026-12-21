@@ -9,6 +9,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/AllocationTrace.h>
 #include <AK/Debug.h>
 #include <AK/JsonArray.h>
 #include <AK/JsonObject.h>
@@ -71,6 +72,7 @@
 #include <LibWeb/HTML/LocalTraversableNavigable.h>
 #include <LibWeb/HTML/NavigableContainer.h>
 #include <LibWeb/HTML/RemoteNavigable.h>
+#include <LibWeb/HTML/Scripting/DevToolsConsole.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
 #include <LibWeb/HTML/SessionHistoryEntry.h>
@@ -162,7 +164,7 @@ Web::Compositor::CompositorConnection* ConnectionFromClient::wait_for_first_comp
         m_gave_up_waiting_for_first_compositor_connection = true;
         return nullptr;
     }
-    connect_to_compositor_process(message->take_handle(), message->take_render_clock_handle());
+    connect_to_compositor_process(message->take_handle(), message->take_render_clock_handle(), message->last_keyboard_dispatch_id());
     return compositor_process_connection();
 }
 
@@ -173,6 +175,8 @@ void ConnectionFromClient::did_destroy_compositor_context(Web::CompositorContext
 
 void ConnectionFromClient::die()
 {
+    // Immediate termination skips atexit handlers.
+    AK::AllocationTrace::finish();
     Core::Process::terminate_immediately(0);
 }
 
@@ -369,15 +373,6 @@ void ConnectionFromClient::navigate_to_a_javascript_url(Web::PageId page_id, Web
         return;
     }
     async_did_fail_navigation_population(page_id, navigable_id, move(navigation_id), Web::HTML::ResponseBodyAdopted::No);
-}
-
-void ConnectionFromClient::run_navigation_unload_check(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id, Web::HTML::UnloadPromptShown unload_prompt_shown)
-{
-    if (auto page = this->page(page_id); page.has_value()) {
-        page->run_navigation_unload_check(navigable_id, navigation_id, unload_prompt_shown);
-        return;
-    }
-    async_did_complete_navigation_unload_check(page_id, navigable_id, move(navigation_id), false);
 }
 
 void ConnectionFromClient::navigation_ended(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id)
@@ -621,22 +616,33 @@ void ConnectionFromClient::disconnect_from_image_decoder()
     WebWorker::post_to_worker_threads(disconnect);
 }
 
-void ConnectionFromClient::connect_to_compositor_process(IPC::TransportHandle handle, IPC::TransportHandle render_clock_handle)
+void ConnectionFromClient::connect_to_compositor_process(IPC::TransportHandle handle, IPC::TransportHandle render_clock_handle, u64 last_keyboard_dispatch_id)
 {
     auto transport = MUST(handle.create_transport());
     m_compositor_connection_replaced_another = !m_compositor_connection.is_null();
+    if (m_compositor_connection) {
+        m_compositor_connection->on_compositor_lost = nullptr;
+        m_compositor_connection->on_keyboard_scroll_finished = nullptr;
+        m_compositor_connection->on_mouse_event = nullptr;
+        m_compositor_connection->on_pinch_event = nullptr;
+    }
+    // A nested event loop can leave keys in an older Hub batch. The new connection cannot
+    // answer those keys, and its pointer events must still follow them.
+    m_last_key_before_compositor_connection = max(m_last_key_before_compositor_connection, last_keyboard_dispatch_id);
+    m_last_keyboard_scroll_result_id = m_last_key_before_compositor_connection;
     m_compositor_connection = adopt_ref(*new Web::Compositor::CompositorConnection(move(transport)));
     m_compositor_connection->on_mouse_event = [this](Web::PageId page_id, Web::MouseEvent event) {
-        mouse_event(page_id, move(event));
+        mouse_event(page_id, {}, move(event), m_last_keyboard_scroll_result_id);
     };
-    m_compositor_connection->on_key_event = [this](Web::PageId page_id, Web::KeyEvent event) {
-        key_event(page_id, move(event));
+    m_compositor_connection->on_keyboard_scroll_finished = [this](u64 dispatch_id, bool performed_default_action, Optional<u64> scroll_count) {
+        finish_keyboard_scroll(dispatch_id, { performed_default_action, scroll_count });
     };
     m_compositor_connection->on_pinch_event = [this](Web::PageId page_id, Web::PinchEvent event) {
-        pinch_event(page_id, event);
+        pinch_event(page_id, {}, event, m_last_keyboard_scroll_result_id);
     };
     m_compositor_connection->on_compositor_lost = [this] {
         m_page_host->compositor_process_lost();
+        dispatch_ready_input();
     };
     m_compositor_connection->on_request_video_presentation_channel = [this] {
         async_request_video_presentation_channel();
@@ -644,6 +650,7 @@ void ConnectionFromClient::connect_to_compositor_process(IPC::TransportHandle ha
 
     m_compositor_connection->attach_render_clock(move(render_clock_handle));
     m_compositor_connection->hand_poster_to_paint_thread();
+    dispatch_ready_input();
 }
 
 void ConnectionFromClient::compositor_process_reconnected()
@@ -690,6 +697,14 @@ ErrorOr<NonnullOwnPtr<IPC::Transport>> ConnectionFromClient::request_camera_serv
     if (!response || !response->handle().has_value())
         return Error::from_string_literal("The Browser did not connect a camera server");
     return response->take_handle()->create_transport();
+}
+
+ErrorOr<IPC::TransportHandle> ConnectionFromClient::request_screen_capture_server_transport_handle()
+{
+    auto response = send_sync_but_allow_failure<Messages::WebContentClient::RequestScreenCaptureServerConnection>();
+    if (!response || !response->handle().has_value())
+        return Error::from_string_literal("The Browser did not connect a screen capture server");
+    return response->take_handle().release_value();
 }
 
 ErrorOr<NonnullOwnPtr<IPC::Transport>> ConnectionFromClient::request_webrtc_client_transport()
@@ -770,25 +785,19 @@ void ConnectionFromClient::stop_loading(Web::PageId page_id)
         page->page().local_traversable()->stop_loading();
 }
 
-void ConnectionFromClient::run_beforeunload_check(Web::PageId page_id, Web::HTML::CrossProcessId check_id, Vector<Web::HTML::CrossProcessId> navigable_ids, Optional<Web::HTML::SessionHistoryEntryDescriptor> target_entry, Optional<Web::HTML::UserNavigationInvolvement> user_involvement_for_navigate_event, Web::HTML::UnloadPromptShown unload_prompt_shown)
+void ConnectionFromClient::run_beforeunload_check(Web::PageId page_id, Web::HTML::CrossProcessId check_id, Vector<Web::HTML::CrossProcessId> document_ids, Optional<Utf16String> navigation_id, Optional<Web::HTML::SessionHistoryEntryDescriptor> target_entry, Optional<Web::HTML::UserNavigationInvolvement> user_involvement_for_navigate_event, Web::HTML::UnloadPromptShown unload_prompt_shown)
 {
     auto page = this->page(page_id);
     if (!page.has_value()) {
-        async_beforeunload_check_result(page_id, check_id, Web::HTML::CheckIfUnloadingIsCanceledResult::Continue, unload_prompt_shown);
+        async_beforeunload_check_result(page_id, check_id, navigation_id.has_value() ? Web::HTML::CheckIfUnloadingIsCanceledResult::CanceledByNavigate : Web::HTML::CheckIfUnloadingIsCanceledResult::Continue, unload_prompt_shown);
         return;
     }
 
-    page->page().history_executor().run_ui_beforeunload_check(move(navigable_ids), move(target_entry), user_involvement_for_navigate_event, unload_prompt_shown, GC::create_function(Web::HTML::main_thread_event_loop().heap(), GC::captures(make_weak_ptr<ConnectionFromClient>(), page_id, check_id), [](auto& connection, auto& page_id, auto& check_id, Web::HTML::CheckIfUnloadingIsCanceledResult result, Web::HTML::UnloadPromptShown unload_prompt_shown) {
+    page->page().history_executor().run_ui_beforeunload_check(check_id, move(document_ids), move(navigation_id), move(target_entry), user_involvement_for_navigate_event, unload_prompt_shown, GC::create_function(Web::HTML::main_thread_event_loop().heap(), GC::captures(make_weak_ptr<ConnectionFromClient>(), page_id, check_id), [](auto& connection, auto& page_id, auto& check_id, Web::HTML::CheckIfUnloadingIsCanceledResult result, Web::HTML::UnloadPromptShown unload_prompt_shown) {
         if (!connection)
             return;
         connection->async_beforeunload_check_result(page_id, check_id, result, unload_prompt_shown);
     }));
-}
-
-void ConnectionFromClient::unload_check_result(Web::PageId page_id, Web::HTML::CrossProcessId check_id, Web::HTML::CheckIfUnloadingIsCanceledResult result)
-{
-    if (auto page = this->page(page_id); page.has_value())
-        page->did_receive_unload_check_result(check_id, result);
 }
 
 void ConnectionFromClient::discard_embedded_page(Web::PageId page_id)
@@ -850,7 +859,7 @@ void ConnectionFromClient::populate_history_entry_document(Web::PageId page_id, 
         }));
 }
 
-void ConnectionFromClient::run_changing_navigable_history_job(Web::PageId page_id, Web::HTML::CrossProcessId operation_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::SessionHistoryEntryDescriptor target_entry, Web::HTML::UserNavigationInvolvement user_involvement, Optional<Web::Bindings::NavigationType> navigation_type, Optional<Utf16String> finalized_navigation_id, bool ongoing_navigation_is_traversal, bool needs_population)
+void ConnectionFromClient::run_changing_navigable_history_job(Web::PageId page_id, Web::HTML::CrossProcessId operation_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::SessionHistoryEntryDescriptor target_entry, Web::HTML::UserNavigationInvolvement user_involvement, Optional<Web::Bindings::NavigationType> navigation_type, Optional<Utf16String> finalized_navigation_id, bool ongoing_navigation_is_traversal, Web::HTML::HistoryStepPopulation population)
 {
     auto page = this->page(page_id);
     if (!page.has_value()) {
@@ -858,7 +867,7 @@ void ConnectionFromClient::run_changing_navigable_history_job(Web::PageId page_i
         return;
     }
 
-    page->page().history_executor().run_ui_changing_navigable_history_job(operation_id, navigable_id, move(target_entry), user_involvement, navigation_type, move(finalized_navigation_id), ongoing_navigation_is_traversal, needs_population, GC::create_function(Web::HTML::main_thread_event_loop().heap(), GC::captures(make_weak_ptr<ConnectionFromClient>(), page_id, operation_id, navigable_id), [](auto& connection, auto& page_id, auto& operation_id, auto& navigable_id, Web::HTML::ChangingNavigableHistoryStepJobDisposition disposition, bool update_only) {
+    page->page().history_executor().run_ui_changing_navigable_history_job(operation_id, navigable_id, move(target_entry), user_involvement, navigation_type, move(finalized_navigation_id), ongoing_navigation_is_traversal, population, GC::create_function(Web::HTML::main_thread_event_loop().heap(), GC::captures(make_weak_ptr<ConnectionFromClient>(), page_id, operation_id, navigable_id), [](auto& connection, auto& page_id, auto& operation_id, auto& navigable_id, Web::HTML::ChangingNavigableHistoryStepJobDisposition disposition, bool update_only) {
         if (!connection)
             return;
         connection->async_changing_navigable_history_job_ready(page_id, operation_id, navigable_id, disposition, update_only);
@@ -1031,7 +1040,7 @@ void ConnectionFromClient::unfullscreen_navigable_container(Web::PageId page_id,
 
     // 12.6. If container's iframe fullscreen flag is set, break.
     auto* iframe = container ? as_if<Web::HTML::HTMLIFrameElement>(*container) : nullptr;
-    if (!container || (iframe && iframe->iframe_fullscreen_flag()) || !container->document().is_fully_active() || !container->document().fullscreen_element()) {
+    if (!container || (iframe && Web::HTML::iframe_fullscreen_flag(*iframe)) || !container->document().is_fully_active() || !container->document().fullscreen_element()) {
         // The collection ends here, and the requesting process finishes its exit with the documents it holds.
         async_navigable_container_unfullscreen_complete(page_id, navigable_id);
         return;
@@ -1091,14 +1100,105 @@ void ConnectionFromClient::set_viewport(Web::PageId page_id, Web::DevicePixelSiz
     }
 }
 
-void ConnectionFromClient::key_event(Web::PageId page_id, Web::KeyEvent event)
+void ConnectionFromClient::key_event(Web::PageId page_id, Web::KeyEvent event, u64 dispatch_id, bool wait_for_keyboard_scroll)
 {
-    enqueue_input_event({ page_id, move(event), {}, {} });
+    auto& pending = m_pending_key_events.ensure(dispatch_id);
+    pending.page_id = page_id;
+    pending.event = move(event);
+    // A nested event loop may already have closed the page before this batch resumes.
+    if (!wait_for_keyboard_scroll || !m_page_host->page(page_id).has_value())
+        pending.scroll_result = KeyboardScrollResult {};
+    dispatch_ready_input();
 }
 
-void ConnectionFromClient::mouse_event(Web::PageId page_id, Web::MouseEvent event)
+void ConnectionFromClient::dispatch_key_event_without_scrolling(Web::PageId, u64 dispatch_id)
 {
-    enqueue_mouse_event(page_id, {}, move(event));
+    finish_keyboard_scroll(dispatch_id, {});
+}
+
+void ConnectionFromClient::finish_key_events_for_closed_page(Web::PageId page_id)
+{
+    // Closing a page can unbind its compositor context before a key reaches it. Let the input
+    // queue drop the key without holding up other pages sharing the connection.
+    for (auto& [_, pending] : m_pending_key_events) {
+        if (pending.event.has_value() && pending.page_id == page_id)
+            pending.scroll_result = KeyboardScrollResult {};
+    }
+    dispatch_ready_input();
+}
+
+void ConnectionFromClient::finish_keyboard_scroll(u64 dispatch_id, KeyboardScrollResult result)
+{
+    if (dispatch_id < m_next_keyboard_dispatch_id)
+        return;
+    auto& pending = m_pending_key_events.ensure(dispatch_id);
+    if (pending.scroll_result.has_value())
+        return;
+    pending.scroll_result = result;
+    m_last_keyboard_scroll_result_id = max(m_last_keyboard_scroll_result_id, dispatch_id);
+    dispatch_ready_input();
+}
+
+// Either half of a key can arrive first, and a nested event loop can dispatch a later Hub batch
+// before the current one finishes. Always wait for the Hub, even after losing the compositor.
+void ConnectionFromClient::dispatch_ready_input()
+{
+    for (;;) {
+        auto pending = m_pending_key_events.find(m_next_keyboard_dispatch_id);
+        if (pending == m_pending_key_events.end() || !pending->value.event.has_value())
+            return;
+        if (!pending->value.scroll_result.has_value()
+            && m_next_keyboard_dispatch_id > m_last_key_before_compositor_connection
+            && m_compositor_connection && m_compositor_connection->can_send_message_to_compositor())
+            return;
+
+        auto page_id = pending->value.page_id;
+        auto event = pending->value.event.release_value();
+        auto result = pending->value.scroll_result;
+        auto following_input = move(pending->value.following_input);
+        m_pending_key_events.remove(pending);
+        ++m_next_keyboard_dispatch_id;
+
+        if (!result.has_value()) {
+            async_did_finish_handling_input_event(page_id, event.id, Web::EventResult::Dropped, {});
+        } else {
+            // A scroll result suppresses the key's default action, including text insertion. Only a
+            // scroll key can have had its default action performed by the compositor.
+            if (event.type == Web::KeyEvent::Type::KeyDown && !event.native_editing_binding_resolved && Web::is_keyboard_scroll_key(event.key, event.modifiers)) {
+                event.async_scroll_performed_default_action = result->performed_default_action;
+                event.user_input_scroll_count_with_nothing_to_scroll = result->user_input_scroll_count_with_nothing_to_scroll;
+            }
+            enqueue_input_event({ page_id, move(event), {}, {} });
+        }
+        for (auto& input : following_input)
+            enqueue_ready_input(move(input));
+    }
+}
+
+// Input through the compositor follows the last scroll result on that connection. For input
+// sent directly, such as a locked pointer, the Hub names the preceding key itself.
+void ConnectionFromClient::enqueue_input_after_key(u64 dispatch_id, Web::QueuedInputEvent input)
+{
+    if (dispatch_id >= m_next_keyboard_dispatch_id) {
+        m_pending_key_events.ensure(dispatch_id).following_input.append(move(input));
+        return;
+    }
+    enqueue_ready_input(move(input));
+}
+
+void ConnectionFromClient::enqueue_ready_input(Web::QueuedInputEvent input)
+{
+    if (auto* mouse = input.event.get_pointer<Web::MouseEvent>())
+        enqueue_mouse_event(input.page_id, input.navigable_id, move(*mouse));
+    else if (auto* pinch = input.event.get_pointer<Web::PinchEvent>())
+        enqueue_pinch_event(input.page_id, input.navigable_id, move(*pinch));
+    else
+        enqueue_input_event(move(input));
+}
+
+void ConnectionFromClient::mouse_event(Web::PageId page_id, Optional<Web::HTML::CrossProcessId> navigable_id, Web::MouseEvent event, u64 after_keyboard_dispatch_id)
+{
+    enqueue_input_after_key(after_keyboard_dispatch_id, { page_id, move(event), {}, navigable_id });
 }
 
 void ConnectionFromClient::update_hover_in_hosted_root(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Optional<Web::CSSPixelPoint> position, Web::CSSPixelPoint screen_position, u32 buttons, u32 modifiers)
@@ -1110,11 +1210,6 @@ void ConnectionFromClient::update_hover_in_hosted_root(Web::PageId page_id, Web:
     if (!navigable || !navigable->is_local_root() || navigable->is_top_level_traversable())
         return;
     navigable->event_handler().update_hover_from_embedder(position, screen_position, buttons, modifiers);
-}
-
-void ConnectionFromClient::mouse_event_in_hosted_root(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Web::MouseEvent event)
-{
-    enqueue_mouse_event(page_id, navigable_id, move(event));
 }
 
 // The compositor numbers every wheel step, so the step number does not decide whether they may become one.
@@ -1191,19 +1286,14 @@ void ConnectionFromClient::enqueue_mouse_event(Web::PageId page_id, Optional<Web
     enqueue_input_event({ page_id, move(event), {}, navigable_id });
 }
 
-void ConnectionFromClient::drag_event(Web::PageId page_id, Web::DragEvent event)
+void ConnectionFromClient::drag_event(Web::PageId page_id, Web::DragEvent event, u64 after_keyboard_dispatch_id)
 {
-    enqueue_input_event({ page_id, move(event), {}, {} });
+    enqueue_input_after_key(after_keyboard_dispatch_id, { page_id, move(event), {}, {} });
 }
 
-void ConnectionFromClient::pinch_event(Web::PageId page_id, Web::PinchEvent event)
+void ConnectionFromClient::pinch_event(Web::PageId page_id, Optional<Web::HTML::CrossProcessId> navigable_id, Web::PinchEvent event, u64 after_keyboard_dispatch_id)
 {
-    enqueue_pinch_event(page_id, {}, move(event));
-}
-
-void ConnectionFromClient::pinch_event_in_hosted_root(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Web::PinchEvent event)
-{
-    enqueue_pinch_event(page_id, navigable_id, move(event));
+    enqueue_input_after_key(after_keyboard_dispatch_id, { page_id, move(event), {}, navigable_id });
 }
 
 void ConnectionFromClient::enqueue_pinch_event(Web::PageId page_id, Optional<Web::HTML::CrossProcessId> navigable_id, Web::PinchEvent event)
@@ -2676,6 +2766,16 @@ void ConnectionFromClient::start_sending_console_output(Web::PageId page_id, boo
         page->start_sending_console_output(messages, errors);
 }
 
+void ConnectionFromClient::log_console_warning(Web::PageId page_id, Web::HTML::CrossProcessId document_id, String message)
+{
+    auto page = this->page(page_id);
+    if (!page.has_value() || !page->page().has_local_traversable())
+        return;
+    auto document = page->page().local_traversable()->active_document();
+    if (document && document->id() == document_id)
+        Web::HTML::log_console_warning(*document, move(message));
+}
+
 void ConnectionFromClient::get_dom_node_inner_html(Web::PageId page_id, Web::UniqueNodeID node_id)
 {
     auto* dom_node = Web::DOM::Node::from_unique_id(node_id);
@@ -3659,6 +3759,18 @@ void ConnectionFromClient::permission_request_completed(Web::PageId page_id, u64
         page->permission_request_completed(request_id, state);
 }
 
+void ConnectionFromClient::display_capture_granted(Web::PageId page_id, u64 request_id, ScreenCapture::DisplayCaptureGrant grant)
+{
+    if (auto page = this->page(page_id); page.has_value())
+        page->page().display_capture_request_completed(request_id, grant);
+}
+
+void ConnectionFromClient::display_capture_denied(Web::PageId page_id, u64 request_id, ScreenCapture::DisplayCaptureDenial denial)
+{
+    if (auto page = this->page(page_id); page.has_value())
+        page->page().display_capture_request_completed(request_id, denial);
+}
+
 void ConnectionFromClient::did_answer_extension_popup_request_for_testing(Web::PageId page_id, u64 request_id, String answer)
 {
     if (auto page = this->page(page_id); page.has_value())
@@ -4381,32 +4493,19 @@ void ConnectionFromClient::request_close(Web::PageId page_id)
     }
 }
 
-void ConnectionFromClient::request_close_preflight(Web::PageId page_id, u64 request_id)
-{
-    auto page = this->page(page_id);
-    if (!page.has_value()) {
-        async_did_complete_close_preflight(page_id, request_id, false);
-        return;
-    }
-
-    auto* traversable = as_if<Web::HTML::LocalTraversableNavigable>(page->page().top_level_traversable().ptr());
-    if (!traversable) {
-        async_did_complete_close_preflight(page_id, request_id, true);
-        return;
-    }
-
-    traversable->request_close_preflight(GC::create_function(GC::Heap::the(), GC::captures(make_weak_ptr<ConnectionFromClient>(), page_id, request_id), [](auto& connection, auto& page_id, auto& request_id, bool approved) {
-        if (!connection)
-            return;
-        connection->async_did_complete_close_preflight(page_id, request_id, approved);
-    }));
-}
-
 void ConnectionFromClient::request_close_without_prompting(Web::PageId page_id)
 {
     if (auto page = this->page(page_id); page.has_value()) {
         if (auto* traversable = as_if<Web::HTML::LocalTraversableNavigable>(page->page().top_level_traversable().ptr()))
             traversable->close_top_level_traversable(Web::HTML::LocalTraversableNavigable::PromptToUnload::No);
+    }
+}
+
+void ConnectionFromClient::traversable_close_canceled(Web::PageId page_id)
+{
+    if (auto page = this->page(page_id); page.has_value()) {
+        if (auto* traversable = as_if<Web::HTML::LocalTraversableNavigable>(page->page().top_level_traversable().ptr()))
+            traversable->did_cancel_close();
     }
 }
 

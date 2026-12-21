@@ -15,7 +15,7 @@ use libcore_rust::anonymous_buffer::SharedMemoryHandle;
 use libhttp_rust::cookie::parse_cookie;
 use libhttp_rust::header::Header;
 use libhttp_rust::proxy::Proxy;
-use libipc_rust::wire::ByteString;
+use libipc_rust::wire::{ByteString, EndpointMessage};
 use liburl_rust::Url;
 use libwebsocket_rust::{CLOSING_HANDSHAKE_TIMEOUT, CloseStatusCode, ConnectionInfo, Event, Message, ReadyState};
 use tokio::io::Interest;
@@ -556,6 +556,8 @@ impl WebSocket {
                 same_site_context: context.same_site_context,
                 cookies,
                 hsts_policy: None,
+                rejected_authentication_entry_id: None,
+                rejected_authentication_realm: None,
             },
         );
         is_sent.then_some(store_request_id)
@@ -753,7 +755,7 @@ impl WebSocket {
 
         let client = self.client.upgrade();
         let websocket_id = self.id;
-        fn post_with(client: Option<&Rc<Client>>, message: impl libipc_rust::wire::EndpointMessage) {
+        fn post_with(client: Option<&Rc<Client>>, message: impl EndpointMessage<Endpoint = request_client::Endpoint>) {
             if let Some(client) = client {
                 client.post(message);
             }

@@ -10,7 +10,7 @@
 use core::ptr::NonNull;
 
 use libjs_abi::register;
-use libjs_jit::ir::Float64Function;
+use libjs_jit::ir::{DateGetter, Float64Function};
 use libjs_runtime_macros::{jit_abi, jit_function_address};
 
 use super::code::EntryStatus;
@@ -25,7 +25,7 @@ use crate::bytecode::property_access::{
     cached_property_slot, call_cached_getter, get_after_property_cache_miss, remember_vm_cache_get,
 };
 use crate::gc::root::MarkedVec;
-use crate::interpreter::runtime_functions::{SlowPathControl, handle_asm_exception};
+use crate::interpreter::runtime_functions::{SlowPathControl, asm_try, handle_asm_exception};
 use crate::interpreter::slow_paths::calls::{
     ArgumentStorage, CallType, call_with_spread_of_rest_parameter, execute_call_with_arguments, field_initializer,
     record_callback, super_call_with_arguments, throw_if_needed_for_call,
@@ -39,6 +39,7 @@ use crate::layout::feedback::CallFeedbackForwarding;
 use crate::layout::function_object::{EcmascriptFunctionObject, FunctionObject, NativeFunction, RawNativeFunction};
 use crate::layout::object::{IndexedStorageKind, Object};
 use crate::layout::value::Value;
+use crate::layout_forward::RawNativeFunctionPointer;
 use crate::runtime::abstract_operations::{
     call_function_object, create_unmapped_arguments_object, function_object_as_object, length_of_array_like,
     throw_if_too_many_arguments,
@@ -49,15 +50,17 @@ use crate::runtime::completion::{Must, ThrowCompletionOr};
 use crate::runtime::ecmascript_function_object::{as_ecmascript_function_object, value_as_ecmascript_function_object};
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
-use crate::runtime::function_prototype::FunctionPrototype;
+use crate::runtime::function_prototype::{self, with_list_from_array_like};
 use crate::runtime::iterator::get_iterator_values;
 use crate::runtime::math_object;
 use crate::runtime::native_javascript_backed_function::NativeJavaScriptBackedFunction;
 use crate::runtime::primitive_string::PrimitiveString;
 use crate::runtime::property_attributes::DEFAULT_ATTRIBUTES;
-use crate::runtime::property_key::PropertyKey;
+use crate::runtime::reflect_object;
 use crate::runtime::shared_function_instance_data::{ConstructorKind, FunctionKind, ThisMode};
+use crate::runtime::temporal::now::system_utc_epoch_milliseconds;
 use crate::runtime::value_conversions;
+use crate::runtime::{date, date_prototype};
 
 /// Calls through Function.prototype.call/apply and bound functions are unwrapped this many times before the generic
 /// call machinery takes over.
@@ -404,7 +407,9 @@ fn call_from_jit(
         return None;
     }
     if let Some(function) = value_as_ecmascript_function_object(callee) {
-        if function.can_inline_call() && vm.is_in_current_realm(function.as_function_object_gc()) {
+        if (function.can_inline_call() || function.can_inline_async_call())
+            && vm.is_in_current_realm(function.as_function_object_gc())
+        {
             return Some(call_ecmascript_function_from_jit(
                 vm, site, function, this_value, arguments,
             ));
@@ -432,7 +437,15 @@ fn call_other_function_from_jit(
         return call_builtin_from_jit(vm, site, builtin, this_value, arguments);
     }
     if let Some(function) = callee_object.downcast::<RawNativeFunction>() {
-        if FunctionPrototype::is_call_function(vm, &function) {
+        // NB: The builtins below forward their calls. Which builtin the function is, if any, is read once for all of
+        //     them, as every other raw native function the code calls generically comes this way too. They take
+        //     their steps in their own realm, like the errors they throw, so this forwards only the calls of those of
+        //     the current realm. Others are native calls like any other.
+        let native_function = function.native_function(vm).map(|pointer| pointer as usize);
+        let is = |builtin: RawNativeFunctionPointer| {
+            native_function == builtin.map(|pointer| pointer as usize) && Some(function.realm()) == vm.current_realm()
+        };
+        if is(function_prototype::CALL_FUNCTION) {
             // 20.2.3.3 Function.prototype.call ( thisArg, ...args ), https://tc39.es/ecma262/#sec-function.prototype.call
             if !this_value.is_function() {
                 return None;
@@ -453,7 +466,7 @@ fn call_other_function_from_jit(
             return call_from_jit(vm, site, this_value, target_this, rest, unwrap_depth + 1);
         }
 
-        if FunctionPrototype::is_apply_function(vm, &function) {
+        if is(function_prototype::APPLY_FUNCTION) {
             // 20.2.3.1 Function.prototype.apply ( thisArg, argArray ), https://tc39.es/ecma262/#sec-function.prototype.apply
             if !this_value.is_function() {
                 return None;
@@ -463,63 +476,30 @@ fn call_other_function_from_jit(
             if argument_array.is_nullish() {
                 return call_from_jit(vm, site, this_value, target_this, &[], unwrap_depth + 1);
             }
-            if !argument_array.is_object() {
-                return None;
-            }
-            let array_like = argument_array.as_object();
-
-            // NB: From here on, reading the argument list may run JS code, so the call cannot fall back to the
-            //     generic slow path anymore.
-            let length = match length_of_array_like(vm, &array_like) {
-                Ok(length) => length,
-                Err(throw) => return Some(handle_asm_exception(vm, site.pc, throw.value())),
-            };
-            if let Err(throw) = throw_if_too_many_arguments(vm, length) {
-                return Some(handle_asm_exception(vm, site.pc, throw.value()));
-            }
-            if unwrap_depth == 0 {
-                record_forwarded_call(
-                    vm,
-                    frame_of(site.frame),
-                    site.pc,
-                    callee.as_cell(),
-                    this_value.as_cell(),
-                    CallFeedbackForwarding::Apply,
-                    usize::try_from(length).unwrap_or(usize::MAX),
-                );
-            }
-            if !array_like.may_interfere_with_indexed_property_access()
-                && array_like.indexed_storage_kind() == IndexedStorageKind::Packed
-                && u64::from(array_like.indexed_packed_elements_span_size()) >= length
-            {
-                let mut arguments = ArgumentStorage::empty();
-                arguments.fill(vm, length as usize, |slots| {
-                    array_like.copy_indexed_packed_elements(slots);
-                });
-                return Some(call_from_jit_or_generic(
-                    vm,
-                    site,
-                    this_value,
-                    target_this,
-                    &arguments.values(),
-                    unwrap_depth + 1,
-                ));
-            }
-            let argument_list = MarkedVec::with_capacity(vm, usize::try_from(length).unwrap_or(0).min(1 << 16));
-            for index in 0..length {
-                match array_like.get(vm, &PropertyKey::from_number(index)) {
-                    Ok(element) => argument_list.push(element),
-                    Err(throw) => return Some(handle_asm_exception(vm, site.pc, throw.value())),
-                }
-            }
-            return Some(call_from_jit_or_generic(
+            return call_with_array_like_from_jit(
                 vm,
                 site,
+                callee,
                 this_value,
                 target_this,
-                &argument_list.values(),
-                unwrap_depth + 1,
-            ));
+                argument_array,
+                unwrap_depth,
+            );
+        }
+
+        if is(reflect_object::APPLY_FUNCTION) {
+            // 28.1.1 Reflect.apply ( target, thisArgument, argumentsList ), https://tc39.es/ecma262/#sec-reflect.apply
+            let target = arguments.first().copied().unwrap_or(Value::UNDEFINED);
+            if !target.is_function() {
+                return None;
+            }
+            let target_this = arguments.get(1).copied().unwrap_or(Value::UNDEFINED);
+            let argument_array = arguments.get(2).copied().unwrap_or(Value::UNDEFINED);
+            return call_with_array_like_from_jit(vm, site, callee, target, target_this, argument_array, unwrap_depth);
+        }
+
+        if is(reflect_object::CONSTRUCT_FUNCTION) {
+            return construct_through_reflect_from_jit(vm, site, callee, arguments, unwrap_depth);
         }
     }
 
@@ -576,6 +556,98 @@ fn call_other_function_from_jit(
     }
 
     None
+}
+
+/// Calls `function` with `target_this` and the elements of the array-like `argument_array` as the arguments, as
+/// Function.prototype.apply and Reflect.apply (the callee) do, from JIT code. Returns nothing, having done nothing
+/// observable, where `argument_array` is no object, which both throw for, so that the generic call throws.
+fn call_with_array_like_from_jit(
+    vm: &Vm,
+    site: &JitCallSite,
+    callee: Value,
+    function: Value,
+    target_this: Value,
+    argument_array: Value,
+    unwrap_depth: u32,
+) -> Option<SlowPathControl> {
+    if !argument_array.is_object() {
+        return None;
+    }
+    let array_like = argument_array.as_object();
+
+    // NB: From here on, reading the argument list may run JS code, so the call cannot fall back to the
+    //     generic slow path anymore.
+    let length = match length_of_array_like(vm, &array_like) {
+        Ok(length) => length,
+        Err(throw) => return Some(handle_asm_exception(vm, site.pc, throw.value())),
+    };
+    if let Err(throw) = throw_if_too_many_arguments(vm, length) {
+        return Some(handle_asm_exception(vm, site.pc, throw.value()));
+    }
+    if unwrap_depth == 0 {
+        record_forwarded_call(
+            vm,
+            frame_of(site.frame),
+            site.pc,
+            callee.as_cell(),
+            function.as_cell(),
+            CallFeedbackForwarding::Apply,
+            usize::try_from(length).unwrap_or(usize::MAX),
+        );
+    }
+    let control = with_list_from_array_like(vm, &array_like, length, |arguments| {
+        call_from_jit_or_generic(vm, site, function, target_this, arguments, unwrap_depth + 1)
+    });
+    Some(control.unwrap_or_else(|throw| handle_asm_exception(vm, site.pc, throw.value())))
+}
+
+// 28.1.2 Reflect.construct ( target, argumentsList [ , newTarget ] ), https://tc39.es/ecma262/#sec-reflect.construct
+/// Reflect.construct (the callee) of an ECMAScript constructor that constructs in an inline frame, with itself as the
+/// new target, from JIT code. Returns nothing, having done nothing observable, for other calls and for argument lists
+/// that are no objects, which the generic call makes.
+fn construct_through_reflect_from_jit(
+    vm: &Vm,
+    site: &JitCallSite,
+    callee: Value,
+    arguments: &[Value],
+    unwrap_depth: u32,
+) -> Option<SlowPathControl> {
+    let target = arguments.first().copied().unwrap_or(Value::UNDEFINED);
+    let argument_array = arguments.get(1).copied().unwrap_or(Value::UNDEFINED);
+    if arguments.get(2).is_some_and(|new_target| *new_target != target) {
+        return None;
+    }
+    let constructor =
+        value_as_ecmascript_function_object(target).filter(|function| constructs_in_inline_frame(vm, *function))?;
+    if !argument_array.is_object() {
+        return None;
+    }
+    let array_like = argument_array.as_object();
+
+    // NB: From here on, reading the argument list may run JS code, so the call cannot fall back to the
+    //     generic slow path anymore.
+    let length = match length_of_array_like(vm, &array_like) {
+        Ok(length) => length,
+        Err(throw) => return Some(handle_asm_exception(vm, site.pc, throw.value())),
+    };
+    if let Err(throw) = throw_if_too_many_arguments(vm, length) {
+        return Some(handle_asm_exception(vm, site.pc, throw.value()));
+    }
+    if unwrap_depth == 0 {
+        record_forwarded_call(
+            vm,
+            frame_of(site.frame),
+            site.pc,
+            callee.as_cell(),
+            target.as_cell(),
+            CallFeedbackForwarding::Construct,
+            usize::try_from(length).unwrap_or(usize::MAX),
+        );
+    }
+    let control = with_list_from_array_like(vm, &array_like, length, |arguments| {
+        construct_ecmascript_function_from_jit(vm, site, constructor, constructor.as_function_object_gc(), arguments)
+    });
+    Some(control.unwrap_or_else(|throw| handle_asm_exception(vm, site.pc, throw.value())))
 }
 
 /// Like call_from_jit(), but makes the call through the generic call machinery if call_from_jit() does not.
@@ -981,6 +1053,33 @@ pub unsafe extern "C" fn libjs_jit_finish_direct_call(
     finish_direct_call_frames(vm, frame, &site, status).0
 }
 
+/// `i64 libjs_jit_finish_async_call(VM*, ExecutionContext* frame, ExecutionContext* callee_frame, u64 value)`: finishes
+/// a call of an async function from `frame`, whose JIT code returned `value` from `callee_frame`, the frame the call
+/// stub pushed for it: the function returned the value or awaits it. Pops the callee's frame, and returns a slow path
+/// control word for the call, whose result, the function's promise, is in its destination slot.
+///
+/// # Safety
+///
+/// JIT code calls this with its VM and frame, and the frame it pushed for the call.
+#[jit_abi]
+pub unsafe extern "C" fn libjs_jit_finish_async_call(
+    vm: *const Vm,
+    frame: *mut ExecutionContext,
+    callee_frame: *mut ExecutionContext,
+    value: u64,
+) -> i64 {
+    // SAFETY: JIT code passes live pointers.
+    let vm = unsafe { &*vm };
+    let frame = NonNull::new(frame).expect("JIT code passes its frame");
+    // NB: JIT code makes its frame the running one only where something may see it.
+    vm.set_running_frame_in_current_realm(callee_frame);
+    // NB: The frame may go on in the interpreter before its call returns.
+    vm.running_execution_context_ref().runs_jit_code.set(false);
+    vm.return_promise_from_running_frame(Ok(Value::from_bits(value)));
+    assert_eq!(vm.running_execution_context(), Some(frame));
+    SlowPathControl::continue_at(frame_of(frame).program_counter.get()).0
+}
+
 /// Runs the callee frame of a direct call or construct from JIT code that did not return to it to completion (see
 /// `libjs_jit_finish_direct_call()`), and finishes the call.
 fn finish_direct_call_frames(
@@ -1301,8 +1400,8 @@ pub struct CallEnvironment {
 }
 
 /// `CallEnvironment libjs_jit_prepare_call_environment(VM*, ECMAScriptFunctionObject*, u64 this_argument)`: the
-/// environment of a call of the function that needs a function environment or the resolution of its this value, and
-/// its this value (empty if it has none), or a null environment to take the generic path.
+/// environment of a call that needs a new function environment, and its this value (empty if it has none), or a
+/// null environment to take the generic path.
 ///
 /// # Safety
 ///
@@ -1334,12 +1433,11 @@ pub unsafe extern "C" fn libjs_jit_prepare_call_environment(
         };
     }
     let environment = function.inline_call_environment(vm, None);
-    let mut this_value = Value::EMPTY;
-    if function.uses_this()
-        && let Some(bound) = function.resolve_and_bind_this(vm, environment, argument)
-    {
-        this_value = bound;
-    }
+    let this_value = if function.uses_this() {
+        function.resolve_and_bind_this(vm, environment, argument)
+    } else {
+        Value::EMPTY
+    };
     if let Some(environment) = environment
         && function.function_environment_needed()
     {
@@ -1416,8 +1514,155 @@ pub fn float64_function_address(function: Float64Function) -> u64 {
         Float64Function::Cos => jit_function_address!(libjs_jit_math_cos),
         Float64Function::Tan => jit_function_address!(libjs_jit_math_tan),
         Float64Function::Pow => jit_function_address!(libjs_jit_math_pow),
+        Float64Function::Acos => jit_function_address!(libjs_jit_math_acos),
+        Float64Function::Acosh => jit_function_address!(libjs_jit_math_acosh),
+        Float64Function::Asin => jit_function_address!(libjs_jit_math_asin),
+        Float64Function::Asinh => jit_function_address!(libjs_jit_math_asinh),
+        Float64Function::Atan => jit_function_address!(libjs_jit_math_atan),
+        Float64Function::Atanh => jit_function_address!(libjs_jit_math_atanh),
+        Float64Function::Atan2 => jit_function_address!(libjs_jit_math_atan2),
+        Float64Function::Hypot2 => jit_function_address!(libjs_jit_math_hypot2),
+        Float64Function::Hypot3 => jit_function_address!(libjs_jit_math_hypot3),
+        Float64Function::Hypot4 => jit_function_address!(libjs_jit_math_hypot4),
+        Float64Function::Cbrt => jit_function_address!(libjs_jit_math_cbrt),
+        Float64Function::Cosh => jit_function_address!(libjs_jit_math_cosh),
+        Float64Function::Expm1 => jit_function_address!(libjs_jit_math_expm1),
+        Float64Function::Log1p => jit_function_address!(libjs_jit_math_log1p),
+        Float64Function::Log10 => jit_function_address!(libjs_jit_math_log10),
+        Float64Function::Log2 => jit_function_address!(libjs_jit_math_log2),
+        Float64Function::Sinh => jit_function_address!(libjs_jit_math_sinh),
+        Float64Function::Tanh => jit_function_address!(libjs_jit_math_tanh),
         Float64Function::Random => jit_function_address!(libjs_jit_math_random),
+        Float64Function::DateNow => jit_function_address!(libjs_jit_date_now),
+        Float64Function::TimeClip => jit_function_address!(libjs_jit_time_clip),
+        Float64Function::DateGetter(DateGetter::Date) => jit_function_address!(libjs_jit_date_get_date),
+        Float64Function::DateGetter(DateGetter::Day) => jit_function_address!(libjs_jit_date_get_day),
+        Float64Function::DateGetter(DateGetter::FullYear) => jit_function_address!(libjs_jit_date_get_full_year),
+        Float64Function::DateGetter(DateGetter::Year) => jit_function_address!(libjs_jit_date_get_year),
+        Float64Function::DateGetter(DateGetter::Hours) => jit_function_address!(libjs_jit_date_get_hours),
+        Float64Function::DateGetter(DateGetter::Milliseconds) => jit_function_address!(libjs_jit_date_get_milliseconds),
+        Float64Function::DateGetter(DateGetter::Minutes) => jit_function_address!(libjs_jit_date_get_minutes),
+        Float64Function::DateGetter(DateGetter::Month) => jit_function_address!(libjs_jit_date_get_month),
+        Float64Function::DateGetter(DateGetter::Seconds) => jit_function_address!(libjs_jit_date_get_seconds),
+        Float64Function::DateGetter(DateGetter::TimezoneOffset) => {
+            jit_function_address!(libjs_jit_date_get_timezone_offset)
+        }
+        Float64Function::DateGetter(DateGetter::UtcDate) => jit_function_address!(libjs_jit_date_get_utc_date),
+        Float64Function::DateGetter(DateGetter::UtcDay) => jit_function_address!(libjs_jit_date_get_utc_day),
+        Float64Function::DateGetter(DateGetter::UtcFullYear) => jit_function_address!(libjs_jit_date_get_utc_full_year),
+        Float64Function::DateGetter(DateGetter::UtcHours) => jit_function_address!(libjs_jit_date_get_utc_hours),
+        Float64Function::DateGetter(DateGetter::UtcMilliseconds) => {
+            jit_function_address!(libjs_jit_date_get_utc_milliseconds)
+        }
+        Float64Function::DateGetter(DateGetter::UtcMinutes) => jit_function_address!(libjs_jit_date_get_utc_minutes),
+        Float64Function::DateGetter(DateGetter::UtcMonth) => jit_function_address!(libjs_jit_date_get_utc_month),
+        Float64Function::DateGetter(DateGetter::UtcSeconds) => jit_function_address!(libjs_jit_date_get_utc_seconds),
     }
+}
+
+/// `Date.now()`: reads the system clock like the builtin does.
+#[jit_abi]
+extern "C" fn libjs_jit_date_now() -> f64 {
+    system_utc_epoch_milliseconds()
+}
+
+/// TimeClip(time), which the Date constructor and `Date.prototype.setTime` apply to numbers.
+#[jit_abi]
+extern "C" fn libjs_jit_time_clip(time: f64) -> f64 {
+    date::time_clip(time)
+}
+
+// The getters of Date.prototype, of the time value of a Date object, with the functions the builtins compute them
+// with.
+
+#[jit_abi]
+extern "C" fn libjs_jit_date_get_date(time: f64) -> f64 {
+    date_prototype::get_date_of_time_value(time)
+}
+
+#[jit_abi]
+extern "C" fn libjs_jit_date_get_year(time: f64) -> f64 {
+    date_prototype::get_year_of_time_value(time).map_or(f64::NAN, f64::from)
+}
+
+#[jit_abi]
+extern "C" fn libjs_jit_date_get_day(time: f64) -> f64 {
+    date_prototype::get_day_of_time_value(time)
+}
+
+#[jit_abi]
+extern "C" fn libjs_jit_date_get_full_year(time: f64) -> f64 {
+    date_prototype::get_full_year_of_time_value(time)
+}
+
+#[jit_abi]
+extern "C" fn libjs_jit_date_get_hours(time: f64) -> f64 {
+    date_prototype::get_hours_of_time_value(time)
+}
+
+#[jit_abi]
+extern "C" fn libjs_jit_date_get_milliseconds(time: f64) -> f64 {
+    date_prototype::get_milliseconds_of_time_value(time)
+}
+
+#[jit_abi]
+extern "C" fn libjs_jit_date_get_minutes(time: f64) -> f64 {
+    date_prototype::get_minutes_of_time_value(time)
+}
+
+#[jit_abi]
+extern "C" fn libjs_jit_date_get_month(time: f64) -> f64 {
+    date_prototype::get_month_of_time_value(time)
+}
+
+#[jit_abi]
+extern "C" fn libjs_jit_date_get_seconds(time: f64) -> f64 {
+    date_prototype::get_seconds_of_time_value(time)
+}
+
+#[jit_abi]
+extern "C" fn libjs_jit_date_get_timezone_offset(time: f64) -> f64 {
+    date_prototype::get_timezone_offset_of_time_value(time)
+}
+
+#[jit_abi]
+extern "C" fn libjs_jit_date_get_utc_date(time: f64) -> f64 {
+    date_prototype::get_utc_date_of_time_value(time)
+}
+
+#[jit_abi]
+extern "C" fn libjs_jit_date_get_utc_day(time: f64) -> f64 {
+    date_prototype::get_utc_day_of_time_value(time)
+}
+
+#[jit_abi]
+extern "C" fn libjs_jit_date_get_utc_full_year(time: f64) -> f64 {
+    date_prototype::get_utc_full_year_of_time_value(time)
+}
+
+#[jit_abi]
+extern "C" fn libjs_jit_date_get_utc_hours(time: f64) -> f64 {
+    date_prototype::get_utc_hours_of_time_value(time)
+}
+
+#[jit_abi]
+extern "C" fn libjs_jit_date_get_utc_milliseconds(time: f64) -> f64 {
+    date_prototype::get_utc_milliseconds_of_time_value(time)
+}
+
+#[jit_abi]
+extern "C" fn libjs_jit_date_get_utc_minutes(time: f64) -> f64 {
+    date_prototype::get_utc_minutes_of_time_value(time)
+}
+
+#[jit_abi]
+extern "C" fn libjs_jit_date_get_utc_month(time: f64) -> f64 {
+    date_prototype::get_utc_month_of_time_value(time)
+}
+
+#[jit_abi]
+extern "C" fn libjs_jit_date_get_utc_seconds(time: f64) -> f64 {
+    date_prototype::get_utc_seconds_of_time_value(time)
 }
 
 /// JIT code calls this with the Math.random function it calls, where the generator of the function's realm is not
@@ -1456,6 +1701,96 @@ extern "C" fn libjs_jit_math_tan(number: f64) -> f64 {
 #[jit_abi]
 extern "C" fn libjs_jit_math_pow(base: f64, exponent: f64) -> f64 {
     value_conversions::exp_double(base, exponent)
+}
+
+#[jit_abi]
+extern "C" fn libjs_jit_math_acos(number: f64) -> f64 {
+    math_object::acos_of_number(number)
+}
+
+#[jit_abi]
+extern "C" fn libjs_jit_math_acosh(number: f64) -> f64 {
+    math_object::acosh_of_number(number)
+}
+
+#[jit_abi]
+extern "C" fn libjs_jit_math_asin(number: f64) -> f64 {
+    math_object::asin_of_number(number)
+}
+
+#[jit_abi]
+extern "C" fn libjs_jit_math_asinh(number: f64) -> f64 {
+    math_object::asinh_of_number(number)
+}
+
+#[jit_abi]
+extern "C" fn libjs_jit_math_atan(number: f64) -> f64 {
+    math_object::atan_of_number(number)
+}
+
+#[jit_abi]
+extern "C" fn libjs_jit_math_atanh(number: f64) -> f64 {
+    math_object::atanh_of_number(number)
+}
+
+#[jit_abi]
+extern "C" fn libjs_jit_math_atan2(y: f64, x: f64) -> f64 {
+    math_object::atan2_of_numbers(y, x)
+}
+
+#[jit_abi]
+extern "C" fn libjs_jit_math_hypot2(a: f64, b: f64) -> f64 {
+    math_object::hypot_of_numbers(&[a, b])
+}
+
+#[jit_abi]
+extern "C" fn libjs_jit_math_hypot3(a: f64, b: f64, c: f64) -> f64 {
+    math_object::hypot_of_numbers(&[a, b, c])
+}
+
+#[jit_abi]
+extern "C" fn libjs_jit_math_hypot4(a: f64, b: f64, c: f64, d: f64) -> f64 {
+    math_object::hypot_of_numbers(&[a, b, c, d])
+}
+
+#[jit_abi]
+extern "C" fn libjs_jit_math_cbrt(number: f64) -> f64 {
+    math_object::cbrt_of_number(number)
+}
+
+#[jit_abi]
+extern "C" fn libjs_jit_math_cosh(number: f64) -> f64 {
+    math_object::cosh_of_number(number)
+}
+
+#[jit_abi]
+extern "C" fn libjs_jit_math_expm1(number: f64) -> f64 {
+    math_object::expm1_of_number(number)
+}
+
+#[jit_abi]
+extern "C" fn libjs_jit_math_log1p(number: f64) -> f64 {
+    math_object::log1p_of_number(number)
+}
+
+#[jit_abi]
+extern "C" fn libjs_jit_math_log10(number: f64) -> f64 {
+    math_object::log10_of_number(number)
+}
+
+#[jit_abi]
+extern "C" fn libjs_jit_math_log2(number: f64) -> f64 {
+    math_object::log2_of_number(number)
+}
+
+#[jit_abi]
+extern "C" fn libjs_jit_math_sinh(number: f64) -> f64 {
+    math_object::sinh_of_number(number)
+}
+
+#[jit_abi]
+extern "C" fn libjs_jit_math_tanh(number: f64) -> f64 {
+    math_object::tanh_of_number(number)
 }
 
 /// `u64 libjs_jit_to_object(VM*, u64 primitive, u64 function)`: ToObject of a primitive other than undefined and
@@ -1578,25 +1913,46 @@ pub fn get_by_id_from_jit(
     if !value.is_accessor() {
         return finish(Ok(value));
     }
+    Some(call_getter_from_jit(
+        vm,
+        pc,
+        pc + op::GetById::LENGTH,
+        instruction.dst,
+        values.base,
+        value,
+        &mut values.dst,
+    ))
+}
+
+/// Call a getter cached by GetById or GetByValue. Use an inline frame for eligible getters in the current realm.
+pub fn call_getter_from_jit(
+    vm: &Vm,
+    pc: u32,
+    return_pc: u32,
+    dst: Operand,
+    receiver: Value,
+    value: Value,
+    result: &mut Value,
+) -> SlowPathControl {
     let getter = value.as_accessor().getter(vm);
     let Some(function) = getter
         .and_then(as_ecmascript_function_object)
         .filter(|function| function.can_inline_call() && vm.is_in_current_realm(function.as_function_object_gc()))
     else {
-        // OPTIMIZATION: Other getters, like the native ones of host objects, are called here as well, rather than by
-        //               the full slow path after it has found the same accessor through the same cache again.
-        return finish(call_cached_getter(vm, getter, values.base));
+        *result = asm_try!(vm, pc, call_cached_getter(vm, getter, receiver));
+        return SlowPathControl::continue_at(return_pc);
     };
     let frame = vm.running_execution_context().expect("a frame is running");
     let site = JitCallSite {
         frame,
         pc,
-        return_pc: pc + op::GetById::LENGTH,
-        dst: instruction.dst.0.into(),
+        return_pc,
+        dst: dst.0.into(),
     };
-    let control = call_ecmascript_function_from_jit(vm, &site, function, values.base, &[]);
+    let receiver = crate::runtime::object::accessor_this_value(&function.as_function_object_gc(), receiver);
+    let control = call_ecmascript_function_from_jit(vm, &site, function, receiver, &[]);
     if control.continues_in_frame() {
-        values.dst = frame_of(frame).slots()[instruction.dst.0 as usize].get();
+        *result = frame_of(frame).slots()[site.dst as usize].get();
     }
-    Some(control)
+    control
 }

@@ -24,11 +24,14 @@ use libgc_api::Trace;
 use libwebcommon_rust::infra;
 use libwebcommon_rust::mime_sniff::mime_type::is_javascript_mime_type_essence_match;
 
+use super::event_loop::task::TaskSource;
+use super::event_loop::task::queue_an_element_task;
 use crate::dom::clone::CloneError;
 use crate::dom::clone::Cloning;
 use crate::dom::dispatch::ERROR;
 use crate::dom::dispatch::LOAD;
 use crate::dom::dispatch::fire_an_event;
+use crate::dom::document_load_event_delayer::DocumentLoadEventDelayer;
 use crate::dom::element::as_element;
 use crate::dom::element_objects::PayloadClass;
 use crate::dom::element_objects::RustPayload;
@@ -82,8 +85,6 @@ unsafe extern "C" {
     ) -> bool;
     /// Whether the running script is of a wrapper world other than the main one.
     pub(crate) fn web_html_script_element_running_script_is_of_other_world() -> bool;
-    /// Queues an element task on the DOM manipulation task source given `element` to fire an event named error at it.
-    fn web_html_script_element_queue_error_event_task(element: NonNull<NodeCell>);
     /// The [[CryptographicNonce]] of `element`, whose reference passes to the caller, where `element` is nonceable, and
     /// otherwise the empty string.
     fn web_html_script_element_cryptographic_nonce_if_nonceable(element: NonNull<NodeCell>) -> usize;
@@ -115,6 +116,7 @@ unsafe extern "C" {
         element: NonNull<NodeCell>,
         source_text: usize,
         source_line_number: usize,
+        from_document_source: bool,
         options: &FfiScriptFetchOptions,
     );
     /// The result of creating a classic script using `source_text`, which starts on the line `source_line_number`, the
@@ -123,6 +125,7 @@ unsafe extern "C" {
         element: NonNull<NodeCell>,
         source_text: usize,
         source_line_number: usize,
+        from_document_source: bool,
         options: &FfiScriptFetchOptions,
     ) -> NonNull<c_void>;
     /// The result of creating an import map parse result given `source_text` and the document base URL of the node
@@ -152,11 +155,7 @@ unsafe extern "C" {
     fn web_dom_document_encoding_or_default(document: NonNull<NodeCell>) -> usize;
     /// Has `document` see whether its parser or "the end" of its parser can go on, now that a script is ready or a style
     /// sheet no longer blocks scripts.
-    fn web_dom_document_schedule_html_parser_end_check(document: NonNull<NodeCell>);
-    /// Delays the load event of `document` until web_dom_document_stop_delaying_the_load_event() takes over what this
-    /// returns.
-    fn web_dom_document_delay_the_load_event(document: NonNull<NodeCell>) -> NonNull<c_void>;
-    fn web_dom_document_stop_delaying_the_load_event(delayer: NonNull<c_void>);
+    pub(crate) fn web_dom_document_schedule_html_parser_end_check(document: NonNull<NodeCell>);
 }
 
 /// The type of a script element, or null.
@@ -203,24 +202,6 @@ enum StepsToRunWhenTheResultIsReady {
     SetReadyToBeParserExecuted,
 }
 
-/// What delays the load event of a document for as long as it lives.
-/// https://html.spec.whatwg.org/multipage/parsing.html#delay-the-load-event
-pub(crate) struct DocumentLoadEventDelayer(NonNull<c_void>);
-
-impl DocumentLoadEventDelayer {
-    pub(crate) fn new(document: NodeRef) -> Self {
-        // SAFETY: The document is live.
-        Self(unsafe { web_dom_document_delay_the_load_event(document.cell().into()) })
-    }
-}
-
-impl Drop for DocumentLoadEventDelayer {
-    fn drop(&mut self) {
-        // SAFETY: The delayer is live, and nothing uses it after this.
-        unsafe { web_dom_document_stop_delaying_the_load_event(self.0) };
-    }
-}
-
 /// The state of a script element.
 pub(crate) struct ScriptCore {
     /// The SCRIPT_* flags of the element.
@@ -258,6 +239,7 @@ const SCRIPT_PARSER_IS_CHANGING_CHILDREN: u8 = 1 << 4;
 const SCRIPT_CHILDREN_CHANGED_BY_API: u8 = 1 << 5;
 /// Whether script of the main world ever changed the children of the element.
 const SCRIPT_CHILDREN_CHANGED_BY_MAIN_WORLD: u8 = 1 << 6;
+const SCRIPT_FROM_DOCUMENT_SOURCE: u8 = 1 << 7;
 
 impl Default for ScriptCore {
     fn default() -> Self {
@@ -366,6 +348,12 @@ impl ScriptCore {
             Some(cell) => self.result_cell.set(cell),
             None => self.result_cell.clear(),
         }
+    }
+
+    fn document_source_line(&self) -> Option<usize> {
+        self.parser_document()?;
+        (self.has(SCRIPT_FROM_DOCUMENT_SOURCE) && !self.has(SCRIPT_CHILDREN_CHANGED_BY_API))
+            .then_some(self.source_line_number.get())
     }
 
     fn parser_document(&self) -> Option<NodeRef> {
@@ -777,8 +765,15 @@ pub(crate) fn set_already_started(main_thread: &mut MainThread<'_>, element: Nod
 
 /// Sets the parser document of the script element `element` to `document`.
 /// https://html.spec.whatwg.org/multipage/scripting.html#parser-document
-pub(crate) fn set_parser_document(main_thread: &mut MainThread<'_>, element: NodeRef, document: NodeRef) {
-    script_core(main_thread, element).set_parser_document(Some(document));
+pub(crate) fn set_parser_document(
+    main_thread: &mut MainThread<'_>,
+    element: NodeRef,
+    document: NodeRef,
+    from_source: bool,
+) {
+    let core = script_core(main_thread, element);
+    core.set_parser_document(Some(document));
+    core.set(SCRIPT_FROM_DOCUMENT_SOURCE, from_source);
 }
 
 /// Sets the line that the script text of the script element `element` starts on.
@@ -1173,12 +1168,14 @@ fn fetch_inline_module_script(main_thread: &mut MainThread<'_>, element: NodeRef
     //    1. Queue an element task on the networking task source given el to perform the following steps:
     //       1. Mark as ready el given result.
     let source_text = core.script_text.borrow().clone();
+    let document_line = core.document_source_line();
     // SAFETY: The element is live, and the string and the options live for the call.
     options.with_ffi(|options| unsafe {
         web_html_script_element_fetch_an_inline_module_script_graph(
             element.cell().into(),
             source_text.raw_identity(),
-            core.source_line_number.get(),
+            document_line.unwrap_or(1),
+            document_line.is_some(),
             options,
         );
     });
@@ -1338,10 +1335,6 @@ fn code_points(units: Utf16StringUnits<'_>) -> Vec<char> {
     }
 }
 
-fn is_ascii_case_insensitive_match(units: Utf16StringUnits<'_>, ascii: &str) -> bool {
-    equals_ignoring_ascii_case(units, Utf16StringUnits::Ascii(ascii.as_bytes()))
-}
-
 /// Whether the event and for attributes of `element`, an HTML script element whose type is "classic" that has both,
 /// keep it from running, as step 22 of preparing a script element says.
 fn event_and_for_attributes_block_script(element: NodeRef, main_thread: &mut MainThread<'_>) -> Option<bool> {
@@ -1356,13 +1349,13 @@ fn event_and_for_attributes_block_script(element: NodeRef, main_thread: &mut Mai
     let event = strip_leading_and_trailing_ascii_whitespace(event.units());
 
     // 4. If for is not an ASCII case-insensitive match for the string "window", then return.
-    if !is_ascii_case_insensitive_match(for_, "window") {
+    if !for_.eq_ignore_ascii_case("window") {
         return Some(true);
     }
 
     // 5. If event is not an ASCII case-insensitive match for either the string "onload" or the string "onload()", then
     //    return.
-    if !is_ascii_case_insensitive_match(event, "onload") && !is_ascii_case_insensitive_match(event, "onload()") {
+    if !event.eq_ignore_ascii_case("onload") && !event.eq_ignore_ascii_case("onload()") {
         return Some(true);
     }
 
@@ -1572,7 +1565,7 @@ pub(crate) fn prepare_script(main_thread: &mut MainThread<'_>, element: NodeRef)
         //    task source given el to fire an event named error at el, and return.
         // FIXME: Add "speculationrules" support.
         if script_type == ScriptType::ImportMap {
-            queue_error_event_task(element);
+            queue_error_event_task(main_thread, element);
             return;
         }
 
@@ -1580,7 +1573,7 @@ pub(crate) fn prepare_script(main_thread: &mut MainThread<'_>, element: NodeRef)
         // 3. If src is the empty string, then queue an element task on the DOM manipulation task source given el to
         //    fire an event named error at el, and return.
         if source_attribute_value(main_thread, element).is_empty() {
-            queue_error_event_task(element);
+            queue_error_event_task(main_thread, element);
             return;
         }
 
@@ -1591,7 +1584,7 @@ pub(crate) fn prepare_script(main_thread: &mut MainThread<'_>, element: NodeRef)
         if !fetch_external_script(main_thread, element, core) {
             // 6. If url is failure, then queue an element task on the DOM manipulation task source given el to fire an
             //    event named error at el, and return.
-            queue_error_event_task(element);
+            queue_error_event_task(main_thread, element);
             return;
         }
     }
@@ -1607,12 +1600,14 @@ pub(crate) fn prepare_script(main_thread: &mut MainThread<'_>, element: NodeRef)
                 //    URL, and options.
                 let source_text = core.script_text.borrow().clone();
                 let options = script_element_fetch_options(main_thread, element, core);
+                let document_line = core.document_source_line();
                 // SAFETY: The element is live, and the string and the options live for the call.
                 let script = options.with_ffi(|options| unsafe {
                     web_html_script_element_create_a_classic_script(
                         element.cell().into(),
                         source_text.raw_identity(),
-                        core.source_line_number.get(),
+                        document_line.unwrap_or(1),
+                        document_line.is_some(),
                         options,
                     )
                 });
@@ -1830,9 +1825,15 @@ pub(crate) fn execute_script(main_thread: &mut MainThread<'_>, element: NodeRef)
 }
 
 /// Queues an element task on the DOM manipulation task source given `element` to fire an event named error at it.
-fn queue_error_event_task(element: NodeRef) {
-    // SAFETY: The element is live.
-    unsafe { web_html_script_element_queue_error_event_task(element.cell().into()) };
+fn queue_error_event_task(main_thread: &mut MainThread<'_>, element: NodeRef) {
+    queue_an_element_task(
+        main_thread,
+        element,
+        TaskSource::DOMManipulation,
+        |main_thread, element| {
+            fire_an_event(main_thread, element, ERROR, 0);
+        },
+    );
 }
 
 /// The attribute change steps of an HTML script element.
@@ -1981,5 +1982,5 @@ pub(crate) fn cloning_steps(
 #[cfg(test)]
 mod ffi_test_stubs {
     #[unsafe(no_mangle)]
-    extern "C" fn web_dom_document_stop_delaying_the_load_event(_delayer: std::ptr::NonNull<std::ffi::c_void>) {}
+    extern "C" fn web_dom_document_schedule_html_parser_end_check(_document: std::ptr::NonNull<super::NodeCell>) {}
 }

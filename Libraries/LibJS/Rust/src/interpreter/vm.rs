@@ -38,7 +38,6 @@ use crate::gc::foreign::ForeignCellSlot;
 use crate::gc::gc_ref_cell::GcRefCell;
 use crate::gc::gc_ref_cell::ref_cell_for_trace;
 use crate::gc::heap::Heap;
-use crate::gc::heap_function::HeapFunction;
 use crate::gc::root::{MarkedVec, Root, RootSet};
 use crate::gc::sweep::Sweep;
 use crate::gc::visitor::Visitor;
@@ -86,6 +85,7 @@ use crate::runtime::native_javascript_backed_function::NativeJavaScriptBackedFun
 use crate::runtime::object::NativeIntrinsicAccessor;
 use crate::runtime::primitive_string::PrimitiveString;
 use crate::runtime::promise::{Promise, PromiseState, RejectionOperation};
+use crate::runtime::promise_jobs::PromiseJob;
 use crate::runtime::property_key::PropertyKey;
 use crate::runtime::reference::Reference;
 use crate::runtime::regexp_prototype::RegexCache;
@@ -245,7 +245,7 @@ pub type HostPromiseRejectionTracker = fn(&Vm, Gc<Promise>, RejectionOperation);
 pub type HostCallJobCallback = fn(&Vm, Gc<JobCallback>, Value, &[Value]) -> ThrowCompletionOr<Value>;
 
 /// HostEnqueuePromiseJob ( job, realm ), which hosts may override.
-pub type HostEnqueuePromiseJob = fn(&Vm, Gc<HeapFunction>, Option<Gc<Realm>>);
+pub type HostEnqueuePromiseJob = fn(&Vm, PromiseJob, Option<Gc<Realm>>);
 
 /// HostMakeJobCallback ( callback ), which hosts may override.
 pub type HostMakeJobCallback = fn(&Vm, Gc<FunctionObject>) -> Gc<JobCallback>;
@@ -352,7 +352,7 @@ pub(crate) fn default_host_promise_rejection_tracker(vm: &Vm, promise: Gc<Promis
     vm.promise_rejection_tracker(promise, operation);
 }
 
-pub(crate) fn default_host_enqueue_promise_job(vm: &Vm, job: Gc<HeapFunction>, realm: Option<Gc<Realm>>) {
+pub(crate) fn default_host_enqueue_promise_job(vm: &Vm, job: PromiseJob, realm: Option<Gc<Realm>>) {
     vm.enqueue_promise_job(job, realm);
 }
 
@@ -383,7 +383,7 @@ pub(crate) fn default_host_system_utc_epoch_nanoseconds(_: &Vm, _: &Object) -> S
 #[derive(Trace)]
 pub struct JobQueues {
     header: CellHeader,
-    promise_jobs: GcRefCell<VecDeque<Gc<HeapFunction>>>,
+    promise_jobs: GcRefCell<VecDeque<PromiseJob>>,
     finalization_registry_cleanup_jobs: GcRefCell<Vec<Gc<FinalizationRegistry>>>,
     // Ephemerons must be visited during marking, not by the VM's root-gathering visitor.
     async_waits: GcRefCell<Vec<crate::runtime::async_wait::PendingWait>>,
@@ -852,6 +852,8 @@ impl Vm {
                 execution_generation: Cell::new(0),
                 primitive_storage_cage_base: Cell::new(primitive_storage_cage_base),
                 heap_region_base: Cell::new(heap_region_base),
+                // SAFETY: LibGC sets up the card table before any heap and never moves it.
+                card_table: Cell::new(unsafe { libgc_api::capi::gc_card_table }),
                 native_function_table_data: Cell::new(native_function_table.as_ptr()),
                 debugger: Cell::new(core::ptr::null_mut()),
                 execution_context_stack_entries: Cell::new(Vec::<ExecutionContextStackEntry>::as_mut_ptr(
@@ -2052,6 +2054,7 @@ impl Vm {
         self.keyed_property_lookup_cache.remove_dead_entries(sweep);
         self.prototype_transition_cache.remove_dead_entries(sweep);
         self.construct_shape_cache.remove_dead_entries(sweep);
+        self.json_stringify_cache.remove_dead_entries();
         self.keyed_property_store_cache.remove_dead_entries(sweep);
         self.jit.dependents.remove_dead_entries(self, sweep);
     }
@@ -2262,13 +2265,13 @@ impl Vm {
             let Some(job) = job_queues.promise_jobs.borrow_mut(self).pop_front() else {
                 break;
             };
-            let _ = HeapFunction::call(job, self);
+            let _ = job.run(self);
         }
         self.running_promise_jobs.set(false);
     }
 
     // 9.5.4 HostEnqueuePromiseJob ( job, realm ), https://tc39.es/ecma262/#sec-hostenqueuepromisejob
-    pub fn enqueue_promise_job(&self, job: Gc<HeapFunction>, _realm: Option<Gc<Realm>>) {
+    pub fn enqueue_promise_job(&self, job: PromiseJob, _realm: Option<Gc<Realm>>) {
         // An implementation of HostEnqueuePromiseJob must conform to the requirements in 9.5 as well as the following:
         // - FIXME: If realm is not null, each time job is invoked the implementation must perform implementation-defined steps such that execution is prepared to evaluate ECMAScript code at the time of job's invocation.
         // - FIXME: Let scriptOrModule be GetActiveScriptOrModule() at the time HostEnqueuePromiseJob is invoked. If realm is not null, each time job is invoked the implementation must perform implementation-defined steps
@@ -2556,7 +2559,7 @@ impl Vm {
     }
 
     /// push_execution_context_checking_stack_space() of a suspended context that resumes, such as that of a generator.
-    #[inline]
+    #[inline(always)]
     pub fn push_resumed_execution_context_checking_stack_space(
         &self,
         context: NonNull<ExecutionContext>,
@@ -2851,6 +2854,7 @@ unsafe extern "C" fn sweep(context: *mut c_void) {
     if vm.heap.get().is_some_and(Heap::is_returning_memory_to_system) {
         crate::source_text::park_all_source_texts();
         vm.regex_cache.clear();
+        vm.json_parse_cache.release_idle_memory();
         ak::release_idle_thread_memory();
     } else {
         crate::source_text::park_idle_source_texts();

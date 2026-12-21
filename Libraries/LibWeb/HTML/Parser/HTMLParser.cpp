@@ -177,7 +177,6 @@ void HTMLParser::abort(UpdateReadiness update_readiness)
 // The Document operations of "the end", which Rust/src/html/the_end.rs runs in the order the spec gives.
 enum class TheEndQuery : u8 {
     IsFullyActive,
-    AnythingIsDelayingTheLoadEvent,
     ForceLoadAtTop,
     HasPendingTextDirectives,
     PendingTextDirectiveScrollAllowed,
@@ -261,8 +260,6 @@ bool web_html_the_end_query(DOM::Document& document, TheEndQuery query)
     switch (query) {
     case TheEndQuery::IsFullyActive:
         return document.is_fully_active();
-    case TheEndQuery::AnythingIsDelayingTheLoadEvent:
-        return document.anything_is_delaying_the_load_event();
     case TheEndQuery::ForceLoadAtTop:
         return document.policy_container()->force_load_at_top;
     case TheEndQuery::HasPendingTextDirectives:
@@ -481,16 +478,8 @@ void web_html_parser_set_had_duplicate_attribute(DOM::Element& element)
     element.set_had_duplicate_attribute_during_tokenization(HTMLParser::badge());
 }
 
-// Called by Rust/src/html/parser.rs and Rust/src/html/fragment_fast_path.rs.
-extern "C" {
-void* web_html_parser_shared_element_data_cache(DOM::Document&);
-void web_html_fragment_fast_path_begin_document(DOM::Document&, RustFfiHtmlUtf16View source);
-}
-
-void* web_html_parser_shared_element_data_cache(DOM::Document& document)
-{
-    return document.shared_element_data_cache_for_parser();
-}
+// Called by Rust/src/html/fragment_fast_path.rs.
+extern "C" void web_html_fragment_fast_path_begin_document(DOM::Document&, RustFfiHtmlUtf16View source);
 
 void web_html_fragment_fast_path_begin_document(DOM::Document& document, RustFfiHtmlUtf16View source)
 {

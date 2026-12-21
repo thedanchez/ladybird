@@ -138,6 +138,8 @@ public:
 
     OwnPtr<CompositorContextHandle> create_context(Web::CompositorContextId);
 
+    virtual CompositorConnection* compositor_connection() const = 0;
+
     struct Canvas2DTransport {
         void* stream { nullptr };
         CompositorConnection* connection { nullptr };
@@ -146,7 +148,7 @@ public:
     void flush_canvas_2d_stream();
     void discard_canvas_2d_stream();
 
-    Optional<PlaceholderCanvasLink> allocate_placeholder_canvas();
+    Optional<PlaceholderCanvasLink> allocate_placeholder_canvas(Gfx::IntSize);
     void release_placeholder_canvas(Compositing::CanvasId);
     void commit_placeholder_canvas(PlaceholderCanvasLink, Optional<Compositing::CanvasId> source_canvas_id, Gfx::IntSize, bool origin_clean);
     PlaceholderCanvasPixels read_placeholder_canvas_pixels(Compositing::CanvasId, Gfx::IntRect);
@@ -210,8 +212,6 @@ public:
 protected:
     CompositorHost();
 
-    // The connection to the compositor process, while there is one.
-    virtual CompositorConnection* compositor_connection() const = 0;
     // The first connection to the compositor process, waited for while there's never been one, or none if it's late.
     virtual CompositorConnection* wait_for_first_compositor_connection() { return nullptr; }
     virtual void context_was_destroyed(Web::CompositorContextId) { }

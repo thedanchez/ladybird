@@ -170,6 +170,7 @@ void initialize_agent(HTML::AgentType type)
     if (type == HTML::AgentType::SimilarOriginWindow) {
         VERIFY(!main_thread_similar_origin_window_agent_ptr());
         DOM::register_rust_rooted_node_lists();
+        heap.register_sweep_callback([] { DOM::RustFFI::rust_dom_did_collect_garbage(); });
     } else {
         ++s_worker_agent_count;
         ladybird_did_start_short_lived_thread();
@@ -410,7 +411,7 @@ GC_DEFINE_ALLOCATOR(HeadlessPageClient);
 
 }
 
-HTML::Window& create_a_window_for_testing()
+HTML::Window& create_a_window_for_testing(URL::Origin top_level_origin)
 {
     ensure_main_thread_vm_initialized();
 
@@ -426,7 +427,7 @@ HTML::Window& create_a_window_for_testing()
         execution_context,
         nullptr,
         URL::about_blank(),
-        URL::Origin::create_opaque(),
+        move(top_level_origin),
         {},
         HTML::CrossOriginIsolationMode::None);
 

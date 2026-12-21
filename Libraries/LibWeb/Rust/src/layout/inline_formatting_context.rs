@@ -156,6 +156,7 @@ impl TextOverflowEllipsis {
                 text_type: line_box_fragment::GLYPH_TEXT_TYPE_COMMON,
                 width: self.width,
                 is_upright: false,
+                horizontal_scale: 1.0,
                 derived_placements_end: None,
             }),
             line_box_fragment::FragmentBuildFacts {
@@ -842,6 +843,7 @@ fn apply_block_ellipsis(
             text_type: line_box_fragment::GLYPH_TEXT_TYPE_COMMON,
             width: ellipsis_width,
             is_upright: false,
+            horizontal_scale: 1.0,
             derived_placements_end: None,
         }),
         line_box_fragment::FragmentBuildFacts {
@@ -1435,7 +1437,7 @@ pub(crate) fn compute(
             let inline_box_anchor = || {
                 let line_data = context.line_data();
                 let line_box = &line_data.line_boxes[line.line_index];
-                line_box.inline_box_baseline(node).map_or(
+                line_box.inline_box_baselines.get(&node).map_or(
                     (line_box.block_start + line_box.baseline, CssPixels::default()),
                     |entry| (entry.baseline, entry.accumulated_vertical_shift),
                 )
@@ -2312,7 +2314,8 @@ impl<'context> InlineFormattingContext<'context> {
             width: self.inline_size_of_block_container_holding_lines(),
             height: self.block_container.cells.content_block_size,
         };
-        self.parent.intrusion_by_floats_into_rect(rect, block_start, block_end)
+        self.parent
+            .line_intrusion_by_floats_into_rect(rect, block_start, block_end)
     }
 
     /// How far floats reach into the start side of a line between these block offsets. A line laid out in an
@@ -2351,6 +2354,27 @@ impl<'context> InlineFormattingContext<'context> {
             .space_left_in(width)
     }
 
+    /// How far the margin boxes of the floats, which floats are placed beside, reach into a line between these block
+    /// offsets, rather than the float areas that line boxes wrap around.
+    pub(crate) fn intrusion_by_float_margin_boxes_into_containing_block(
+        &self,
+        block_start: CssPixels,
+        block_end: CssPixels,
+    ) -> SpaceUsedByFloats {
+        let content_box_position_in_bfc_root = self.content_box_position_in_bfc_root();
+        let rect = FfiCssPixelRect {
+            x: content_box_position_in_bfc_root.x,
+            y: content_box_position_in_bfc_root.y,
+            width: self.inline_size_of_block_container_holding_lines(),
+            height: self.block_container.cells.content_block_size,
+        };
+        self.parent.intrusion_by_floats_into_rect(rect, block_start, block_end)
+    }
+
+    pub(crate) fn has_shaped_floats(&self) -> bool {
+        self.parent.has_shaped_floats()
+    }
+
     pub(crate) fn any_floats_intrude_in_block_range(&self, block_start: CssPixels, block_end: CssPixels) -> bool {
         self.intrusion_by_floats_into_containing_block(block_start, block_end)
             .intrudes()
@@ -2360,7 +2384,7 @@ impl<'context> InlineFormattingContext<'context> {
         let containing_block_offset_in_root = self.content_box_position_in_bfc_root().y;
         let next = self
             .parent
-            .next_float_band_block_start_after(containing_block_offset_in_root + block_offset);
+            .next_line_block_start_after(containing_block_offset_in_root + block_offset);
         next.map(|next| next - containing_block_offset_in_root)
     }
 
@@ -2575,6 +2599,12 @@ impl<'context> InlineFormattingContext<'context> {
     fn text_overflow_applies(&self) -> bool {
         let facts = self.facts(self.containing_block);
         if facts.is_anonymous() {
+            // NB: The text of a composition is compressed to fit rather than cut off.
+            if self.pass.arena().text_wrapper_kind(self.containing_block)
+                == Some(super::tree_plan::TextWrapperKind::TextCombine)
+            {
+                return false;
+            }
             return facts.inherits_text_overflow_ellipsis();
         }
         node_facts::node_applies_text_overflow_ellipsis(facts.computed_values_view_if_styled())
@@ -2623,7 +2653,7 @@ impl<'context> InlineFormattingContext<'context> {
                     .map(|fragment| line_box_fragment::LineBoxFragmentData::with_record(fragment.clone(), None))
                     .collect(),
                 static_position_markers: Vec::new(),
-                inline_box_baselines: Vec::new(),
+                inline_box_baselines: HashMap::default(),
                 inline_box_struts: Vec::new(),
                 text_overflow_elision: None,
                 block_level_box: None,
@@ -2649,7 +2679,7 @@ impl<'context> InlineFormattingContext<'context> {
                     || fragment.inline_offset != expected_inline_offset
                     || fragment.inline_length != item.inline_size
                     || fragment.block_length != atomic_inline.content_block_size
-                    || fragment.content_baselines.as_deref() != Some(&item.content_baselines())
+                    || fragment.content_baselines() != item.content_baselines()
                     || fragment.border_box_block_start != atomic_inline.border_box_top(false)
                 {
                     matched = false;
@@ -2716,6 +2746,7 @@ impl<'context> InlineFormattingContext<'context> {
             || !prepared.tab_stops.is_empty()
             || !prepared.soft_wraps.is_empty()
             || prepared.has_soft_hyphen
+            || !prepared.autospace_gaps.is_empty()
         {
             return None;
         }
@@ -2972,6 +3003,9 @@ impl<'context> InlineFormattingContext<'context> {
                 .remaining_inline_size_for_soft_wrap()
                 .expect("splitting text requires a definite line width");
             let line_is_empty = line_builder.current_line_is_empty();
+            if line_is_empty {
+                item.take_autospace_gap_at_line_start(prepared);
+            }
             self.set_current_line_start_offset(item_index, offset);
             if line_is_empty && line_builder.current_line_has_no_space_left_by_floats() {
                 line_builder.break_line(line_builder::ForcedBreak::No, None, None);
@@ -3004,7 +3038,10 @@ impl<'context> InlineFormattingContext<'context> {
                     let physical_remaining = line_builder
                         .remaining_inline_size_for_overflow_break()
                         .expect("splitting text requires a definite line width");
-                    if prefix.border_box_inline_size() + hyphen + grapheme_continuation > physical_remaining {
+                    // NB: The space text-autospace inserts before the prefix takes room on the line too.
+                    if prefix.autospace_gap(prepared) + prefix.border_box_inline_size() + hyphen + grapheme_continuation
+                        > physical_remaining
+                    {
                         let split = self.split_for_overflow_break_before_hyphen(
                             &mut prefix,
                             prepared,
@@ -3081,6 +3118,10 @@ impl<'context> InlineFormattingContext<'context> {
             if line_limit.as_deref_mut().is_some_and(|limit| limit.is_reached(self)) {
                 return true;
             }
+            // NB: A line takes no space from text-autospace at its start, including a line this loop just broke to.
+            if line_builder.current_line_is_empty() {
+                item.take_autospace_gap_at_line_start(prepared);
+            }
             // No break can start before or within this item. The first piece of its grapheme already measured it.
             if item.is_only_grapheme_continuation(prepared) {
                 return false;
@@ -3088,19 +3129,25 @@ impl<'context> InlineFormattingContext<'context> {
             let Some(remaining_inline_size) = line_builder.remaining_inline_size_for_overflow_break() else {
                 return false;
             };
+            // NB: The space text-autospace inserts before the item takes room on the line too.
+            let autospace_gap = item.autospace_gap(prepared);
             // NB: An item that ends in a soft hyphen ends the line in a hyphen if the run after it doesn't fit there too.
             let hyphen = match inline_level_iterator::hyphen_inline_size_after(self, prepared, item) {
                 hyphen
                     if hyphen > CssPixels::default()
-                        && item.border_box_inline_size() + iterator.next_line_content_inline_size(self)
+                        && autospace_gap
+                            + item.border_box_inline_size()
+                            + iterator.next_line_content_inline_size(self)
                             > remaining_inline_size =>
                 {
                     hyphen
                 }
                 _ => CssPixels::default(),
             };
-            let needed_inline_size =
-                item.border_box_inline_size() + hyphen + iterator.grapheme_continuation_inline_size(self, item);
+            let needed_inline_size = autospace_gap
+                + item.border_box_inline_size()
+                + hyphen
+                + iterator.grapheme_continuation_inline_size(self, item);
             if needed_inline_size <= remaining_inline_size {
                 return false;
             }
@@ -3135,7 +3182,7 @@ impl<'context> InlineFormattingContext<'context> {
                         )
                     });
                     let first_grapheme_inline_size = first_grapheme_inline_size
-                        .map_or(needed_inline_size - hyphen, |size| {
+                        .map_or(needed_inline_size - autospace_gap - hyphen, |size| {
                             item.border_start + item.padding_start + size
                         });
                     first_grapheme_inline_size > line_builder.unobstructed_inline_size_after_soft_break()
@@ -3221,7 +3268,10 @@ impl<'context> InlineFormattingContext<'context> {
         ));
         self.parent.lay_out_float_ahead_of_its_position(
             self.run,
-            block_formatting_context::ChildSizedHere::ahead_of_its_run(node, &cells_of_float_ahead_of_its_layout),
+            block_formatting_context::ChildSizedHere::ahead_of_its_run(
+                &self.parent.facts(node),
+                &cells_of_float_ahead_of_its_layout,
+            ),
             self.block_container,
             self.input.clone(),
             self.containing_block_position_in_bfc_root,
@@ -3954,6 +4004,10 @@ impl<'context> InlineFormattingContext<'context> {
                 }
                 inline_level_iterator::ItemType::Text => {
                     line_builder.prepare_to_append_inline_content();
+                    // NB: A line takes no space from text-autospace at its start, so it doesn't count toward fitting.
+                    if line_builder.current_line_is_empty() {
+                        item.take_autospace_gap_at_line_start(iterator.prepared_content());
+                    }
                     // https://drafts.csswg.org/css-text-3/#white-space-phase-2
                     // "each preserved tab is rendered as a horizontal shift that lines up the start edge of the next
                     // glyph with the next tab stop."
@@ -4727,10 +4781,20 @@ impl<'context> InlineFormattingContext<'context> {
     /// Lay out the markers on an otherwise empty first line, with the usual alignment,
     /// indentation and avoidance of floats. Return the first child after them.
     pub(super) fn place_leading_static_position_markers(self, mut child: Node) -> Node {
+        // The caller found a marker. Its siblings all have the same parent,
+        // so only their own styles decide how far the run extends.
         let mut boxes = smallvec::SmallVec::<[Node; 2]>::new();
-        while !child.is_invalid() && self.facts(child).is_leading_static_position_marker() {
+        loop {
             boxes.push(child);
             child = self.pass.next_sibling(child);
+            if child.is_invalid()
+                || !self
+                    .pass
+                    .computed_values_view_if_styled(child)
+                    .is_some_and(node_facts::style_is_inline_level_abspos)
+            {
+                break;
+            }
         }
         self.place_markers_on_empty_line(&boxes);
         child
@@ -4899,6 +4963,7 @@ impl<'context> InlineFormattingContext<'context> {
         };
         if !prepared.box_events.is_empty()
             || !prepared.tab_stops.is_empty()
+            || !prepared.autospace_gaps.is_empty()
             || prepared.bidi.is_some()
             || prepared.has_soft_hyphen
             || prepared.items.len().is_multiple_of(2)
@@ -4930,6 +4995,7 @@ impl<'context> InlineFormattingContext<'context> {
         {
             return false;
         }
+        let mut glyph_count = 0;
         for (index, item) in prepared.items.iter().enumerate() {
             if item.type_() != ItemType::Text
                 || item.node() != first.node()
@@ -4942,7 +5008,9 @@ impl<'context> InlineFormattingContext<'context> {
             {
                 return false;
             }
-            let width = CssPixels::nearest_value_for_f32(item.shape().width());
+            let shape = item.shape();
+            glyph_count += shape.glyphs().len();
+            let width = CssPixels::nearest_value_for_f32(shape.width());
             if width < CssPixels::default() || (wraps && width > remaining) {
                 return false;
             }
@@ -4952,7 +5020,7 @@ impl<'context> InlineFormattingContext<'context> {
                 }
             } else {
                 if item.has(PreparedItem::COLLAPSIBLE_WHITESPACE | PreparedItem::TRAILING_WHITESPACE_IS_WHOLE_ITEM)
-                    || item.shape().trailing_whitespace_length_in_code_units() != 0
+                    || shape.trailing_whitespace_length_in_code_units() != 0
                 {
                     return false;
                 }
@@ -4974,8 +5042,10 @@ impl<'context> InlineFormattingContext<'context> {
             remaining -= width;
         }
 
+        // The text fits on one line. Avoid allocating the initial four line boxes of a growing vector.
+        self.line_data_mut().line_boxes.reserve_exact(1);
         let mut builder = line_builder::LineBuilder::new(self);
-        builder.append_prepared_line(prepared, style);
+        builder.append_prepared_line(prepared, style, glyph_count);
         self.apply_text_overflow(0);
         builder.update_last_line(false);
         builder.remove_last_line_if_empty();
@@ -5032,12 +5102,6 @@ impl<'context> InlineFormattingContext<'context> {
             self.finish_inline_boxes();
         }
         self.leave_atomic_inlines_without_a_line_unplaced();
-        let last_line = self
-            .line_data
-            .get_mut()
-            .line_boxes
-            .last()
-            .map(line_box::LineBoxData::retained_metrics);
         let containing_style = self.style(self.containing_block);
         let lines_are_flipped = containing_style.writing_mode() == writing_mode::VERTICAL_LR;
         let baselines = formatting_context::derive_baselines_from_lines(
@@ -5062,7 +5126,6 @@ impl<'context> InlineFormattingContext<'context> {
             lines: Some(std::mem::take(self.line_data.get_mut())),
             fragmentainer_stop_token: self.fragmentainer_stop_token.take(),
             lines_are_unbreakable: self.lines_are_unbreakable.get(),
-            last_line,
             has_child_whose_margins_do_not_collapse_through: has_line_with_text
                 || !self.children_let_margins_collapse_through(self.containing_block),
             ..Default::default()
@@ -5246,25 +5309,31 @@ impl<'context> InlineFormattingContext<'context> {
             if is_empty {
                 continue;
             }
-            let exceeds = fragmentation
-                .block_size
-                .is_some_and(|block_size| block_end > block_size);
-            if exceeds && index > 0 {
-                self.parent
-                    .note_line_for_fragmentation(block_end - block_start, block_end, false);
-                stop = index;
-                break;
-            }
-            if exceeds {
-                if is_first_fragment && fragmentation.fragmentainer_had_content {
-                    self.parent.request_early_break_before(self.containing_block);
+            if let Some(block_size) = fragmentation.block_size
+                && block_end > block_size
+            {
+                let line_size = block_end - block_start;
+                let fits_alone = self.parent.can_break_before_first_child(line_size);
+                let moving_container = index == 0
+                    && is_first_fragment
+                    && fragmentation.fragmentainer_had_content
+                    && self.parent.request_break_before_container(
+                        &self.block_container,
+                        root_block_offset,
+                        fits_alone.then_some(block_end - block_size),
+                    );
+                let can_move_first_line = is_first_fragment && !moving_container && fits_alone;
+                if index > 0 || can_move_first_line {
+                    self.parent.note_line_for_fragmentation(line_size, block_end, false);
+                    stop = index;
+                    break;
                 }
                 self.parent.note_overflowing_content();
             }
             self.parent
                 .note_line_for_fragmentation(block_end - block_start, block_end, true);
         }
-        if stop < line_count {
+        if stop > 0 && stop < line_count {
             let content_lines: Vec<_> = self
                 .line_data()
                 .line_boxes
@@ -5774,26 +5843,28 @@ impl<const MIN_CONTENT: bool> ContentSizingLines<MIN_CONTENT> {
             return;
         }
 
-        // Text can only have edges from an inline box. This includes any
-        // pending start edges carried over from collapsed whitespace.
-        let (margin_start, border_start, padding_start, border_box_inline_size) =
-            if prepared.box_events.is_empty() && item.type_ == inline_level_iterator::ItemType::Text {
-                let zero = CssPixels::default();
-                (zero, zero, zero, content_inline_size)
-            } else {
-                let margin_start = item.margin_start + std::mem::take(&mut self.pending_start_margin);
-                let border_start = item.border_start + std::mem::take(&mut self.pending_start_border);
-                let padding_start = item.padding_start + std::mem::take(&mut self.pending_start_padding);
-                let border_box_inline_size = line_box::inline_advance(
-                    margin_start,
-                    border_start + padding_start,
-                    content_inline_size,
-                    item.padding_end + item.border_end,
-                    item.margin_end,
-                );
+        // Text can only have edges from an inline box or the space that text-autospace inserts before it. This
+        // includes any pending start edges carried over from collapsed whitespace.
+        let (margin_start, border_start, padding_start, border_box_inline_size) = if prepared.box_events.is_empty()
+            && prepared.autospace_gaps.is_empty()
+            && item.type_ == inline_level_iterator::ItemType::Text
+        {
+            let zero = CssPixels::default();
+            (zero, zero, zero, content_inline_size)
+        } else {
+            let margin_start = item.margin_start + std::mem::take(&mut self.pending_start_margin);
+            let border_start = item.border_start + std::mem::take(&mut self.pending_start_border);
+            let padding_start = item.padding_start + std::mem::take(&mut self.pending_start_padding);
+            let border_box_inline_size = line_box::inline_advance(
+                margin_start,
+                border_start + padding_start,
+                content_inline_size,
+                item.padding_end + item.border_end,
+                item.margin_end,
+            );
 
-                (margin_start, border_start, padding_start, border_box_inline_size)
-            };
+            (margin_start, border_start, padding_start, border_box_inline_size)
+        };
         match item.type_ {
             inline_level_iterator::ItemType::ForcedBreak => {
                 self.lines
@@ -5823,6 +5894,12 @@ impl<const MIN_CONTENT: bool> ContentSizingLines<MIN_CONTENT> {
             }
             inline_level_iterator::ItemType::Text => {
                 let style = *text_style.expect("a text item has a style");
+                // NB: Lines take no space from text-autospace at their start.
+                let autospace_gap_at_line_start = |lines: &LinesWithoutLineBoxes<MIN_CONTENT>| match lines.has_fragments
+                {
+                    true => CssPixels::default(),
+                    false => item.autospace_gap(prepared),
+                };
                 // https://drafts.csswg.org/css-text-3/#hanging
                 // Glyphs that conditionally hang are not taken into account when computing min-content sizes
                 // and any sizes derived thereof, but they are taken into account for max-content sizes and any sizes
@@ -5846,7 +5923,7 @@ impl<const MIN_CONTENT: bool> ContentSizingLines<MIN_CONTENT> {
                         && ((style.text_wrap_mode() == text_wrap_mode::WRAP && item.is_whitespace(context, prepared))
                             || item.ends_in_ascii_space(context));
                     self.lines.append(
-                        border_box_inline_size,
+                        border_box_inline_size - autospace_gap_at_line_start(&self.lines),
                         joins_trailing_whitespace,
                         trailing_whitespace_inline_size,
                     );
@@ -5917,7 +5994,7 @@ impl<const MIN_CONTENT: bool> ContentSizingLines<MIN_CONTENT> {
                         let last_index = sizes.len() - 1;
                         for (index, size) in sizes.into_iter().enumerate() {
                             let leading = if index == 0 {
-                                margin_start + border_start + padding_start
+                                margin_start + border_start + padding_start - autospace_gap_at_line_start(&self.lines)
                             } else {
                                 CssPixels::default()
                             };
@@ -5945,7 +6022,7 @@ impl<const MIN_CONTENT: bool> ContentSizingLines<MIN_CONTENT> {
                     CssPixels::default()
                 };
                 self.lines.append(
-                    border_box_inline_size + hyphen,
+                    border_box_inline_size + hyphen - autospace_gap_at_line_start(&self.lines),
                     item.ends_in_ascii_space(context),
                     trailing_whitespace_inline_size,
                 );
@@ -6018,7 +6095,13 @@ impl<const MIN_CONTENT: bool> ContentSizingLines<MIN_CONTENT> {
         let last_cluster_index = cluster_inline_sizes.len() - 1;
         for (index, cluster_inline_size) in cluster_inline_sizes.into_iter().enumerate() {
             let leading = if index == 0 {
-                margin_start + border_and_padding_start
+                // NB: Lines take no space from text-autospace at their start.
+                let autospace_gap = if self.lines.has_fragments {
+                    CssPixels::default()
+                } else {
+                    item.autospace_gap(prepared)
+                };
+                margin_start - autospace_gap + border_and_padding_start
             } else {
                 CssPixels::default()
             };

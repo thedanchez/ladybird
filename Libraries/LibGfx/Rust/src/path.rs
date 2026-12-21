@@ -10,6 +10,7 @@ use std::sync::OnceLock;
 
 use foldhash::fast::RandomState;
 use hashbrown::HashMap;
+use liballocator::BoxedSlice;
 
 use crate::geometry::{FloatPoint, FloatRect, FloatSize};
 use crate::matrix::AffineTransform;
@@ -49,9 +50,9 @@ pub struct GlyphRun {
 const MAX_CACHED_GLYPH_OUTLINES: usize = 4096;
 
 struct CachedGlyphOutline {
-    verbs: Box<[PathVerb]>,
-    points: Box<[FloatPoint]>,
-    conic_weights: Box<[f32]>,
+    verbs: BoxedSlice<PathVerb>,
+    points: BoxedSlice<FloatPoint>,
+    conic_weights: BoxedSlice<f32>,
 }
 
 type GlyphOutlineCache = HashMap<(u64, u16), CachedGlyphOutline, RandomState>;
@@ -335,10 +336,53 @@ impl Path {
         ))
     }
 
+    /// Appends the path as a canvas stroke traces it, without zero-length segments or empty subpaths.
+    pub fn serialize_for_canvas_stroke_into(&self, bytes: &mut Vec<u8>) {
+        // OPTIMIZATION: Most strokes can use the existing contours. Like elements(), leave out the final move
+        //               that close() adds for subsequent path operations.
+        if !self.can_stroke_without_pruning() {
+            self.without_zero_length_segments().serialize_into(bytes);
+            return;
+        }
+
+        let verbs = self.geometry.verbs();
+        let points = self.geometry.points();
+        let trailing_move = usize::from(verbs.last() == Some(&PathVerb::Move));
+        encoding::encode_contours_into(
+            self.geometry.fill_rule(),
+            &verbs[..verbs.len() - trailing_move],
+            &points[..points.len() - trailing_move],
+            self.geometry.conic_weights(),
+            bytes,
+        );
+    }
+
+    fn can_stroke_without_pruning(&self) -> bool {
+        if !self.geometry.has_geometry() || self.geometry.verbs().len() < 2 {
+            return false;
+        }
+        let mut empty_subpath = false;
+        for element in self.geometry.elements() {
+            match element {
+                PathElement::Segment(segment) => {
+                    // A decoded conic with unit weight is rewritten as a quadratic by contour_conic_to().
+                    if segment.is_degenerate() || matches!(segment, Segment::Conic(_, 1.0)) {
+                        return false;
+                    }
+                    empty_subpath = false;
+                }
+                _ if empty_subpath => return false,
+                PathElement::MoveTo(_) => empty_subpath = true,
+                PathElement::Close(_) => {}
+            }
+        }
+        !empty_subpath
+    }
+
     // https://html.spec.whatwg.org/multipage/canvas.html#trace-a-path
     // 2. Prune all zero-length line segments from path.
     // 3. Remove from path any subpaths containing no lines (i.e. subpaths with just one point).
-    pub fn without_zero_length_segments(&self) -> Path {
+    fn without_zero_length_segments(&self) -> Path {
         let mut pruned = PathGeometry::new();
         pruned.set_fill_rule(self.geometry.fill_rule());
         let mut subpath_has_lines = false;
@@ -546,6 +590,95 @@ mod tests {
         ] {
             assert_approximately(actual, expected, 0.000_000_5);
         }
+    }
+
+    #[test]
+    fn path_storage_stays_data_across_reuse_and_decoding() {
+        use liballocator::{Element, Storage};
+
+        assert_eq!(PathVerb::STORAGE, Storage::Data);
+        assert_eq!(FloatPoint::STORAGE, Storage::Data);
+        let mut path = Path::new();
+        path.move_to(point(0.0, 0.0));
+        path.arc_to(point(20.0, 0.0), 10.0, false, true);
+        path.close();
+        assert!(!path.geometry.conic_weights().is_empty());
+        let original = path.clone();
+        let bytes = path.serialize_to_bytes();
+
+        path.clear();
+        path.move_to(point(1.0, 2.0));
+        path.line_to(point(3.0, 4.0));
+        assert_eq!(Path::from_serialized_bytes(&bytes), original);
+        assert_ne!(path, original);
+        assert!(path.geometry.conic_weights().is_empty());
+    }
+
+    #[test]
+    fn canvas_stroke_bytes_match_the_pruned_path() {
+        let check = |path: &Path| {
+            let mut bytes = vec![1, 2, 3, 4];
+            path.serialize_for_canvas_stroke_into(&mut bytes);
+            assert_eq!(bytes[..4], [1, 2, 3, 4]);
+            assert_eq!(bytes[4..], path.without_zero_length_segments().serialize_to_bytes());
+        };
+
+        let mut path = Path::new();
+        path.set_fill_rule(WindingRule::EvenOdd);
+        path.move_to(point(0.0, 0.0));
+        check(&path);
+        path.arc_to(point(20.0, 0.0), 10.0, false, true);
+        check(&path);
+        path.close();
+        check(&path);
+        path.move_to(point(1.0, 1.0));
+        path.line_to(point(3.0, 4.0));
+        check(&path);
+        path.move_to(point(f32::NAN, 1.0));
+        check(&path);
+        path.move_to(point(3.0, 4.0));
+        path.line_to(point(3.0, 4.0));
+        check(&path);
+
+        path.clear();
+        path.move_to(point(1.0, 1.0));
+        path.close();
+        path.line_to(point(3.0, 4.0));
+        check(&path);
+
+        let mut bytes = Vec::new();
+        encoding::encode_contours_into(
+            WindingRule::Nonzero,
+            &[PathVerb::Move, PathVerb::Conic],
+            &[point(0.0, 0.0), point(0.0, 2.0), point(2.0, 2.0)],
+            &[1.0],
+            &mut bytes,
+        );
+        check(&Path::from_serialized_bytes(&bytes));
+    }
+
+    #[test]
+    fn cached_glyph_owns_its_outline() {
+        let mut path = Path::new();
+        path.move_to(point(0.0, 0.0));
+        path.arc_to(point(20.0, 0.0), 10.0, false, true);
+        let original = path.clone();
+        let data = ffi::PathGeometryData::of(&path.geometry);
+        let glyphs = [crate::text_layout::DrawGlyph::new(1.0, 12, 1, true)];
+        let mut cache = GlyphOutlineCache::default();
+        let mut sink = GlyphOutlineCacheSink {
+            cache: &mut cache,
+            font_id: 7,
+            glyphs: &glyphs,
+        };
+        // SAFETY: The sink, glyph and path stay live until the callback returns.
+        unsafe { insert_cached_glyph_outline(std::ptr::from_mut(&mut sink).cast(), 0, &data) };
+        drop(path);
+
+        let outline = &cache[&(7, 12)];
+        assert_eq!(&*outline.verbs, original.geometry.verbs());
+        assert_eq!(&*outline.points, original.geometry.points());
+        assert_eq!(&*outline.conic_weights, original.geometry.conic_weights());
     }
 
     #[test]

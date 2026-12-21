@@ -70,6 +70,10 @@ else()
     )
 endif()
 
+if (LADYBIRD_PGO_GENERATE)
+    list(APPEND SOURCES ProcessProfileCounters.cpp)
+endif()
+
 include(CheckIncludeFile)
 
 check_include_file(sys/inotify.h HAVE_INOTIFY)
@@ -107,6 +111,7 @@ else ()
 endif()
 
 if (APPLE AND NOT IOS)
+    list(APPEND SOURCES Platform/MainDispatchQueueMacOS.mm)
     list(APPEND SOURCES Platform/TaskRoleMacOS.cpp)
     list(APPEND SOURCES Platform/ThreadQoSMacOS.cpp)
 endif()

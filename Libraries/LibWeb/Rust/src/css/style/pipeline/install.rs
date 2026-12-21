@@ -299,6 +299,12 @@ impl RetainedState {
         scratch.order(&self.projection, root, changed);
         let ordered = std::mem::take(&mut scratch.ordered);
         let mut moves = self.element_moves(live, &ordered).into_iter().peekable();
+        // Elements without a previous style usually need both a swap and
+        // effects. Leave room for them without counting on a swap for
+        // every restyle or walking the pseudo-elements ahead of time.
+        let first_styles = ordered.len() - moves.len();
+        installation.swaps.reserve(first_styles);
+        installation.effects.reserve(first_styles);
         let mut rows = Vec::with_capacity(ordered.len());
         let mut recent_effects = [(0, bridge::MainEffects::NONE); 32];
         for (index, &(node, parent)) in ordered.iter().enumerate() {
@@ -444,8 +450,6 @@ impl RetainedState {
                 style_node: node.raw(),
                 old_style_record: old,
                 new_style_record: new,
-                reaction: input_types::STYLE_REACTION_PUBLISHED_STYLE | input_types::STYLE_REACTION_RECOMPUTE_STYLE,
-                inherited_style_groups: 0,
                 pseudo_kind: u8::MAX,
                 explicitly_inherited_groups: record.rare().reads.parent_reset_groups,
                 record_damage,
@@ -598,8 +602,6 @@ impl RetainedState {
                         style_node: node.raw(),
                         old_style_record: old_pseudo,
                         new_style_record: new_pseudo,
-                        reaction: input_types::STYLE_REACTION_PUBLISHED_STYLE,
-                        inherited_style_groups: 0,
                         pseudo_kind: kind,
                         explicitly_inherited_groups: 0,
                         record_damage,

@@ -100,7 +100,7 @@ fn low32(value: u64) -> u32 {
 fn integer_arithmetic_and_logic() {
     type Emit = fn(&mut MacroAssembler, Gpr, Gpr, Gpr);
     type Reference = fn(u64, u64) -> u64;
-    let operations: [(&str, Emit, Reference); 16] = [
+    let operations: [(&str, Emit, Reference); 17] = [
         (
             "add32",
             |m, d, l, r| m.add32(d, l, r),
@@ -145,11 +145,22 @@ fn integer_arithmetic_and_logic() {
             |m, d, l, _| m.neg32(d, l),
             |a, _| u64::from(low32(a).wrapping_neg()),
         ),
+        (
+            "count_leading_zeros32",
+            |m, d, l, _| m.count_leading_zeros32(d, l),
+            |a, _| u64::from(low32(a).leading_zeros()),
+        ),
     ];
     for (name, emit, reference) in operations {
         check_binary(name, emit, reference);
     }
     check_binary("move32", |m, d, l, _| m.move32(d, l), |a, _| u64::from(low32(a)));
+    check_binary(
+        "byte_swap32",
+        |m, d, l, _| m.byte_swap32(d, l),
+        |a, _| u64::from(low32(a).swap_bytes()),
+    );
+    check_binary("byte_swap64", |m, d, l, _| m.byte_swap64(d, l), |a, _| a.swap_bytes());
     check_binary(
         "sign_extend32_to_64",
         |m, d, l, _| m.sign_extend32_to_64(d, l),
@@ -433,6 +444,36 @@ fn evaluate_comparison(condition: Condition, width: Width, lhs: u64, rhs: u64) -
         Condition::AboveOrEqual => lhs >= rhs,
         Condition::Negative => difference_is_negative,
         Condition::PositiveOrZero => !difference_is_negative,
+    }
+}
+
+#[test]
+fn branches_on_the_high_word() {
+    for condition in [Condition::Equal, Condition::NotEqual] {
+        for tag in [0u16, 0x7ff9, 0xfffa, 0xffff] {
+            for temp in [RAX, RDI] {
+                let code = assemble(|masm| {
+                    let taken = masm.new_label();
+                    masm.branch_high16(condition, RDI, tag, temp, taken);
+                    masm.move_imm32(RAX, 0);
+                    masm.ret();
+                    masm.bind(taken);
+                    masm.move_imm32(RAX, 1);
+                    masm.ret();
+                });
+                // SAFETY: The function implements `Binary`.
+                let branch: Binary = unsafe { code.function() };
+                for bits in [
+                    0,
+                    u64::MAX,
+                    u64::from(tag) << 48,
+                    (u64::from(tag) << 48) | 0xffff_ffff_ffff,
+                ] {
+                    let expected = evaluate_comparison(condition, Width::W64, bits >> 48, u64::from(tag));
+                    assert_eq!(branch(bits, 0), u64::from(expected));
+                }
+            }
+        }
     }
 }
 
@@ -944,7 +985,7 @@ fn double_arithmetic() {
     type DoubleBinary = extern "sysv64" fn(f64, f64) -> f64;
     type Emit = fn(&mut MacroAssembler, Fpr, Fpr, Fpr);
     type Reference = fn(f64, f64) -> f64;
-    let operations: [(&str, Emit, Reference); 12] = [
+    let operations: [(&str, Emit, Reference); 14] = [
         ("add", |m, d, l, r| m.add_double(d, l, r), |a, b| a + b),
         ("sub", |m, d, l, r| m.sub_double(d, l, r), |a, b| a - b),
         ("mul", |m, d, l, r| m.mul_double(d, l, r), |a, b| a * b),
@@ -952,6 +993,12 @@ fn double_arithmetic() {
         ("sqrt", |m, d, l, _| m.sqrt_double(d, l), |a, _| a.sqrt()),
         ("floor", |m, d, l, _| m.floor_double(d, l), |a, _| a.floor()),
         ("ceil", |m, d, l, _| m.ceil_double(d, l), |a, _| a.ceil()),
+        ("trunc", |m, d, l, _| m.trunc_double(d, l), |a, _| a.trunc()),
+        (
+            "round_to_float",
+            |m, d, l, _| m.round_double_to_float(d, l),
+            |a, _| f64::from(a as f32),
+        ),
         ("neg", |m, d, l, _| m.neg_double(d, l), |a, _| -a),
         ("abs", |m, d, l, _| m.abs_double(d, l), |a, _| a.abs()),
         (
@@ -1005,6 +1052,109 @@ fn double_arithmetic() {
     }
 }
 
+/// `value` rounded to the nearest half, ties to even, as a double: the
+/// integer significand shifted to the half's quantum with integer arithmetic.
+fn nearest_half(value: f64) -> f64 {
+    if value.is_nan() || value.is_infinite() || value == 0.0 {
+        return value;
+    }
+    let bits = value.to_bits();
+    let biased = ((bits >> 52) & 0x7ff) as i32;
+    let (significand, exponent) = if biased == 0 {
+        (bits & ((1 << 52) - 1), -1074)
+    } else {
+        ((bits & ((1 << 52) - 1)) | (1 << 52), biased - 1075)
+    };
+    // NB: The magnitude is significand * 2^exponent; halves are multiples of
+    //     2^(max(e, -14) - 10), for the exponent e of the leading bit.
+    let leading = exponent + 52 - (significand.leading_zeros() as i32 - 11);
+    let quantum = leading.max(-14) - 10;
+    let shift = quantum - exponent;
+    let multiple = if shift <= 0 {
+        significand << -shift
+    } else if shift > 60 {
+        0
+    } else {
+        let (whole, rest, half) = (
+            significand >> shift,
+            significand & ((1 << shift) - 1),
+            1u64 << (shift - 1),
+        );
+        if rest > half || (rest == half && whole & 1 == 1) {
+            whole + 1
+        } else {
+            whole
+        }
+    };
+    let magnitude = multiple as f64 * 2f64.powi(quantum);
+    let magnitude = if magnitude > 65504.0 { f64::INFINITY } else { magnitude };
+    magnitude.copysign(value)
+}
+
+#[test]
+fn round_double_to_half() {
+    type DoubleUnary = extern "sysv64" fn(f64) -> f64;
+    let smallest_subnormal = 2f64.powi(-24);
+    let mut inputs = vec![
+        0.0,
+        -0.0,
+        1.0,
+        -1.5,
+        0.1,
+        -0.3,
+        1.0 / 3.0,
+        65504.0,
+        65519.99,
+        65520.0,
+        -65520.0,
+        65536.0,
+        1e300,
+        f64::MAX,
+        f64::MIN_POSITIVE,
+        5e-324,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NAN,
+        smallest_subnormal,
+        smallest_subnormal / 2.0,
+        smallest_subnormal * 1.5,
+        smallest_subnormal * 2.5,
+        -smallest_subnormal * 0.5000001,
+        2f64.powi(-14),
+        2f64.powi(-14) * (1.0 - 2f64.powi(-11)),
+        2049.0,
+        2051.0,
+        1.0 + 2f64.powi(-11),
+        1.0 + 3.0 * 2f64.powi(-11),
+        // NB: Rounding through a float would round this up twice.
+        1.0 + 2f64.powi(-11) + 2f64.powi(-25),
+        1.0 + 2f64.powi(-11) - 2f64.powi(-40),
+    ];
+    let mut seed = 0x1234_5678_9abc_def0u64;
+    for _ in 0..10000 {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let exponent = (seed >> 58) as i32 - 32;
+        inputs.push(f64::from_bits((seed >> 12) | 0x3ff0_0000_0000_0000) * 2f64.powi(exponent) - 0.75);
+    }
+    for (dst, src) in [(XMM0, XMM0), (XMM1, XMM0), (XMM0, XMM2)] {
+        let code = assemble(|masm| {
+            masm.move_double(src, XMM0);
+            masm.round_double_to_half(dst, src);
+            masm.move_double(XMM0, dst);
+            masm.ret();
+        });
+        // SAFETY: The code implements `DoubleUnary`.
+        let function: DoubleUnary = unsafe { code.function() };
+        for &input in &inputs {
+            let (actual, expected) = (function(input), nearest_half(input));
+            assert!(
+                same_double(actual, expected),
+                "f16round({input:e}) = {actual:e}, expected {expected:e}"
+            );
+        }
+    }
+}
+
 #[test]
 fn double_conversions() {
     type ToDouble = extern "sysv64" fn(u64) -> f64;
@@ -1047,6 +1197,47 @@ fn double_conversions() {
         assert_eq!(to_bits(value), value.to_bits());
         if value.is_finite() && value.abs() < 9e18 {
             assert_eq!(truncate(value), value.trunc() as i64 as u64, "{value}");
+        }
+    }
+
+    let from_float_bits = assemble(|masm| {
+        masm.move_float_bits_to_double(XMM3, RDI);
+        masm.move_double(XMM0, XMM3);
+        masm.ret();
+    });
+    let to_float_bits = assemble(|masm| {
+        masm.move_double_as_float_bits(RAX, XMM0);
+        masm.ret();
+    });
+    // SAFETY: The code implements `ToDouble` and `FromDouble`.
+    let (from_float_bits, to_float_bits): (ToDouble, FromDouble) =
+        unsafe { (from_float_bits.function(), to_float_bits.function()) };
+    let float_bits = VALUES.iter().copied().chain([
+        0x8000_0000,
+        0x3f80_0000,
+        0x7f80_0000,
+        0xff80_0000,
+        0x7fc0_0001,
+        0x7f80_0001,
+        0x0000_0001,
+        0xdead_beef_3f80_0000,
+    ]);
+    for bits in float_bits {
+        let expected = f64::from(f32::from_bits(low32(bits)));
+        assert!(same_double(from_float_bits(bits), expected), "{bits:#x}");
+    }
+    for value in DOUBLES
+        .iter()
+        .copied()
+        .chain([1.0 + f64::EPSILON, 3.4028235677973366e38, 1e-46, -1e-40])
+    {
+        let bits = to_float_bits(value);
+        assert_eq!(bits >> 32, 0, "{value}");
+        let expected = value as f32;
+        if expected.is_nan() {
+            assert!(f32::from_bits(bits as u32).is_nan(), "{value}");
+        } else {
+            assert_eq!(bits, u64::from(expected.to_bits()), "{value}");
         }
     }
 

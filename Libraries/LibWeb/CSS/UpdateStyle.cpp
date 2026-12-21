@@ -123,7 +123,10 @@ static void apply_element_style_invalidation_after_style_change(Layout::BegunRea
         return;
     if (auto* arena = element.document().layout_node_arena_if_created(); arena && invalidation.needs_relayout() && !installed_by_render_state) {
         dbgln_if(UPDATE_LAYOUT_DEBUG, "NEED LAYOUT {}", DOM::to_string(DOM::SetNeedsLayoutReason::StyleChange));
-        Layout::RustFFI::render_state_relayout_element_after_style_change(arena->host(), element.style_node_id().value(), invalidation.needs_layout_tree_rebuild());
+        // A relayout marks the element's box. The document element and body can also
+        // change what propagates to the viewport even when they have no box.
+        if (element.may_have_layout_box() || element.is_document_element() || element.is_html_body_element())
+            Layout::RustFFI::render_state_relayout_element_after_style_change(arena->host(), element.style_node_id().value(), invalidation.needs_layout_tree_rebuild());
         Painting::request_document_repaint(element.document(), InvalidateDisplayList::No);
     }
     if (invalidation.needs_layout_tree_rebuild()) {
@@ -334,16 +337,14 @@ void StyleEngineFFI::web_css_install_styles(StyleReactionApplication* applicatio
                 }
                 // A pseudo-element's transitions may start in a later pass too, from its starting style where it held no
                 // style.
-                if (may_have_later_passes && pseudo_element.has_value()) {
-                    DOM::AbstractElement abstract_element { *element, pseudo_element };
-                    style_computer.record_transition_baseline_for_later_passes(abstract_element, abstract_element.installed_style());
-                }
+                if (may_have_later_passes && pseudo_element.has_value())
+                    style_computer.record_transition_baseline_for_later_passes(element->style_node_id(), pseudo_element, element->installed_style(pseudo_element));
                 element->swap_in_style_record(read, pseudo_element, swap.record);
             }
             // A later pass of this style update may start the element's transitions, against the style the element held
             // before the update rather than this record, or from its starting style where it held none.
             if (may_have_later_passes && element && held_before != element->installed_style())
-                style_computer.record_transition_baseline_for_later_passes({ *element }, held_before);
+                style_computer.record_transition_baseline_for_later_passes(element->style_node_id(), {}, held_before);
         }
     };
 
@@ -429,7 +430,7 @@ void StyleEngineFFI::web_css_install_styles(StyleReactionApplication* applicatio
             // NB: The record the element moves from can be one the engine kept for it while the host held none, or only
             //     one below display: none, as for an element displayed again below its ancestor.
             if (document.is_in_style_stabilization_epoch())
-                style_computer.record_transition_stabilization_baseline(abstract_element, held_before_swaps);
+                style_computer.record_transition_stabilization_baseline(element->style_node_id(), {}, held_before_swaps);
 
             // OPTIMIZATION: A transition step with no animations to sample can publish only one
             //               composition, so there is nothing to settle. Where the engine decided

@@ -6,6 +6,7 @@
 #include <LibHTTP/Header.h>
 #include <LibIPC/File.h>
 #include <LibIPC/TransportHandle.h>
+#include <LibScreenCapture/DisplayCaptureRequest.h>
 #include <LibURL/URL.h>
 #include <LibWebCommon/Bindings/MediaSession.h>
 #include <LibWebCommon/Bindings/Navigation.h>
@@ -50,7 +51,6 @@
 #include <LibWebCommon/Page/DragEvent.h>
 #include <LibWebCommon/Page/InputEvent.h>
 #include <LibWebCommon/Page/MediaContextMenu.h>
-#include <LibWebCommon/Page/NavigationTarget.h>
 #include <LibWebCommon/Page/PageId.h>
 #include <LibWebCommon/Page/PendingDialog.h>
 #include <LibWebCommon/Page/SpellingError.h>
@@ -114,7 +114,7 @@ endpoint WebContentServer routed by Web::PageId page_id
     media_server_connection_ready(Optional<IPC::TransportHandle> handle) =|
     connect_to_test_endpoint(IPC::TransportHandle handle) =|
     disconnect_from_image_decoder() =|
-    connect_to_compositor_process(IPC::TransportHandle handle, IPC::TransportHandle render_clock_handle) =|
+    connect_to_compositor_process(IPC::TransportHandle handle, IPC::TransportHandle render_clock_handle, u64 last_keyboard_dispatch_id) =|
     compositor_process_reconnected() =|
     set_site_compatibility_data(JsonValue data) =|
     set_permission_snapshot(Web::Permissions::PermissionSnapshot snapshot) =|
@@ -128,7 +128,6 @@ endpoint WebContentServer routed by Web::PageId page_id
     adopt_held_navigation(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id) =|
     navigate_to_a_fragment(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, URL::URL url, Web::HTML::HistoryHandlingBehavior history_handling, Web::HTML::UserNavigationInvolvement user_involvement, Utf16String navigation_id) =|
     navigate_to_a_javascript_url(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, URL::URL url, Web::HTML::HistoryHandlingBehavior history_handling, URL::Origin initiator_origin, Web::HTML::NavigationSourceSnapshot source_snapshot_params, Web::HTML::UserNavigationInvolvement user_involvement, Web::ContentSecurityPolicy::Directives::NavigationType csp_navigation_type, Utf16String navigation_id) =|
-    run_navigation_unload_check(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id, Web::HTML::UnloadPromptShown unload_prompt_shown) =|
     navigation_ended(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id) =|
     navigation_params_creation_started(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id) =|
     clear_pending_resource_timing_start_time_of_container(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id) =|
@@ -148,12 +147,12 @@ endpoint WebContentServer routed by Web::PageId page_id
     stop_hosting_navigable(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::ReplicatedNavigableState replicated_state) =|
     set_rendering_stats_displayed(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, bool displayed) =|
     set_hosted_root_viewport(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Web::DevicePixelSize size, Web::DevicePixelRect viewport_intersection, double device_pixel_ratio) =|
-    run_beforeunload_check(Web::PageId page_id, Web::HTML::CrossProcessId check_id, Vector<Web::HTML::CrossProcessId> navigable_ids, Optional<Web::HTML::SessionHistoryEntryDescriptor> target_entry, Optional<Web::HTML::UserNavigationInvolvement> user_involvement_for_navigate_event, Web::HTML::UnloadPromptShown unload_prompt_shown) =|
+    run_beforeunload_check(Web::PageId page_id, Web::HTML::CrossProcessId check_id, Vector<Web::HTML::CrossProcessId> document_ids, Optional<Utf16String> navigation_id, Optional<Web::HTML::SessionHistoryEntryDescriptor> target_entry, Optional<Web::HTML::UserNavigationInvolvement> user_involvement_for_navigate_event, Web::HTML::UnloadPromptShown unload_prompt_shown) =|
     discard_embedded_page(Web::PageId page_id) =|
     queue_navigation_api_state_clear_task(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id) =|
     continue_history_navigation_population(Web::PageId page_id, Web::HTML::CrossProcessId operation_id, Web::HTML::NavigationPopulation population) =|
     populate_history_entry_document(Web::PageId page_id, Web::HTML::CrossProcessId operation_id, Web::HTML::SessionHistoryEntryDescriptor target_entry, Optional<Web::Bindings::NavigationType> navigation_type, bool ongoing_navigation_is_traversal, Web::HTML::NavigationPopulation population) =|
-    run_changing_navigable_history_job(Web::PageId page_id, Web::HTML::CrossProcessId operation_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::SessionHistoryEntryDescriptor target_entry, Web::HTML::UserNavigationInvolvement user_involvement, Optional<Web::Bindings::NavigationType> navigation_type, Optional<Utf16String> finalized_navigation_id, bool ongoing_navigation_is_traversal, bool needs_population) =|
+    run_changing_navigable_history_job(Web::PageId page_id, Web::HTML::CrossProcessId operation_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::SessionHistoryEntryDescriptor target_entry, Web::HTML::UserNavigationInvolvement user_involvement, Optional<Web::Bindings::NavigationType> navigation_type, Optional<Utf16String> finalized_navigation_id, bool ongoing_navigation_is_traversal, Web::HTML::HistoryStepPopulation population) =|
     clear_ongoing_history_traversal(Web::PageId page_id, Web::HTML::CrossProcessId operation_id, Web::HTML::CrossProcessId navigable_id) =|
     apply_changing_navigable_continuation(Web::PageId page_id, Web::HTML::CrossProcessId operation_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::SessionHistoryEntryIdentity target_entry, u64 script_history_length, u64 script_history_index, Vector<Web::HTML::SessionHistoryEntryDescriptor> entries_for_navigation_api, Web::HTML::HistoryEntryUpdates updates, bool hold_parser_start) =|
     unload_displayed_document_and_apply_changing_navigable_continuation(Web::PageId page_id, Web::HTML::CrossProcessId operation_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::SessionHistoryEntryIdentity target_entry, u64 script_history_length, u64 script_history_index, Vector<Web::HTML::SessionHistoryEntryDescriptor> entries_for_navigation_api, Web::HTML::HistoryEntryUpdates updates, bool hold_parser_start) =|
@@ -178,13 +177,12 @@ endpoint WebContentServer routed by Web::PageId page_id
     end_middle_button_scroll_for_press(Web::PageId page_id, u64 input_event_id) =|
     take_pointer_lock(Web::PageId page_id) =|
 
-    key_event(Web::PageId page_id, Web::KeyEvent event) =|
-    mouse_event(Web::PageId page_id, Web::MouseEvent event) =|
+    key_event(Web::PageId page_id, Web::KeyEvent event, u64 dispatch_id, bool wait_for_keyboard_scroll) =|
+    dispatch_key_event_without_scrolling(Web::PageId page_id, u64 dispatch_id) =|
+    mouse_event(Web::PageId page_id, Optional<Web::HTML::CrossProcessId> navigable_id, Web::MouseEvent event, u64 after_keyboard_dispatch_id) =|
     update_hover_in_hosted_root(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Optional<Web::CSSPixelPoint> position, Web::CSSPixelPoint screen_position, u32 buttons, u32 modifiers) =|
-    mouse_event_in_hosted_root(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Web::MouseEvent event) =|
-    pinch_event_in_hosted_root(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Web::PinchEvent event) =|
-    drag_event(Web::PageId page_id, Web::DragEvent event) =|
-    pinch_event(Web::PageId page_id, Web::PinchEvent event) =|
+    drag_event(Web::PageId page_id, Web::DragEvent event, u64 after_keyboard_dispatch_id) =|
+    pinch_event(Web::PageId page_id, Optional<Web::HTML::CrossProcessId> navigable_id, Web::PinchEvent event, u64 after_keyboard_dispatch_id) =|
 
     set_gamepad_state_buffer(Web::Gamepad::GamepadStateBuffer gamepad_state_buffer) =|
     gamepad_connected(Web::Gamepad::GamepadDescription description) =|
@@ -247,6 +245,7 @@ endpoint WebContentServer routed by Web::PageId page_id
     set_has_devtools_client(Web::PageId page_id, bool has_devtools_client) =|
     save_session_history_entry_states(Web::PageId page_id) =|
     start_sending_console_output(Web::PageId page_id, bool messages, bool errors) =|
+    log_console_warning(Web::PageId page_id, Web::HTML::CrossProcessId document_id, String message) =|
     get_dom_node_inner_html(Web::PageId page_id, Web::UniqueNodeID node_id) =|
     get_dom_node_outer_html(Web::PageId page_id, Web::UniqueNodeID node_id) =|
     set_dom_node_outer_html(Web::PageId page_id, Web::UniqueNodeID node_id, String html) =|
@@ -306,6 +305,8 @@ endpoint WebContentServer routed by Web::PageId page_id
     set_geolocation_emulated_position(Web::PageId page_id, WebView::GeolocationPositionData position, Optional<u16> error_code) =|
     geolocation_position_response(Web::PageId page_id, u64 request_id, WebView::GeolocationPositionData position, Optional<u16> error_code) =|
     permission_request_completed(Web::PageId page_id, u64 request_id, Web::Permissions::EffectiveState state) =|
+    display_capture_granted(Web::PageId page_id, u64 request_id, ScreenCapture::DisplayCaptureGrant grant) =|
+    display_capture_denied(Web::PageId page_id, u64 request_id, ScreenCapture::DisplayCaptureDenial denial) =|
     did_answer_extension_popup_request_for_testing(Web::PageId page_id, u64 request_id, String answer) =|
     notification_shown(Web::PageId page_id, u64 notification_id) =|
     notification_show_failed(Web::PageId page_id, u64 notification_id) =|
@@ -411,9 +412,8 @@ endpoint WebContentServer routed by Web::PageId page_id
     did_worker_agent_die(Web::HTML::WorkerAgentOwnerToken owner_token) =|
 
     request_close(Web::PageId page_id) =|
-    request_close_preflight(Web::PageId page_id, u64 request_id) =|
     request_close_without_prompting(Web::PageId page_id) =|
-    unload_check_result(Web::PageId page_id, Web::HTML::CrossProcessId check_id, Web::HTML::CheckIfUnloadingIsCanceledResult result) =|
+    traversable_close_canceled(Web::PageId page_id) =|
     force_close(Web::PageId page_id) =|
 
     exit_fullscreen(Web::PageId page_id) =|

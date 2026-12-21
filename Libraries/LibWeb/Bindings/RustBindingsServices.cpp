@@ -25,6 +25,7 @@
 #include <LibWeb/HTML/WorkerGlobalScope.h>
 #include <LibWeb/HighResolutionTime/TimeOrigin.h>
 #include <LibWeb/Loader/ResourceLoader.h>
+#include <LibWeb/MediaCapture/MediaDevices.h>
 #include <LibWeb/NavigationTiming/PerformanceNavigationTiming.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/Platform/EventLoopPlugin.h>
@@ -77,6 +78,8 @@ void web_bindings_for_each_active_window(void* ctx, void (*on_window)(void*, HTM
 DOM::Document* web_bindings_window_associated_document(HTML::Window*);
 u64 web_bindings_window_page_id(HTML::Window*);
 bool web_bindings_window_pdf_viewer_supported(HTML::Window*);
+bool web_bindings_window_is_webdriver_active(HTML::Window*);
+MediaCapture::MediaDevices* web_bindings_window_media_devices(HTML::Window*);
 bool web_bindings_window_has_sticky_activation(HTML::Window*);
 bool web_bindings_window_has_transient_activation(HTML::Window*);
 void web_bindings_window_consume_user_activation(HTML::Window*);
@@ -119,6 +122,7 @@ struct FfiFileSystemRequest {
 void web_bindings_file_system_request(HTML::EnvironmentSettingsObject*, FfiFileSystemRequest const*, FfiFileSystemResponse*, void* ctx, void (*on_child_name)(void*, u8 const*, size_t));
 bool web_bindings_wrappable_is_service_worker_global_scope(Wrappable*);
 HTML::LocalNavigable* web_bindings_document_navigable(DOM::Document*);
+HTML::DOMStringList* web_bindings_document_ancestor_origins_list(DOM::Document*);
 HTML::Window* web_bindings_document_window(DOM::Document*);
 bool web_bindings_document_is_fully_active(DOM::Document*);
 bool web_bindings_document_is_allowed_to_use_feature(DOM::Document*, u8 feature);
@@ -234,6 +238,16 @@ bool web_bindings_window_pdf_viewer_supported(HTML::Window* window)
     return window->page().pdf_viewer_supported();
 }
 
+bool web_bindings_window_is_webdriver_active(HTML::Window* window)
+{
+    return window->page().is_webdriver_active();
+}
+
+MediaCapture::MediaDevices* web_bindings_window_media_devices(HTML::Window* window)
+{
+    return window->media_devices().ptr();
+}
+
 bool web_bindings_window_has_sticky_activation(HTML::Window* window)
 {
     return window->has_sticky_activation();
@@ -322,6 +336,11 @@ HTML::LocalNavigable* web_bindings_document_navigable(DOM::Document* document)
     return document->navigable().ptr();
 }
 
+HTML::DOMStringList* web_bindings_document_ancestor_origins_list(DOM::Document* document)
+{
+    return document->ancestor_origins_list().ptr();
+}
+
 HTML::Window* web_bindings_document_window(DOM::Document* document)
 {
     return document->window().ptr();
@@ -332,10 +351,11 @@ bool web_bindings_document_is_fully_active(DOM::Document* document)
     return document->is_fully_active();
 }
 
-static_assert(to_underlying(DOM::PolicyControlledFeature::EncryptedMedia) == 3);
-static_assert(to_underlying(DOM::PolicyControlledFeature::Geolocation) == 7);
-static_assert(to_underlying(DOM::PolicyControlledFeature::PublickeyCredentialsCreate) == 10);
-static_assert(to_underlying(DOM::PolicyControlledFeature::PublickeyCredentialsGet) == 11);
+static_assert(to_underlying(DOM::PolicyControlledFeature::EncryptedMedia) == 4);
+static_assert(to_underlying(DOM::PolicyControlledFeature::Gamepad) == 7);
+static_assert(to_underlying(DOM::PolicyControlledFeature::Geolocation) == 8);
+static_assert(to_underlying(DOM::PolicyControlledFeature::PublickeyCredentialsCreate) == 11);
+static_assert(to_underlying(DOM::PolicyControlledFeature::PublickeyCredentialsGet) == 12);
 
 bool web_bindings_document_is_allowed_to_use_feature(DOM::Document* document, u8 feature)
 {
@@ -693,29 +713,6 @@ bool web_bindings_is_settings_object_of_inactive_window(HTML::EnvironmentSetting
     // Only a Window's settings object has a responsible document: the Window's associated Document.
     auto document = settings_object->responsible_document();
     return document && !document->is_fully_active();
-}
-}
-
-// NB: The Rust bindings read and destroy the sequences of objects that the C++ steps of a [RustBindings] member return,
-//     in Libraries/LibWeb/Bindings/Rust/src/bindings/cpp_steps.rs.
-extern "C" {
-
-size_t web_bindings_cpp_steps_object_sequence_length(CppStepsObjectSequence const*);
-size_t web_bindings_cpp_steps_object_sequence_length(CppStepsObjectSequence const* sequence)
-{
-    return sequence->words.size();
-}
-
-u64 web_bindings_cpp_steps_object_sequence_word(CppStepsObjectSequence const*, size_t index);
-u64 web_bindings_cpp_steps_object_sequence_word(CppStepsObjectSequence const* sequence, size_t index)
-{
-    return sequence->words[index];
-}
-
-void web_bindings_destroy_cpp_steps_object_sequence(CppStepsObjectSequence*);
-void web_bindings_destroy_cpp_steps_object_sequence(CppStepsObjectSequence* sequence)
-{
-    delete sequence;
 }
 }
 

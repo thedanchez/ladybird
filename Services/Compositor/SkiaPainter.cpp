@@ -783,19 +783,22 @@ struct UncachedGlyphRun {
 
 }
 
-static Optional<UncachedGlyphRun> uncached_glyph_run(Gfx::Font const& font, RustFFI::GlyphRunDraw const& draw)
+static Optional<UncachedGlyphRun> uncached_glyph_run(Gfx::Font const& font, RustFFI::GlyphRunDraw const& draw, bool is_canvas_text)
 {
     if (font.is_invisible())
         return {};
-    auto sk_font = skia_font(font, draw.scale);
+    auto sk_font = skia_font(font, draw.scale, !is_canvas_text && draw.lcd_antialiased);
     if (!sk_font.has_value())
         return {};
+    if (!is_canvas_text)
+        apply_font_smoothing(*sk_font, static_cast<FontSmoothing>(draw.font_smoothing));
     // NB: Preserve canvas text's fractional baseline and unhinted outline geometry.
     sk_font->setHinting(SkFontHinting::kNone);
     sk_font->setForceAutoHinting(false);
     sk_font->setBaselineSnap(false);
     // NB: The scale goes on the font rather than the canvas, as it must not scale the paint of the text.
     sk_font->setScaleX(sk_font->getScaleX() * draw.horizontal_scale);
+    sk_font->setSkewX(sk_font->getSkewX() * draw.horizontal_scale);
 
     UncachedGlyphRun run { .font = sk_font.release_value(), .glyph_ids = {}, .positions = {} };
     run.glyph_ids.ensure_capacity(draw.glyphs.size());
@@ -840,8 +843,10 @@ void SkiaPainter::draw_glyph_run(RustFFI::GlyphRunDraw const& draw, RustFFI::Ffi
     }
     auto& canvas = canvas_for_drawing();
     auto baseline_start = to_skia_point(draw.baseline_start);
-    if (m_options.draws_text_unhinted_and_uncached) {
-        auto run = uncached_glyph_run(*font, draw);
+    // NB: Cached text blobs are not horizontally scaled, which only canvas text and the rare compressed run of
+    //     text-combine-upright are.
+    if (m_options.draws_text_unhinted_and_uncached || draw.horizontal_scale != 1.0f) {
+        auto run = uncached_glyph_run(*font, draw, m_options.draws_text_unhinted_and_uncached);
         if (!run.has_value())
             return;
         blur_glyphs(canvas, *paint, glyph_paint, [&] { return run->bounds().makeOffset(baseline_start); });
@@ -851,17 +856,50 @@ void SkiaPainter::draw_glyph_run(RustFFI::GlyphRunDraw const& draw, RustFFI::Ffi
         canvas.drawGlyphs({ run->glyph_ids.data(), run->glyph_ids.size() }, { run->positions.data(), run->positions.size() }, baseline_start, run->font, *paint);
         return;
     }
-    auto blob = raster_cache().text_blob(*font, draw.font_id, draw.scale, draw.glyphs, draw.font_smoothing, draw.lcd_antialiased);
-    if (!blob)
+    // SkCanvas::drawTextBlob() skips the entire blob if it has more than 2^21 glyphs.
+    constexpr size_t max_glyphs_per_blob = 1 << 21;
+    bool needs_combined_bounds = draw.glyphs.size() > max_glyphs_per_blob && (glyph_paint.blur_sigma > 0 || paint->getImageFilter());
+    Vector<sk_sp<SkTextBlob>> blobs;
+    auto bounds = SkRect::MakeEmpty();
+    auto remaining = draw.glyphs;
+    while (!remaining.is_empty()) {
+        auto glyphs = remaining.trim(max_glyphs_per_blob);
+        remaining = remaining.slice(glyphs.size());
+        auto blob = raster_cache().text_blob(*font, draw.font_id, draw.scale, glyphs, draw.font_smoothing, draw.lcd_antialiased);
+        if (!blob)
+            continue;
+        if (needs_combined_bounds) {
+            bounds.join(blob->bounds());
+            blobs.append(move(blob));
+            continue;
+        }
+        blur_glyphs(canvas, *paint, glyph_paint, [&] { return blob->bounds().makeOffset(baseline_start); });
+        canvas.drawTextBlob(blob.get(), baseline_start.x(), baseline_start.y(), *paint);
+    }
+    if (blobs.is_empty())
         return;
-    blur_glyphs(canvas, *paint, glyph_paint, [&] { return blob->bounds().makeOffset(baseline_start); });
-    canvas.drawTextBlob(blob.get(), baseline_start.x(), baseline_start.y(), *paint);
+
+    bounds.offset(baseline_start);
+    blur_glyphs(canvas, *paint, glyph_paint, [&] { return bounds; });
+
+    // Blurring each blob separately would composite overlapping shadows at the breaks between blobs.
+    SkAutoCanvasRestore restore(&canvas, false);
+    if (paint->getImageFilter()) {
+        SkPaint layer;
+        layer.setImageFilter(paint->refImageFilter());
+        layer.setBlender(paint->refBlender());
+        canvas.saveLayer(&bounds, &layer);
+        paint->setImageFilter(nullptr);
+        paint->setBlender(nullptr);
+    }
+    for (auto const& blob : blobs)
+        canvas.drawTextBlob(blob.get(), baseline_start.x(), baseline_start.y(), *paint);
 }
 
 void SkiaPainter::bounds_of_glyph_run(RustFFI::GlyphRunDraw const& draw, Gfx::FloatRect& bounds)
 {
     auto const* font = m_resources.font(draw.font_id);
-    auto run = font ? uncached_glyph_run(*font, draw) : Optional<UncachedGlyphRun> {};
+    auto run = font ? uncached_glyph_run(*font, draw, m_options.draws_text_unhinted_and_uncached) : Optional<UncachedGlyphRun> {};
     if (!run.has_value())
         return;
     auto skia_bounds = run->bounds().makeOffset(to_skia_point(draw.baseline_start));

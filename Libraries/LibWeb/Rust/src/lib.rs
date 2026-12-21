@@ -36,6 +36,7 @@ mod url_test_stubs;
 pub(crate) use libcompositing_rust::fast_hash;
 
 pub(crate) mod animations;
+pub mod crypto;
 pub(crate) mod css;
 pub mod dom;
 pub mod editing;
@@ -59,7 +60,7 @@ pub use animations::animation::AnimationRecordRef;
 pub use animations::bindings_api as web_animations;
 pub use css::declaration_block::DeclarationBlock as NativeDeclarationBlock;
 pub use css::font_feature_values::FontFeatureValuesRuleKind;
-pub use css::media_list::{MediaList as NativeMediaList, MediaListDeleteResult};
+pub use css::media_list::{MediaList as NativeMediaList, MediaListDeleteResult, MediaQueries as NativeMediaQueries};
 pub use css::parser::syntax_parser::is_accepted_position_try_property;
 pub use css::parser::value_parser::{
     IntersectionObserverMargin, parse_an_intersection_observer_margin, serialize_intersection_observer_margins,
@@ -127,6 +128,7 @@ pub use css::typed_om;
 pub use html::media::media_element_playback_manager;
 pub use painting::svg_filter::build_canvas_filter;
 pub use svg::animation as svg_animation;
+pub use svg::svg_length_value;
 pub use svg::svg_svg_element::{
     current_translate_is_writable as svg_current_translate_is_writable,
     set_current_translate as svg_set_current_translate,

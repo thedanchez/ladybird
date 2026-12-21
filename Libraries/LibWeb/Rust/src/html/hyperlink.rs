@@ -52,7 +52,6 @@ use crate::html::microsyntaxes::code_units;
 use crate::html::microsyntaxes::parse_list_of_floating_point_numbers;
 use crate::html::presentational_hints::attribute;
 use crate::html::presentational_hints::attribute_in_no_namespace;
-use crate::html::presentational_hints::equals_ignoring_case;
 use crate::layout::node_data::NodeSlotId;
 use crate::layout::row_reads::RowIdentities;
 use crate::painting::image_map_areas::{AreaCoverage, AreaShape, PublishedImageMapArea};
@@ -227,12 +226,12 @@ pub(super) fn url_input(units: Utf16StringUnits<'_>) -> UrlInput<'_> {
 }
 
 /// `string`, a serialization of a URL or a part of one, which is ASCII, as a string of the DOM.
-pub(super) fn dom_string(string: &str) -> ak::Utf16String {
+fn dom_string(string: &str) -> ak::Utf16String {
     ak::Utf16String::from_ascii(string.as_bytes())
 }
 
 /// `prefix` followed by `string`, a part of the serialization of a URL, which is ASCII.
-pub(super) fn dom_string_with_prefix(prefix: u8, string: &str) -> ak::Utf16String {
+fn dom_string_with_prefix(prefix: u8, string: &str) -> ak::Utf16String {
     ak::Utf16String::from_ascii_with(string.len() + 1, |units| {
         units[0] = prefix;
         units[1..].copy_from_slice(string.as_bytes());
@@ -456,7 +455,7 @@ pub(crate) fn protocol(main_thread: &mut MainThread<'_>, element: NodeRef) -> ak
 }
 
 /// `scheme` followed by ":".
-pub(super) fn scheme_followed_by_colon(scheme: &str) -> ak::Utf16String {
+fn scheme_followed_by_colon(scheme: &str) -> ak::Utf16String {
     ak::Utf16String::from_ascii_with(scheme.len() + 1, |units| {
         units[..scheme.len()].copy_from_slice(scheme.as_bytes());
         units[scheme.len()] = b':';
@@ -465,7 +464,7 @@ pub(super) fn scheme_followed_by_colon(scheme: &str) -> ak::Utf16String {
 
 /// Basic URL parses `value`, followed by ":", with `url` as url and scheme start state as state override, and returns
 /// whether that did not result in failure.
-pub(super) fn basic_parse_scheme(url: &mut Url, value: Utf16StringUnits<'_>) -> bool {
+fn basic_parse_scheme(url: &mut Url, value: Utf16StringUnits<'_>) -> bool {
     let mut input: SmallVec<[u16; 32]> = SmallVec::new();
     match value {
         Utf16StringUnits::Ascii(units) | Utf16StringUnits::Latin1(units) => {
@@ -703,7 +702,7 @@ pub(crate) fn search(main_thread: &mut MainThread<'_>, element: NodeRef) -> ak::
 }
 
 /// The given value with a single leading `prefix` removed, if any.
-pub(super) fn without_leading(units: Utf16StringUnits<'_>, prefix: u8) -> Utf16StringUnits<'_> {
+fn without_leading(units: Utf16StringUnits<'_>, prefix: u8) -> Utf16StringUnits<'_> {
     match units {
         Utf16StringUnits::Ascii(units) if units.first() == Some(&prefix) => Utf16StringUnits::Ascii(&units[1..]),
         Utf16StringUnits::Latin1(units) if units.first() == Some(&prefix) => Utf16StringUnits::Latin1(&units[1..]),
@@ -990,13 +989,13 @@ fn shape_state(area: Element<'_>) -> AreaShape {
     // rect, rectangle: Rectangle state
     if let Some(shape) = attribute(area, ak::fly_string_raw!("shape")) {
         let shape = shape.units();
-        if equals_ignoring_case(shape, "circle") || equals_ignoring_case(shape, "circ") {
+        if shape.eq_ignore_ascii_case("circle") || shape.eq_ignore_ascii_case("circ") {
             return AreaShape::Circle;
         }
-        if equals_ignoring_case(shape, "default") {
+        if shape.eq_ignore_ascii_case("default") {
             return AreaShape::Default;
         }
-        if equals_ignoring_case(shape, "poly") || equals_ignoring_case(shape, "polygon") {
+        if shape.eq_ignore_ascii_case("poly") || shape.eq_ignore_ascii_case("polygon") {
             return AreaShape::Polygon;
         }
     }

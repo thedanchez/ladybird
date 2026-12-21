@@ -17,6 +17,7 @@ use crate::asm::Label;
 use crate::asm::PortableMacroAssembler;
 use crate::asm::Scale;
 use crate::ir::NodeId;
+use crate::ir::value;
 use crate::snapshot::CellId;
 
 impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
@@ -223,8 +224,29 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         self.masm
             .load64(elements, &Address::new(object, layout.object_indexed_elements as i32));
         self.masm.move32(scratch, index);
+        self.store_value_in_cell(&Address::indexed(elements, scratch, Scale::Eight, 0), value);
+    }
+
+    /// `PopElement`: loads the element at the index of the object's new
+    /// number of elements, stores the empty value in its place, and counts
+    /// the elements as that number.
+    pub(in crate::codegen) fn emit_pop_element_node(&mut self, node: NodeId) {
+        let (object, new_size) = (self.input(node, 0), self.input(node, 1));
+        let (element, output) = (self.temp(node, 0), self.output(node));
+        let layout = self.runtime.layout;
         self.masm
-            .store64(&Address::indexed(elements, scratch, Scale::Eight, 0), value);
+            .load64(element, &Address::new(object, layout.object_indexed_elements as i32));
+        // NB: The output, which is in no input, holds the zero-extended index.
+        self.masm.move32(output, new_size);
+        self.masm
+            .load_effective_address(element, &Address::indexed(element, output, Scale::Eight, 0));
+        self.masm.store32(
+            &Address::new(object, layout.object_indexed_array_like_size as i32),
+            new_size,
+        );
+        self.masm.load64(output, &Address::new(element, 0));
+        // NB: The empty value is no cell, which needs no write barrier.
+        self.masm.store_imm64(&Address::new(element, 0), value::EMPTY);
     }
 
     /// Puts the prototype of `object` in `dst`, or branches to `fail`
@@ -263,7 +285,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         let scratch = self.pinned.scratch;
         let (receiver, value, output) = (self.input(node, 0), self.input(node, 1), self.output(node));
         let saved = self.registers_live_across_call(node);
-        self.emit_save_registers(&saved);
+        self.emit_save_across_call(node, &saved);
         // NB: Either may be in the other's argument register.
         let arguments: [Gpr; 2] = [M::ARGUMENT_GPRS[0], M::ARGUMENT_GPRS[1]];
         self.masm.move64(scratch, receiver);
@@ -271,14 +293,14 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         self.emit_unbox_cell(arguments[0], scratch);
         self.masm.call_absolute(self.runtime.array_push);
         self.masm.move64(output, M::RETURN_GPRS[0]);
-        self.emit_restore_registers(&saved, None);
+        self.emit_restore_after_call(node, &saved);
     }
 
     /// `CallStoreHoleyElement`: calls `RuntimeInfo::store_holey_element`,
     /// saving the registers the call clobbers.
     pub(in crate::codegen) fn emit_call_store_holey_element(&mut self, node: NodeId) {
         let saved = slow_path_saved_registers::<M>().iter().collect::<RegisterList<_>>();
-        self.emit_save_registers(&saved);
+        self.emit_save_across_call(node, &saved);
         // NB: The inputs may be in each other's argument registers, which the saves area holds the values of.
         for (input, argument) in M::ARGUMENT_GPRS.iter().take(3).enumerate() {
             let value = self.input(node, input);
@@ -291,6 +313,6 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             }
         }
         self.masm.call_absolute(self.runtime.store_holey_element);
-        self.emit_restore_registers(&saved, None);
+        self.emit_restore_after_call(node, &saved);
     }
 }

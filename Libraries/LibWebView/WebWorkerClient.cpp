@@ -102,6 +102,10 @@ void WebWorkerClient::did_finish_loading_worker_script(bool worker_is_secure_con
     // 2. Set inside settings's creation URL to response's URL.
     // NB: A worker's script is of the origin of the URL that was requested, wherever a redirect leads.
     if (m_inside_settings) {
+        if (creation_url.has_value()) {
+            auto session = m_session.strong_ref();
+            (void)rebind_blob_url_entry(session ? session->blob_url_store.ptr() : nullptr, *creation_url);
+        }
         if (auto requested_url = m_inside_settings->creation_url(); creation_url.has_value() && requested_url.has_value() && creation_url->origin().is_same_origin(requested_url->origin()))
             m_inside_settings->set_creation_url(creation_url.release_value());
 
@@ -238,16 +242,16 @@ Messages::WebWorkerClient::DidRequestFileSystemOperationResponse WebWorkerClient
     return session->file_system_store->handle_request(storage_key->to_string(), bit_cast<FlatPtr>(this), environment_id, request);
 }
 
-Messages::WebWorkerClient::DidAddBlobUrlEntryResponse WebWorkerClient::did_add_blob_url_entry(Web::HTML::EnvironmentId environment_id, Utf16String url, Web::FileAPI::SerializedBlobURLEntry entry)
+Messages::WebWorkerClient::DidAddBlobUrlEntryResponse WebWorkerClient::did_add_blob_url_entry(Web::HTML::EnvironmentId environment_id, Web::FileAPI::SerializedBlobURLEntry entry)
 {
     auto session = m_session.strong_ref();
     auto environment = hosted_environment(environment_id);
-    if (!session || !environment.has_value())
-        return 0;
-    entry.origin = environment->origin();
+    if (!session || !session->blob_url_store || !environment.has_value())
+        return { {}, 0 };
 
     auto added_by_local_file_content = m_may_read_local_files ? AddedByLocalFileContent::Yes : AddedByLocalFileContent::No;
-    return session->blob_url_store->add_entry(move(url), move(entry), WeakPtr<WebWorkerClient> { *this }, added_by_local_file_content);
+    auto added_entry = session->blob_url_store->add_an_entry(move(entry), environment->origin(), WeakPtr<WebWorkerClient> { *this }, added_by_local_file_content);
+    return { move(added_entry.url), added_entry.token };
 }
 
 void WebWorkerClient::did_remove_blob_url_entries(Web::HTML::EnvironmentId environment_id, Vector<Utf16String> urls)
@@ -367,14 +371,9 @@ void WebWorkerClient::did_release_image_decoder()
         ImageDecoderManager::the().process_did_release_decoder(child_id(), *generation);
 }
 
-Messages::WebWorkerClient::RequestCompositorConnectionResponse WebWorkerClient::request_compositor_connection()
+void WebWorkerClient::request_compositor_connection()
 {
-    auto handle = Application::the().connect_new_compositor_canvas_client();
-    if (handle.is_error()) {
-        warnln("Unable to connect a worker to the compositor: {}", handle.error());
-        return { Optional<IPC::TransportHandle> {}, 0 };
-    }
-    return { handle.release_value(), Application::the().compositor_generation() };
+    Application::the().connect_worker_to_compositor(*this);
 }
 
 void WebWorkerClient::did_post_broadcast_channel_message(Web::HTML::PostedBroadcastChannelMessage message)

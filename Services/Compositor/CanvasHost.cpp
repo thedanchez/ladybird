@@ -376,6 +376,14 @@ void CanvasHost::forget_video_sink(Media::VideoSinkHandle handle)
     m_video_frame_images.remove(handle);
 }
 
+Optional<Gfx::IntSize> CanvasHost::webgl_drawing_buffer_size(Compositing::CanvasId canvas_id)
+{
+    auto* context = this->context(canvas_id);
+    if (!context || !context->has<WebGLContext>())
+        return {};
+    return context->get<WebGLContext>()->size();
+}
+
 OpenGLContext& CanvasHost::webgl_context(Compositing::CanvasId canvas_id)
 {
     auto* context = this->context(canvas_id);
@@ -418,7 +426,7 @@ Optional<RetainedVideoFrame> CanvasHost::held_video_frame(Media::VideoSinkHandle
     return m_video_frame_holds.held_frame(handle, generation);
 }
 
-RustFFI::FfiImageConversionOutcome CanvasHost::convert_image_for_webgl_upload(RustFFI::FfiImageSource source, Compositing::RegisteredImageFrames const& registered_image_frames, Gfx::ExportFormat format, int export_flags, Optional<Gfx::IntSize> target_size, Gfx::BitmapExportResult& out_pixels) const
+RustFFI::FfiImageConversionOutcome CanvasHost::convert_image_for_webgl_upload(RustFFI::FfiImageSource source, Compositing::RegisteredImageFrames const& registered_image_frames, Gfx::ExportFormat format, int export_flags, Gfx::BitmapExportResult& out_pixels) const
 {
     Optional<BitmapInColorSpace> bitmap;
     if (source.is_canvas_2d) {
@@ -447,13 +455,7 @@ RustFFI::FfiImageConversionOutcome CanvasHost::convert_image_for_webgl_upload(Ru
         bitmap = BitmapInColorSpace { missing_frame_bitmap.release_value(), {} };
     }
 
-    Optional<int> target_width;
-    Optional<int> target_height;
-    if (target_size.has_value()) {
-        target_width = target_size->width();
-        target_height = target_size->height();
-    }
-    auto pixels = Gfx::export_bitmap_to_byte_buffer(*bitmap->bitmap, bitmap->color_space, format, export_flags, target_width, target_height);
+    auto pixels = Gfx::export_bitmap_to_byte_buffer(*bitmap->bitmap, bitmap->color_space, format, export_flags);
     if (pixels.is_error())
         return RustFFI::FfiImageConversionOutcome::Failed;
     out_pixels = pixels.release_value();
@@ -495,6 +497,21 @@ Optional<Gfx::IntSize> CanvasHost::read_back_surface_into(Gfx::PaintingSurface& 
     surface.flush();
     surface.read_into_bitmap(*bitmap.value(), clipped_rect.location(), color_space);
     return clipped_rect.size();
+}
+
+Optional<Gfx::IntSize> CanvasHost::read_image_frame_into(Gfx::DecodedImageFrame const& frame, Bytes pixels)
+{
+    auto size = frame.size();
+    if (size.is_empty())
+        return {};
+    auto pitch = static_cast<size_t>(size.width()) * sizeof(u32);
+    if (pitch * static_cast<size_t>(size.height()) > pixels.size())
+        return {};
+    auto image = image_of_canvas_image_frame(frame, nullptr);
+    auto image_info = SkImageInfo::Make(size.width(), size.height(), kBGRA_8888_SkColorType, kPremul_SkAlphaType, SkColorSpace::MakeSRGB());
+    if (!image || !image->readPixels(nullptr, image_info, pixels.data(), pitch, 0, 0))
+        return {};
+    return size;
 }
 
 RefPtr<Gfx::PaintingSurface> CanvasHost::presented_surface(Compositing::CanvasId canvas_id)

@@ -58,6 +58,48 @@ ErrorOr<void, String> ExtensionRegistry::forget(StringView id)
     return {};
 }
 
+void ExtensionRegistry::reserve_browser_shortcuts(Vector<String> const& shortcuts)
+{
+    for (auto const& shortcut : shortcuts)
+        FFI::web_extensions_registry_reserve_shortcut(m_registry, bytes_of(shortcut));
+}
+
+ExtensionRegistry::Shortcuts ExtensionRegistry::shortcuts() const
+{
+    struct Context {
+        ExtensionRegistry const& registry;
+        Shortcuts shortcuts;
+    } context { *this, {} };
+    FFI::web_extensions_registry_shortcuts(m_registry, &context, [](void* data, FFI::FfiBytes key, FFI::FfiBytes id) {
+        auto& context = *static_cast<Context*>(data);
+        auto extension = context.registry.find_by_id({ reinterpret_cast<char const*>(id.data), id.length });
+        if (!extension || !extension->is_loaded())
+            return;
+        auto shortcut = String::from_utf8_with_replacement_character({ reinterpret_cast<char const*>(key.data), key.length });
+        context.shortcuts.normal.append(shortcut);
+        if (extension->may_run_in(IsPrivate::Yes))
+            context.shortcuts.private_windows.append(shortcut);
+    });
+    return move(context.shortcuts);
+}
+
+Optional<ExtensionRegistry::CommandTarget> ExtensionRegistry::command_target(StringView shortcut) const
+{
+    CommandTarget target;
+    if (!FFI::web_extensions_registry_command_target(m_registry, bytes_of(shortcut), &target, [](void* context, FFI::FfiBytes id) { set_error(&static_cast<CommandTarget*>(context)->extension_id, id); }, [](void* context, FFI::FfiBytes name) { set_error(&static_cast<CommandTarget*>(context)->name, name); }))
+        return {};
+    return target;
+}
+
+ErrorOr<ExtensionRegistry::CommandResponse, String> ExtensionRegistry::command_request(StringView id, StringView function, StringView arguments)
+{
+    CommandResponse response;
+    auto success = FFI::web_extensions_registry_command_request(m_registry, bytes_of(id), bytes_of(function), bytes_of(arguments), &response, [](void* context, FFI::FfiBytes result) { set_error(&static_cast<CommandResponse*>(context)->result, result); }, [](void* context, FFI::FfiBytes change) { set_error(&static_cast<CommandResponse*>(context)->change, change); });
+    if (!success)
+        return move(response.result);
+    return response;
+}
+
 bool ExtensionRegistry::is_pinned_to_toolbar(StringView id) const
 {
     return FFI::web_extensions_registry_is_pinned_to_toolbar(m_registry, bytes_of(id));

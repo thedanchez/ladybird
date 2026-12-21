@@ -16,7 +16,9 @@ mod rust_panic;
 #[cfg(test)]
 mod ffi_test_stubs;
 
+pub mod content_security_policy;
 pub mod fetch;
+pub mod high_resolution_time;
 pub mod html;
 pub mod indexed_db;
 pub mod infra;

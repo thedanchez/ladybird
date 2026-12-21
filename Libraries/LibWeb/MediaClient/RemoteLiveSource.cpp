@@ -5,6 +5,8 @@
  */
 
 #include <AK/WeakPtr.h>
+#include <LibWeb/MediaClient/RemoteLiveAudioSource.h>
+#include <LibWeb/MediaClient/RemoteLivePictureSource.h>
 #include <LibWeb/MediaClient/RemoteLiveSource.h>
 #include <LibWeb/MediaClient/RemotePlaybackManager.h>
 
@@ -26,9 +28,9 @@ struct WeakSource {
     WeakPtr<RemoteLiveSource> source;
 };
 
-NonnullRefPtr<RemoteLiveSource> RemoteLiveSource::create_for_audio(RemotePlaybackManager const& playback_manager, u32 sample_rate, u8 channel_count, Utf16String const& label)
+NonnullRefPtr<RemoteLiveSource> RemoteLiveSource::create_for_audio(RemotePlaybackManager const& playback_manager)
 {
-    return adopt_ref(*new RemoteLiveSource(RustFFI::media_client_live_source_create_for_audio(&playback_manager.rust_playback_manager(), sample_rate, channel_count, code_units_of(label).span())));
+    return adopt_ref(*new RemoteLiveSource(RustFFI::media_client_live_source_create_for_audio(&playback_manager.rust_playback_manager())));
 }
 
 NonnullRefPtr<RemoteLiveSource> RemoteLiveSource::create_for_video(RemotePlaybackManager const& playback_manager, Utf16String const& label)
@@ -69,9 +71,9 @@ u64 RemoteLiveSource::id() const
     return RustFFI::media_client_live_source_id(m_source);
 }
 
-void RemoteLiveSource::push_audio(MonotonicTime captured_at, ReadonlyBytes interleaved_samples)
+void RemoteLiveSource::play_audio_source(RemoteLiveAudioSource const& source, u32 sample_rate, u8 channel_count, Utf16String const& label)
 {
-    RustFFI::media_client_live_source_push_audio(m_source, captured_at.nanoseconds(), interleaved_samples);
+    RustFFI::media_client_live_source_play_audio_source(m_source, &source.rust_source(), sample_rate, channel_count, code_units_of(label).span());
 }
 
 void RemoteLiveSource::push_video_frame(Media::CodecID codec_id, bool is_keyframe, MonotonicTime captured_at, ReadonlyBytes data)
@@ -79,15 +81,19 @@ void RemoteLiveSource::push_video_frame(Media::CodecID codec_id, bool is_keyfram
     RustFFI::media_client_live_source_push_video_frame(m_source, to_underlying(codec_id), is_keyframe, captured_at.nanoseconds(), data);
 }
 
+void RemoteLiveSource::play_picture_source(RemoteLivePictureSource const& source)
+{
+    RustFFI::media_client_live_source_play_picture_source(m_source, &source.rust_source());
+}
+
 void RemoteLiveSource::end()
 {
     RustFFI::media_client_live_source_end(m_source);
 }
 
-void RemoteLiveSource::set_enabled(bool enabled, Optional<Gfx::IntSize> picture_size)
+void RemoteLiveSource::set_enabled(bool enabled)
 {
-    auto size = picture_size.value_or({});
-    RustFFI::media_client_live_source_set_enabled(m_source, enabled, picture_size.has_value(), size.width(), size.height());
+    RustFFI::media_client_live_source_set_enabled(m_source, enabled);
 }
 
 }

@@ -11,6 +11,7 @@ use core::cell::Cell;
 use core::ffi::c_void;
 use core::ptr::NonNull;
 
+use libgc_api::Trace;
 use liburl_rust::{RustUrl, Url};
 
 use crate::css::css_pixels::CssPixels;
@@ -18,11 +19,13 @@ use crate::dom::hooks;
 use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_ref::{NodeRef, RawNodeRef};
+use crate::dom::trace::WrappableMember;
 use crate::html::bitmap_image::{BitmapImage, rust_bitmap_image_current_frame};
 use crate::html::decoded_image::{
     DecodedImageKind, SHARED_RESOURCE_REQUEST_FACTS_OFFSET, SHARED_RESOURCE_REQUEST_FACTS_STATE_OFFSET,
     SHARED_RESOURCE_REQUEST_STATE_FETCHING, SHARED_RESOURCE_REQUEST_STATE_NEW, facts_of,
 };
+use crate::html::{embed, object};
 use crate::layout::used_values::OptionalCssPixels;
 use crate::painting::host::{FfiImageContent, FfiImageContentKind, FfiNaturalSize};
 use crate::svg::svg_image_element;
@@ -32,10 +35,65 @@ crate::stage::main_thread_ffi_entries!(without_host);
 
 unsafe extern "C" {
     fn web_html_shared_resource_request_for_url(document: RawNodeRef, url: *const c_void) -> NonNull<c_void>;
+    /// Registers `element` as a client of `image_data`, if it is not null, and remembers that in `registered`.
+    fn web_html_register_image_client(element: RawNodeRef, registered: *mut usize, image_data: *mut c_void);
+    /// Unregisters `element` from what `registered` remembers.
+    fn web_html_unregister_image_client(element: RawNodeRef, registered: *mut usize);
 }
 
-/// The image of an element that shows the image of a shared resource request, which C++ embeds in HTMLObjectElement
-/// and HTMLEmbedElement, and at the start of the type specific state of HTMLInputElement.
+/// The image that an element which keeps its state in Rust shows: that of a shared resource request.
+#[derive(Default)]
+pub(crate) struct ElementImage {
+    /// The C++ HTML::SharedResourceRequest whose image the element shows, or null.
+    resource_request: WrappableMember,
+    /// The raw GC::WeakImpl of the decoded image data that the element registered with as a client, or 0.
+    registered_image_data: Cell<usize>,
+}
+
+// SAFETY: Visits the resource request in place. The other field holds no cell.
+unsafe impl Trace for ElementImage {
+    #[inline(always)]
+    fn trace<'c>(&'c self, visitor: &mut libgc_api::Visitor<'c>) {
+        self.resource_request.trace(visitor);
+    }
+}
+
+impl ElementImage {
+    /// The C++ HTML::SharedResourceRequest, if there is one.
+    pub(crate) fn resource_request(&self) -> Option<NonNull<c_void>> {
+        self.resource_request.get()
+    }
+
+    /// The C++ HTML::DecodedImageData of the resource request, if it has loaded.
+    pub(crate) fn image_data(&self) -> Option<NonNull<c_void>> {
+        // SAFETY: The member keeps the resource request alive.
+        unsafe { image_data_of_shared_resource_request(self.resource_request.get()?) }
+    }
+
+    /// Replaces the resource request of `element`, whose image this is.
+    pub(crate) fn set_resource_request(&self, element: NodeRef, resource_request: Option<NonNull<c_void>>) {
+        self.unregister_client(element);
+        match resource_request {
+            Some(resource_request) => self.resource_request.set(resource_request),
+            None => self.resource_request.clear(),
+        }
+    }
+
+    /// Registers `element`, whose image this is, as a client of the image data, until it has another resource request or
+    /// its finalizer calls unregister_client().
+    pub(crate) fn register_client(&self, element: NodeRef) {
+        let image_data = self.image_data().map_or(core::ptr::null_mut(), NonNull::as_ptr);
+        // SAFETY: The element is live, and unregisters before it dies.
+        unsafe { web_html_register_image_client(element, self.registered_image_data.as_ptr(), image_data) };
+    }
+
+    pub(crate) fn unregister_client(&self, element: NodeRef) {
+        // SAFETY: The element is the one that registered.
+        unsafe { web_html_unregister_image_client(element, self.registered_image_data.as_ptr()) };
+    }
+}
+
+/// The image of an image button, which C++ embeds at the start of the type specific state of HTMLInputElement.
 #[repr(C)]
 pub struct ImageProviderCore {
     /// The C++ HTML::SharedResourceRequest whose image the element shows, or null. The element traces it.
@@ -44,10 +102,6 @@ pub struct ImageProviderCore {
     pub registered_image_data: Cell<usize>,
 }
 
-/// Where HTMLObjectElement holds its ImageProviderCore, which HTML/HTMLObjectElement.cpp asserts.
-pub const HTML_OBJECT_ELEMENT_IMAGE_PROVIDER_CORE_OFFSET: usize = 240;
-/// Where HTMLEmbedElement holds its ImageProviderCore, which HTML/HTMLEmbedElement.cpp asserts.
-pub const HTML_EMBED_ELEMENT_IMAGE_PROVIDER_CORE_OFFSET: usize = 240;
 /// Where HTMLInputElement holds the pointer to its type specific state, which starts with an ImageProviderCore, as
 /// HTML/HTMLInputElement.cpp asserts.
 pub const HTML_INPUT_ELEMENT_TYPE_SPECIFIC_STATE_OFFSET: usize = 248;
@@ -55,43 +109,30 @@ pub const HTML_INPUT_ELEMENT_TYPE_SPECIFIC_STATE_OFFSET: usize = 248;
 /// Whether `element` shows the image of a shared resource request in its image box, and the C++
 /// HTML::SharedResourceRequest if it has one.
 fn shown_resource_request(element: NodeRef) -> Option<Option<NonNull<c_void>>> {
-    if element.class_id() == NodeClassId::SVGImageElement {
-        return Some(svg_image_element::resource_request(element));
+    match element.class_id() {
+        NodeClassId::SVGImageElement => Some(svg_image_element::resource_request(element)),
+        NodeClassId::HTMLEmbedElement => Some(embed::resource_request(element)),
+        NodeClassId::HTMLObjectElement => Some(object::resource_request(element)),
+        NodeClassId::HTMLInputElement => Some(
+            input_image_provider_core(element).and_then(|core| NonNull::new(core.resource_request.get().cast_mut())),
+        ),
+        _ => None,
     }
-    let core = image_provider_core(element)?;
-    Some(core.and_then(|core| NonNull::new(core.resource_request.get().cast_mut())))
 }
 
-/// Whether `element` has an ImageProviderCore, and the core if it has one already: only an input element allocates it
-/// later, with its type specific state.
-fn image_provider_core(element: NodeRef) -> Option<Option<&'static ImageProviderCore>> {
-    let cell = NonNull::from(element.cell()).cast::<u8>();
-    let core = match element.class_id() {
-        NodeClassId::HTMLObjectElement => {
-            // SAFETY: HTMLObjectElement holds an ImageProviderCore at the offset, which lives as long as the element.
-            unsafe { cell.add(HTML_OBJECT_ELEMENT_IMAGE_PROVIDER_CORE_OFFSET) }
-        }
-        NodeClassId::HTMLEmbedElement => {
-            // SAFETY: HTMLEmbedElement holds an ImageProviderCore at the offset, which lives as long as the element.
-            unsafe { cell.add(HTML_EMBED_ELEMENT_IMAGE_PROVIDER_CORE_OFFSET) }
-        }
-        NodeClassId::HTMLInputElement => {
-            // SAFETY: HTMLInputElement holds the pointer to its type specific state at the offset, which is null until
-            //         it allocates the state, and then points at the state until the element dies.
-            let state = unsafe {
-                cell.add(HTML_INPUT_ELEMENT_TYPE_SPECIFIC_STATE_OFFSET)
-                    .cast::<*mut u8>()
-                    .read()
-            };
-            let Some(state) = NonNull::new(state) else {
-                return Some(None);
-            };
-            state
-        }
-        _ => return None,
-    };
-    // SAFETY: The core lives as long as the element, which the caller keeps alive while it uses the core.
-    Some(Some(unsafe { core.cast::<ImageProviderCore>().as_ref() }))
+/// The ImageProviderCore of the input element `input`, if it has allocated its type specific state.
+fn input_image_provider_core(input: NodeRef) -> Option<&'static ImageProviderCore> {
+    // SAFETY: HTMLInputElement holds the pointer to its type specific state at the offset, which is null until it
+    //         allocates the state, and then points at the state, which starts with the core, until the element dies. The
+    //         caller keeps the element alive while it uses the core.
+    unsafe {
+        NonNull::from(input.cell())
+            .cast::<u8>()
+            .add(HTML_INPUT_ELEMENT_TYPE_SPECIFIC_STATE_OFFSET)
+            .cast::<*const ImageProviderCore>()
+            .read()
+            .as_ref()
+    }
 }
 
 /// The decoded image data of the C++ HTML::SharedResourceRequest at `request`, or none.
@@ -171,7 +212,7 @@ pub(crate) fn shared_resource_request_is_pending(element: NodeRef) -> bool {
 }
 
 /// A natural size none of whose parts are there.
-fn absent_natural_size() -> FfiNaturalSize {
+pub(crate) fn absent_natural_size() -> FfiNaturalSize {
     FfiNaturalSize {
         width: OptionalCssPixels::from(None),
         height: OptionalCssPixels::from(None),

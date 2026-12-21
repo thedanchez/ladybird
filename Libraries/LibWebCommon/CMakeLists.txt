@@ -157,6 +157,12 @@ compile_ipc(WebView/DictionaryLookup.ipc WebView/DictionaryLookupCodecs.h)
 compile_ipc(WebDriver/BiDi.ipc WebDriver/BiDiCodecs.h)
 compile_ipc(WebExtensions/ContentScripts.ipc WebExtensions/ContentScriptsCodecs.h)
 
+# NB: The renderer, Hub and the ScreenCaptureServer share these types, which C++ only has from here. Only Rust speaks the
+#     protocols between the renderer and the server, so only Rust generates them.
+file(MAKE_DIRECTORY ${CMAKE_BINARY_DIR}/Libraries/LibScreenCapture)
+compile_ipc(${LADYBIRD_SOURCE_DIR}/Libraries/LibScreenCapture/ScreenCaptureTypes.ipc ${CMAKE_BINARY_DIR}/Libraries/LibScreenCapture/ScreenCaptureTypes.h)
+compile_ipc(${LADYBIRD_SOURCE_DIR}/Libraries/LibScreenCapture/DisplayCaptureRequest.ipc ${CMAKE_BINARY_DIR}/Libraries/LibScreenCapture/DisplayCaptureRequest.h)
+
 # NB: The protocols between the UI process and the processes it hosts web content in only use LibWebCommon types, so
 #     both sides generate their endpoints from here.
 file(MAKE_DIRECTORY ${CMAKE_BINARY_DIR}/Services/WebContent)
@@ -175,6 +181,8 @@ compile_ipc(${LADYBIRD_SOURCE_DIR}/Services/WebContent/WebWorkerServer.ipc ${CMA
 set(GENERATED_SOURCES
     CSS/PropertyList.cpp
     CSS/PseudoElement.h
+    ../LibScreenCapture/DisplayCaptureRequest.h
+    ../LibScreenCapture/ScreenCaptureTypes.h
     ../../Services/WebContent/WebContentClientEndpoint.h
     ../../Services/WebContent/WebContentServerEndpoint.h
     ../../Services/WebContent/WebContentTestClientEndpoint.h
@@ -200,7 +208,7 @@ import_rust_crate(MANIFEST_PATH Rust/Cargo.toml CRATE_NAME libwebcommon_rust FEA
 target_link_libraries(LibWebCommon PRIVATE libwebcommon_rust)
 target_link_libraries(libwebcommon_rust INTERFACE LibUnicode LibRegex)
 get_target_property(_libwebcommon_rust_lib libwebcommon_rust IMPORTED_LOCATION)
-set_property(SOURCE Fetch/Infrastructure/DataURL.cpp Fetch/Infrastructure/HTTP/CORS.cpp IndexedDB/Backend.cpp MimeSniff/MimeType.cpp MimeSniff/Resource.cpp WebExtensions/MatchPatternSet.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libwebcommon_rust_lib})
+set_property(SOURCE ContentSecurityPolicy/Directives/SourceExpression.cpp Fetch/Infrastructure/DataURL.cpp Fetch/Infrastructure/HTTP/CORS.cpp HTML/SandboxingFlagSet.cpp HighResolutionTime/Clocks.cpp IndexedDB/Backend.cpp MimeSniff/MimeType.cpp MimeSniff/Resource.cpp WebExtensions/MatchPatternSet.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libwebcommon_rust_lib})
 test_rust_crate(MANIFEST_PATH Rust/Cargo.toml CRATE_NAME libwebcommon_rust)
 
 if (ENABLE_INSTALL_HEADERS)

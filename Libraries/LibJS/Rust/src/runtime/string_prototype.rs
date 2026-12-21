@@ -17,8 +17,8 @@ use crate::layout::object::Object;
 use crate::layout::value::Value;
 use crate::layout_forward::RawNativeFunctionPointer;
 use crate::runtime::abstract_operations::{
-    call, call_function_object, checked_js_string_length_product, checked_js_string_length_sum, construct,
-    get_substitution, require_object_coercible,
+    TemplateMatch, append_replacement_part, call, call_function_object, checked_js_string_length_product,
+    checked_js_string_length_sum, construct, replace_with_template, require_object_coercible,
 };
 use crate::runtime::array::Array;
 use crate::runtime::common_property_names::NAMES;
@@ -71,6 +71,7 @@ define_object_class!(StringPrototype, extends: [StringObject, Object], methods: 
     ..STRING_OBJECT_METHODS
 });
 
+#[inline(always)]
 fn primitive_string_from(vm: &Vm) -> ThrowCompletionOr<Gc<PrimitiveString>> {
     let this_value = require_object_coercible(vm, vm.this_value())?;
     this_value.to_primitive_string(vm)
@@ -221,6 +222,14 @@ fn clamp_to_index(value: i32, max: usize) -> usize {
 }
 
 /// The native functions of String.prototype builtins that JIT code knows.
+pub(crate) static CONCAT_FUNCTION: RawNativeFunctionPointer = raw_native!(StringPrototype::concat);
+pub(crate) static PAD_START_FUNCTION: RawNativeFunctionPointer = raw_native!(StringPrototype::pad_start);
+pub(crate) static PAD_END_FUNCTION: RawNativeFunctionPointer = raw_native!(StringPrototype::pad_end);
+pub(crate) static LOCALE_COMPARE_FUNCTION: RawNativeFunctionPointer = raw_native!(StringPrototype::locale_compare);
+pub(crate) static TO_LOCALE_LOWERCASE_FUNCTION: RawNativeFunctionPointer =
+    raw_native!(StringPrototype::to_locale_lowercase);
+pub(crate) static TO_LOCALE_UPPERCASE_FUNCTION: RawNativeFunctionPointer =
+    raw_native!(StringPrototype::to_locale_uppercase);
 pub(crate) static INDEX_OF_FUNCTION: RawNativeFunctionPointer = raw_native!(StringPrototype::index_of);
 pub(crate) static TO_LOWERCASE_FUNCTION: RawNativeFunctionPointer = raw_native!(StringPrototype::to_lowercase);
 pub(crate) static TO_UPPERCASE_FUNCTION: RawNativeFunctionPointer = raw_native!(StringPrototype::to_uppercase);
@@ -230,15 +239,18 @@ pub(crate) static STARTS_WITH_FUNCTION: RawNativeFunctionPointer = raw_native!(S
 pub(crate) static ENDS_WITH_FUNCTION: RawNativeFunctionPointer = raw_native!(StringPrototype::ends_with);
 pub(crate) static SLICE_FUNCTION: RawNativeFunctionPointer = raw_native!(StringPrototype::slice);
 pub(crate) static SUBSTRING_FUNCTION: RawNativeFunctionPointer = raw_native!(StringPrototype::substring);
+pub(crate) static SUBSTR_FUNCTION: RawNativeFunctionPointer = raw_native!(StringPrototype::substr);
+/// %String.prototype%[@@iterator], which is_symbol_iterator_function() looks for.
+static SYMBOL_ITERATOR_FUNCTION: RawNativeFunctionPointer = raw_native!(StringPrototype::symbol_iterator);
 pub(crate) static TRIM_FUNCTION: RawNativeFunctionPointer = raw_native!(StringPrototype::trim);
 pub(crate) static TRIM_START_FUNCTION: RawNativeFunctionPointer = raw_native!(StringPrototype::trim_start);
 pub(crate) static TRIM_END_FUNCTION: RawNativeFunctionPointer = raw_native!(StringPrototype::trim_end);
 
 /// %String.prototype.toString%, which is_to_string_function() looks for.
-static TO_STRING_FUNCTION: RawNativeFunctionPointer = raw_native!(StringPrototype::to_string);
+pub(crate) static TO_STRING_FUNCTION: RawNativeFunctionPointer = raw_native!(StringPrototype::to_string);
 
 /// %String.prototype.valueOf%, which is_value_of_function() looks for.
-static VALUE_OF_FUNCTION: RawNativeFunctionPointer = raw_native!(StringPrototype::value_of);
+pub(crate) static VALUE_OF_FUNCTION: RawNativeFunctionPointer = raw_native!(StringPrototype::value_of);
 
 impl StringPrototype {
     /// Whether `value` is %String.prototype.toString% of some realm.
@@ -249,6 +261,11 @@ impl StringPrototype {
     /// Whether `value` is %String.prototype.valueOf% of some realm.
     pub fn is_value_of_function(vm: &Vm, value: Value) -> bool {
         value.is_function() && is_raw_native_function_running(vm, value.as_function(), VALUE_OF_FUNCTION)
+    }
+
+    /// Whether `value` is %String.prototype%[@@iterator] of some realm.
+    pub fn is_symbol_iterator_function(vm: &Vm, value: Value) -> bool {
+        value.is_function() && is_raw_native_function_running(vm, value.as_function(), SYMBOL_ITERATOR_FUNCTION)
     }
 
     /// `S.indexOf(searchString, position)` of the string `S`, a string
@@ -304,7 +321,12 @@ impl StringPrototype {
         };
 
         // 22.1.3 Properties of the String Prototype Object, https://tc39.es/ecma262/#sec-properties-of-the-string-prototype-object
-        define(&names.at, raw_native!(StringPrototype::at), 1, None);
+        define(
+            &names.at,
+            raw_native!(StringPrototype::at),
+            1,
+            Some(Builtin::StringPrototypeAt),
+        );
         define(
             &names.charAt,
             raw_native!(StringPrototype::char_at),
@@ -323,7 +345,7 @@ impl StringPrototype {
             1,
             Some(Builtin::StringPrototypeCodePointAt),
         );
-        define(&names.concat, raw_native!(StringPrototype::concat), 1, None);
+        define(&names.concat, CONCAT_FUNCTION, 1, None);
         define(&names.endsWith, ENDS_WITH_FUNCTION, 1, None);
         define(&names.includes, INCLUDES_FUNCTION, 1, None);
         define(&names.indexOf, INDEX_OF_FUNCTION, 1, None);
@@ -334,17 +356,12 @@ impl StringPrototype {
             None,
         );
         define(&names.lastIndexOf, LAST_INDEX_OF_FUNCTION, 1, None);
-        define(
-            &names.localeCompare,
-            raw_native!(StringPrototype::locale_compare),
-            1,
-            None,
-        );
+        define(&names.localeCompare, LOCALE_COMPARE_FUNCTION, 1, None);
         define(&names.match_, raw_native!(StringPrototype::match_), 1, None);
         define(&names.matchAll, raw_native!(StringPrototype::match_all), 1, None);
         define(&names.normalize, raw_native!(StringPrototype::normalize), 0, None);
-        define(&names.padEnd, raw_native!(StringPrototype::pad_end), 1, None);
-        define(&names.padStart, raw_native!(StringPrototype::pad_start), 1, None);
+        define(&names.padEnd, PAD_END_FUNCTION, 1, None);
+        define(&names.padStart, PAD_START_FUNCTION, 1, None);
         define(&names.repeat, raw_native!(StringPrototype::repeat), 1, None);
         define(&names.replace, raw_native!(StringPrototype::replace), 2, None);
         define(&names.replaceAll, raw_native!(StringPrototype::replace_all), 2, None);
@@ -353,18 +370,8 @@ impl StringPrototype {
         define(&names.split, raw_native!(StringPrototype::split), 2, None);
         define(&names.startsWith, STARTS_WITH_FUNCTION, 1, None);
         define(&names.substring, SUBSTRING_FUNCTION, 2, None);
-        define(
-            &names.toLocaleLowerCase,
-            raw_native!(StringPrototype::to_locale_lowercase),
-            0,
-            None,
-        );
-        define(
-            &names.toLocaleUpperCase,
-            raw_native!(StringPrototype::to_locale_uppercase),
-            0,
-            None,
-        );
+        define(&names.toLocaleLowerCase, TO_LOCALE_LOWERCASE_FUNCTION, 0, None);
+        define(&names.toLocaleUpperCase, TO_LOCALE_UPPERCASE_FUNCTION, 0, None);
         define(&names.toLowerCase, TO_LOWERCASE_FUNCTION, 0, None);
         define(&names.toString, TO_STRING_FUNCTION, 0, None);
         define(&names.toUpperCase, TO_UPPERCASE_FUNCTION, 0, None);
@@ -380,13 +387,13 @@ impl StringPrototype {
         define(&names.valueOf, VALUE_OF_FUNCTION, 0, None);
         define(
             &PropertyKey::from(vm.well_known_symbols().iterator),
-            raw_native!(StringPrototype::symbol_iterator),
+            SYMBOL_ITERATOR_FUNCTION,
             0,
             None,
         );
 
         // B.2.2 Additional Properties of the String.prototype Object, https://tc39.es/ecma262/#sec-additional-properties-of-the-string.prototype-object
-        define(&names.substr, raw_native!(StringPrototype::substr), 2, None);
+        define(&names.substr, SUBSTR_FUNCTION, 2, None);
         define(&names.anchor, raw_native!(StringPrototype::anchor), 1, None);
         define(&names.big, raw_native!(StringPrototype::big), 0, None);
         define(&names.blink, raw_native!(StringPrototype::blink), 0, None);
@@ -735,24 +742,9 @@ impl StringPrototype {
             && vm.argument(1).is_undefined()
             && vm.argument(2).is_undefined()
         {
-            let (string, that_value) = (vm.this_value().as_string(), vm.argument(0).as_string());
-            let (view, that_view) = (string.utf16_string_view(), that_value.utf16_string_view());
-            // NB: The ASCII comparison finds identical strings equal too.
-            if let (Utf16View::Ascii(view), Utf16View::Ascii(that_view)) = (view, that_view)
-                && let Some(result) = try_fast_ascii_string_compare(view, that_view)
-            {
-                return Ok(Value::from_i32(result));
-            }
-            if view == that_view {
-                return Ok(Value::from_i32(0));
-            }
-            // NB: The views are taken again after making the collator, which may collect garbage.
-            let collator = realm.intrinsics().default_collator(vm)?;
-            return Ok(Value::from_i32(compare_strings(
-                &collator,
-                string.utf16_string_view(),
-                that_value.utf16_string_view(),
-            )));
+            let result =
+                Self::locale_compare_strings(vm, vm.this_value().as_string(), vm.argument(0).as_string(), true)?;
+            return Ok(result.expect("the comparison makes the default collator where the realm has none"));
         }
 
         // 1. Let O be ? RequireObjectCoercible(this value).
@@ -799,6 +791,45 @@ impl StringPrototype {
             Utf16View::of_string(&string),
             Utf16View::of_string(&that_value),
         )))
+    }
+
+    /// `string.localeCompare(that_value)` of two strings, without locales and options, which compares them with the
+    /// default collator of the current realm. Without `making_collator`, None where the comparison needs that collator
+    /// and the realm has not made it yet: making it runs the Intl.Collator constructor, which changes shapes.
+    // NB: Inlined into String.prototype.localeCompare, whose comparison of ASCII strings is cheap enough for a call to
+    //     show.
+    #[inline(always)]
+    pub(crate) fn locale_compare_strings(
+        vm: &Vm,
+        string: Gc<PrimitiveString>,
+        that_value: Gc<PrimitiveString>,
+        making_collator: bool,
+    ) -> ThrowCompletionOr<Option<Value>> {
+        let (view, that_view) = (string.utf16_string_view(), that_value.utf16_string_view());
+        // NB: The ASCII comparison finds identical strings equal too.
+        if let (Utf16View::Ascii(view), Utf16View::Ascii(that_view)) = (view, that_view)
+            && let Some(result) = try_fast_ascii_string_compare(view, that_view)
+        {
+            return Ok(Some(Value::from_i32(result)));
+        }
+        if view == that_view {
+            return Ok(Some(Value::from_i32(0)));
+        }
+        // NB: The views are taken again after making the collator, which may collect garbage.
+        let realm = vm.current_realm().expect("strings are compared in a realm");
+        let collator = if making_collator {
+            realm.intrinsics().default_collator(vm)?
+        } else {
+            let Some(collator) = realm.intrinsics().made_default_collator() else {
+                return Ok(None);
+            };
+            collator
+        };
+        Ok(Some(Value::from_i32(compare_strings(
+            &collator,
+            string.utf16_string_view(),
+            that_value.utf16_string_view(),
+        ))))
     }
 
     // 22.1.3.13 String.prototype.match ( regexp ), https://tc39.es/ecma262/#sec-string.prototype.match
@@ -1141,30 +1172,14 @@ impl StringPrototype {
             )));
         }
 
-        // b. Let captures be a new empty List.
-        // c. Let replacement be ! GetSubstitution(searchString, string, position, captures, undefined, replaceValue).
-        let replacement = get_substitution(
-            vm,
-            search_string.utf16_string_view(),
-            string_view,
-            position,
-            &[],
-            Value::UNDEFINED,
-            replace_view,
-        )?;
-        let replacement_view = Utf16View::of_string(&replacement);
-        checked_js_string_length_sum(
-            vm,
-            preceding.length_in_code_units() + following.length_in_code_units(),
-            replacement_view.length_in_code_units(),
-            ErrorType::StringSizeMustNotOverflow,
-        )?;
-
-        // 14. Return the string-concatenation of preceding, replacement, and following.
-        Ok(Value::from_string(PrimitiveString::create_from_views(
-            vm,
-            &[preceding, replacement_view, following],
-        )))
+        // OPTIMIZATION: Steps 13.b to 14 can append the pieces of the substitution directly to the result.
+        let matched = TemplateMatch {
+            start: position,
+            end: following_start,
+            capture_slots: &[],
+        };
+        let result = replace_with_template(vm, string_view, replace_view, core::iter::once(matched))?;
+        Ok(string_value(vm, result))
     }
 
     // 22.1.3.20 String.prototype.replaceAll ( searchValue, replaceValue ), https://tc39.es/ecma262/#sec-string.prototype.replaceall
@@ -1319,13 +1334,22 @@ impl StringPrototype {
                     Utf16String::from_units_concatenation(pieces),
                 )));
             }
+
+            // OPTIMIZATION: A string replacement can read the preserved text and all substitutions directly from
+            //               the input in steps 12 to 16.
+            let matches = match_positions.iter().map(|&position| TemplateMatch {
+                start: position,
+                end: position + search_length,
+                capture_slots: &[],
+            });
+            return Ok(string_value(
+                vm,
+                replace_with_template(vm, string_view, replace_view, matches)?,
+            ));
         }
 
         let string_data = string.utf16_string();
         let string_view = Utf16View::of_string(&string_data);
-        let search_string_data = search_string.utf16_string();
-        let search_string_view = Utf16View::of_string(&search_string_data);
-        let replace_string = replace_primitive_string.map(|s| s.utf16_string());
 
         // 12. Let endOfLastMatch be 0.
         let mut end_of_last_match = 0;
@@ -1339,42 +1363,22 @@ impl StringPrototype {
             let preserved = string_view.substring_view(end_of_last_match, position - end_of_last_match);
 
             // b. If functionalReplace is true, then
-            let replacement = if replace_value.is_function() {
-                // i. Let replacement be ? ToString(? Call(replaceValue, undefined, « searchString, 𝔽(p), string »)).
-                call(
-                    vm,
-                    replace_value,
-                    Value::UNDEFINED,
-                    &[
-                        Value::from_string(search_string),
-                        Value::from_f64(position as f64),
-                        Value::from_string(string),
-                    ],
-                )?
-                .to_utf16_string(vm)?
-            }
-            // c. Else,
-            else {
-                // i. Assert: replaceValue is a String.
-                let replace_string = replace_string
-                    .as_ref()
-                    .expect("a replacement that is not a function was converted to a string");
-                // ii. Let captures be a new empty List.
-                // iii. Let replacement be ! GetSubstitution(searchString, string, p, captures, undefined, replaceValue).
-                get_substitution(
-                    vm,
-                    search_string_view,
-                    string_view,
-                    position,
-                    &[],
-                    Value::UNDEFINED,
-                    Utf16View::of_string(replace_string),
-                )?
-            };
+            // i. Let replacement be ? ToString(? Call(replaceValue, undefined, « searchString, 𝔽(p), string »)).
+            let replacement = call(
+                vm,
+                replace_value,
+                Value::UNDEFINED,
+                &[
+                    Value::from_string(search_string),
+                    Value::from_f64(position as f64),
+                    Value::from_string(string),
+                ],
+            )?
+            .to_utf16_string(vm)?;
 
             // d. Set result to the string-concatenation of result, preserved, and replacement.
-            result.append(preserved);
-            result.append(Utf16View::of_string(&replacement));
+            append_replacement_part(vm, &mut result, preserved)?;
+            append_replacement_part(vm, &mut result, Utf16View::of_string(&replacement))?;
 
             // e. Set endOfLastMatch to p + searchLength.
             end_of_last_match = position + search_length;
@@ -1385,7 +1389,8 @@ impl StringPrototype {
         // 15. If endOfLastMatch < the length of string, then
         if end_of_last_match < string_length {
             // a. Set result to the string-concatenation of result and the substring of string from endOfLastMatch.
-            result.append(string_view.substring_view(end_of_last_match, string_length - end_of_last_match));
+            let tail = string_view.substring_view(end_of_last_match, string_length - end_of_last_match);
+            append_replacement_part(vm, &mut result, tail)?;
         }
 
         // 16. Return result.
@@ -1729,8 +1734,7 @@ impl StringPrototype {
         let string = primitive_string_from(vm)?;
 
         // 3. Return ? TransformCase(S, locales, lower).
-        let transformed = transform_case(vm, &string.utf16_string(), locales, TargetCase::Lower)?;
-        Ok(string_value(vm, transformed))
+        transform_case_string(vm, string, locales, TargetCase::Lower)
     }
 
     // 22.1.3.27 String.prototype.toLocaleUpperCase ( [ reserved1 [ , reserved2 ] ] ), https://tc39.es/ecma262/#sec-string.prototype.tolocaleuppercase
@@ -1743,8 +1747,7 @@ impl StringPrototype {
         let string = primitive_string_from(vm)?;
 
         // 3. Return ? TransformCase(S, locales, upper).
-        let transformed = transform_case(vm, &string.utf16_string(), locales, TargetCase::Upper)?;
-        Ok(string_value(vm, transformed))
+        transform_case_string(vm, string, locales, TargetCase::Upper)
     }
 
     // 22.1.3.28 String.prototype.toLowerCase ( ), https://tc39.es/ecma262/#sec-string.prototype.tolowercase
@@ -1843,12 +1846,27 @@ impl StringPrototype {
         // 2. Let S be ? ToString(O).
         let string = primitive_string_from(vm)?;
 
+        // 4. Let intStart be ? ToIntegerOrInfinity(start).
+        let int_start = vm.argument(0).to_integer_or_infinity(vm)?;
+
+        // NB: Steps 5 to 7 run no code, so step 8 runs first.
+        // 8. If length is undefined, let intLength be size; otherwise let intLength be ? ToIntegerOrInfinity(length).
+        let length = vm.argument(1);
+        let int_length = if length.is_undefined() {
+            None
+        } else {
+            Some(length.to_integer_or_infinity(vm)?)
+        };
+
+        Ok(Self::substr_string(vm, string, int_start, int_length))
+    }
+
+    /// `S.substr(intStart, intLength)` of the string `S`, an integral `intStart` and an integral `intLength`, or `None`
+    /// for an undefined length, which runs no code.
+    pub fn substr_string(vm: &Vm, string: Gc<PrimitiveString>, mut int_start: f64, int_length: Option<f64>) -> Value {
         // 3. Let size be the length of S.
         let size = string.length_in_utf16_code_units();
         let size_f64 = size as f64;
-
-        // 4. Let intStart be ? ToIntegerOrInfinity(start).
-        let mut int_start = vm.argument(0).to_integer_or_infinity(vm)?;
 
         // 5. If intStart is -∞, set intStart to 0.
         if int_start == f64::NEG_INFINITY {
@@ -1863,27 +1881,22 @@ impl StringPrototype {
             int_start = int_start.min(size_f64);
         }
 
-        // 8. If length is undefined, let intLength be size; otherwise let intLength be ? ToIntegerOrInfinity(length).
-        let length = vm.argument(1);
-        let mut int_length = if length.is_undefined() {
-            size_f64
-        } else {
-            length.to_integer_or_infinity(vm)?
-        };
+        // NB: The caller took step 8, but for an undefined length, which is size.
+        let int_length = int_length.unwrap_or(size_f64);
 
         // 9. Set intLength to the result of clamping intLength between 0 and size.
-        int_length = int_length.clamp(0.0, size_f64);
+        let int_length = int_length.clamp(0.0, size_f64);
 
         // 10. Let intEnd be min(intStart + intLength, size).
         let int_end = ((int_start + int_length) as usize).min(size);
 
         if int_start >= int_end as f64 {
-            return Ok(empty_string_value(vm));
+            return empty_string_value(vm);
         }
 
         // 11. Return the substring of S from intStart to intEnd.
         let int_start = int_start as usize;
-        Ok(substring_value(vm, string, int_start, int_end - int_start))
+        substring_value(vm, string, int_start, int_end - int_start)
     }
 
     // B.2.2.2 String.prototype.anchor ( name ), https://tc39.es/ecma262/#sec-string.prototype.anchor
@@ -2074,13 +2087,13 @@ fn try_fast_ascii_string_compare(a: &[u8], b: &[u8]) -> Option<i32> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum PadPlacement {
+pub(crate) enum PadPlacement {
     Start,
     End,
 }
 
 // 22.1.3.17.1 StringPad ( O, maxLength, fillString, placement ), https://tc39.es/ecma262/#sec-stringpad
-fn pad_string(
+pub(crate) fn pad_string(
     vm: &Vm,
     string: Gc<PrimitiveString>,
     max_length: Value,
@@ -2143,9 +2156,20 @@ fn pad_string(
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum TargetCase {
+pub(crate) enum TargetCase {
     Lower,
     Upper,
+}
+
+/// TransformCase(string, locales, target_case), as a string value.
+pub(crate) fn transform_case_string(
+    vm: &Vm,
+    string: Gc<PrimitiveString>,
+    locales: Value,
+    target_case: TargetCase,
+) -> ThrowCompletionOr<Value> {
+    let transformed = transform_case(vm, &string.utf16_string(), locales, target_case)?;
+    Ok(string_value(vm, transformed))
 }
 
 // 20.1.2.1 TransformCase ( S, locales, targetCase ), https://tc39.es/ecma402/#sec-transform-case

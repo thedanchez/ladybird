@@ -2,7 +2,6 @@ set(SOURCES
     CameraBackend.cpp
     CaptureSession.cpp
     ControlConnection.cpp
-    FrameConversion.cpp
     ServerConnection.cpp
     SyntheticCameraBackend.cpp
     Tabs.cpp
@@ -27,17 +26,22 @@ target_include_directories(cameraserverservice PRIVATE ${LADYBIRD_SOURCE_DIR}/Se
 
 target_link_libraries(CameraServer PRIVATE cameraserverservice LibCamera LibCore LibMain LibSandbox LibThreading)
 
-find_package(libyuv CONFIG)
-if (NOT libyuv_FOUND)
-    find_path(LIBYUV_INCLUDE_DIR libyuv.h REQUIRED)
-    find_library(LIBYUV_LIBRARY yuv REQUIRED)
-    add_library(yuv UNKNOWN IMPORTED)
-    set_target_properties(yuv PROPERTIES
-        IMPORTED_LOCATION "${LIBYUV_LIBRARY}"
-        INTERFACE_INCLUDE_DIRECTORIES "${LIBYUV_INCLUDE_DIR}"
-    )
+import_rust_crate(MANIFEST_PATH Rust/Cargo.toml CRATE_NAME cameraserver_service FEATURES allocator FFI_HEADER RustFFI.h)
+# The crate calls into the C++ event loop and transports through their C interfaces, and converts and scales the
+# camera's pixels with libyuv. It leaves out the codecs, which would load FFmpeg at startup.
+target_link_libraries(cameraserver_service INTERFACE LibCore LibIPC yuv)
+if (WIN32)
+    # The linker here also resolves what only unreached code names, and libmedia_rust names some symbols of the codecs.
+    # They load on their first call, so never.
+    target_link_libraries(cameraserver_service INTERFACE LibMediaCodecs)
+    ladybird_delay_load(CameraServer "$<TARGET_FILE_NAME:LibMediaCodecs>")
 endif()
-target_link_libraries(cameraserverservice PRIVATE LibCamera LibCore LibIPC LibThreading yuv)
+test_rust_crate(MANIFEST_PATH Rust/Cargo.toml CRATE_NAME cameraserver_service
+    ENVIRONMENT "LADYBIRD_BUILD_DIRECTORY=${CMAKE_BINARY_DIR}" "LADYBIRD_LIBRARY_DIRECTORY=$<TARGET_LINKER_FILE_DIR:LibCore>"
+        "LADYBIRD_LIBYUV_LIBRARY=$<TARGET_LINKER_FILE:yuv>")
+add_dependencies(cameraserver_service-test LibCore LibIPC)
+
+target_link_libraries(cameraserverservice PRIVATE LibCamera LibCore LibIPC LibThreading cameraserver_service)
 
 # The platform backends: the only code in the tree that opens a camera.
 if (APPLE)

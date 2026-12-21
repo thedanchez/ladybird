@@ -10,7 +10,7 @@ use crate::ipc_types::audio_server::{self, messages};
 use crate::limits::MAX_AUDIO_SAMPLE_RATE;
 use crate::output_session::OutputSession;
 use crate::playback_group_id::PlaybackGroupId;
-use crate::playback_stream::{AudioDataRequestCallback, OutputState};
+use crate::playback_stream::{AudioDataRequestCallback, OutputState, PlaybackStreamRequestCompletion};
 use crate::remote_playback_stream::RemotePlaybackStream;
 use ak::error::{Error, ErrorOr};
 use ak::time::Duration;
@@ -87,9 +87,17 @@ struct ControlState {
     is_dead: bool,
 }
 
+struct QueuedRequest {
+    // Weak, so that a request does not keep the pump calling the data callback of a stream that was dropped.
+    stream: Weak<RemotePlaybackStream>,
+    request: StreamRequest,
+    completion: PlaybackStreamRequestCompletion,
+}
+
 struct PumpState {
     // Streams register themselves for their lifetime; the pump takes a reference only if one is still alive.
     streams: Vec<(u64, Weak<RemotePlaybackStream>)>,
+    requests: Vec<QueuedRequest>,
     pump_should_exit: bool,
     pump_woken: bool,
     pump_period: Duration,
@@ -216,6 +224,7 @@ impl ClientConnection {
             let pump = Arc::new(Pump {
                 mutex: Mutex::new(PumpState {
                     streams: Vec::new(),
+                    requests: Vec::new(),
                     pump_should_exit: false,
                     pump_woken: false,
                     pump_period: Duration::from_milliseconds(25),
@@ -226,10 +235,11 @@ impl ClientConnection {
                 .name("Audio Pump".into())
                 .spawn({
                     let pump = pump.clone();
+                    let control_loop = control_loop.clone();
                     move || {
                         #[cfg(target_vendor = "apple")]
                         libipc_rust::mach::set_current_thread_qos_to_user_interactive();
-                        pump_thread_main(&pump);
+                        pump_thread_main(&pump, &control_loop);
                     }
                 })
                 .expect("the pump thread starts");
@@ -422,6 +432,23 @@ impl ClientConnection {
         }
     }
 
+    // Any thread. The pump applies the requests in order, while no data callback is running.
+    pub(crate) fn queue_request(
+        &self,
+        stream: Weak<RemotePlaybackStream>,
+        request: StreamRequest,
+        completion: PlaybackStreamRequestCompletion,
+    ) {
+        let mut pump_state = self.pump.mutex.lock().unwrap();
+        pump_state.requests.push(QueuedRequest {
+            stream,
+            request,
+            completion,
+        });
+        pump_state.pump_woken = true;
+        self.pump.condition.notify_one();
+    }
+
     // Any thread.
     pub(crate) fn wake_pump(&self) {
         let mut pump_state = self.pump.mutex.lock().unwrap();
@@ -547,7 +574,19 @@ impl audio_client::Handler for Arc<ClientConnection> {
     }
 }
 
-fn pump_thread_main(pump: &Pump) {
+// Must not be called while a data callback is running.
+fn apply_queued_requests(pump: &Pump, control_loop: &EventLoopHandle) {
+    let requests = std::mem::take(&mut pump.mutex.lock().unwrap().requests);
+    for queued in requests {
+        if let Some(stream) = queued.stream.upgrade() {
+            stream.apply_request(queued.request, queued.completion);
+        } else {
+            control_loop.deferred_invoke(move || (queued.completion)(Ok(())));
+        }
+    }
+}
+
+fn pump_thread_main(pump: &Pump, control_loop: &EventLoopHandle) {
     let mut scratch = Vec::new();
     let mut streams: Vec<Arc<RemotePlaybackStream>> = Vec::new();
     let mut locker = pump.mutex.lock().unwrap();
@@ -555,15 +594,18 @@ fn pump_thread_main(pump: &Pump) {
         streams.extend(locker.streams.iter().filter_map(|(_, stream)| stream.upgrade()));
         locker.pump_woken = false;
 
-        if streams.is_empty() {
+        if streams.is_empty() && locker.requests.is_empty() {
             locker = pump.condition.wait(locker).unwrap();
             continue;
         }
 
         let period = locker.pump_period;
         drop(locker);
+        apply_queued_requests(pump, control_loop);
         for stream in &streams {
             stream.fill(&mut scratch);
+            // A request that came during the callback applies before the next stream is asked for data.
+            apply_queued_requests(pump, control_loop);
         }
         // Drop the references before sleeping, so a stream's last reference does not idle here.
         streams.clear();
@@ -573,6 +615,9 @@ fn pump_thread_main(pump: &Pump) {
             locker = pump.condition.wait_timeout(locker, period.to_std_duration()).unwrap().0;
         }
     }
+    drop(locker);
+    // The requests that are left are for streams that are gone, and still have to complete.
+    apply_queued_requests(pump, control_loop);
 }
 
 #[cfg(all(test, unix))]

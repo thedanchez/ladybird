@@ -36,7 +36,7 @@ use crate::runtime::value::same_value;
 use crate::utf16::{Utf16View, concatenate};
 
 /// %Object.prototype.toString%, which is_to_string_function() looks for.
-static TO_STRING_FUNCTION: RawNativeFunctionPointer = raw_native!(ObjectPrototype::to_string);
+pub(crate) static TO_STRING_FUNCTION: RawNativeFunctionPointer = raw_native!(ObjectPrototype::to_string);
 
 /// %Object.prototype.valueOf%, which is_value_of_function() looks for.
 static VALUE_OF_FUNCTION: RawNativeFunctionPointer = raw_native!(ObjectPrototype::value_of);
@@ -125,6 +125,8 @@ pub fn builtin_tag(object: &Object, is_array: bool) -> &'static str {
 
 /// The native function of Object.prototype.hasOwnProperty, which JIT code knows.
 pub(crate) static HAS_OWN_PROPERTY_FUNCTION: RawNativeFunctionPointer = raw_native!(ObjectPrototype::has_own_property);
+pub(crate) static IS_PROTOTYPE_OF_FUNCTION: RawNativeFunctionPointer = raw_native!(ObjectPrototype::is_prototype_of);
+pub(crate) static PROTO_GETTER: RawNativeFunctionPointer = raw_native!(ObjectPrototype::proto_getter);
 
 impl ObjectPrototype {
     pub fn new(vm: &Vm, realm: Gc<Realm>) -> ObjectPrototype {
@@ -155,7 +157,7 @@ impl ObjectPrototype {
             raw_native!(ObjectPrototype::property_is_enumerable),
             1,
         );
-        define_native_function(&names.isPrototypeOf, raw_native!(ObjectPrototype::is_prototype_of), 1);
+        define_native_function(&names.isPrototypeOf, IS_PROTOTYPE_OF_FUNCTION, 1);
 
         // Annex B
         define_native_function(&names.__defineGetter__, raw_native!(ObjectPrototype::define_getter), 2);
@@ -166,7 +168,7 @@ impl ObjectPrototype {
             vm,
             realm,
             &names.__proto__,
-            raw_native!(ObjectPrototype::proto_getter),
+            PROTO_GETTER,
             raw_native!(ObjectPrototype::proto_setter),
             PropertyAttributes::new(Attribute::CONFIGURABLE),
         );

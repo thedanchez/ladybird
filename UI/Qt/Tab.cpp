@@ -31,6 +31,7 @@
 #endif
 #include <UI/Qt/Menu.h>
 #include <UI/Qt/Motion.h>
+#include <UI/Qt/NotificationBar.h>
 #include <UI/Qt/PageDialogs.h>
 #include <UI/Qt/PagePrompts.h>
 #include <UI/Qt/Popover.h>
@@ -253,6 +254,9 @@ void Tab::initialize(Optional<u64> hub_view_id)
     m_location_edit->on_translate_requested = [this] {
         show_translation_menu();
     };
+    m_location_edit->on_display_sharing_menu_requested = [this] {
+        show_display_sharing_menu();
+    };
 
     QObject::connect(m_view, &WebContentView::crash_overlay_changed, this, [this] {
         update_tab_icon();
@@ -313,7 +317,7 @@ void Tab::initialize(Optional<u64> hub_view_id)
         });
     };
 
-    QObject::connect(m_view, &WebContentView::image_overlay_unavailable, this, &Tab::update_hover_label);
+    QObject::connect(m_view, &WebContentView::image_overlay_needs_update, this, &Tab::update_hover_label);
 
     view().on_link_hover = [this](auto const& url) {
         m_hover_text = qstring_from_ak_string(url.to_byte_string());
@@ -327,6 +331,23 @@ void Tab::initialize(Optional<u64> hub_view_id)
     view().on_loading_state_change = [this](bool is_loading) {
         set_loading(is_loading);
     };
+    WebView::ViewImplementation::NavigationListener search_listener;
+    search_listener.on_load_start = [this](URL::URL const& url) {
+        dismiss_host_suggestion();
+        if (!m_single_word_search.has_value() || m_single_word_search->search_url != url)
+            return;
+        auto search = m_single_word_search.release_value();
+        HubConnection::the().async_view_check_single_word_search(view().view_id(), m_host_lookup.start(), search.input);
+    };
+    search_listener.on_load_finish = [this](URL::URL const&) {
+        if (m_host_lookup.awaiting_commit())
+            dismiss_host_suggestion();
+    };
+    view().add_navigation_listener(AK::move(search_listener));
+    view().on_single_word_host_resolved = [this](u64 lookup_id, URL::URL url) {
+        if (auto offer = m_host_lookup.did_resolve(lookup_id, AK::move(url)); offer.has_value())
+            show_host_suggestion(*offer);
+    };
     view().on_load_start = [this] {
         m_window->on_tab_load_start(*this);
     };
@@ -335,12 +356,16 @@ void Tab::initialize(Optional<u64> hub_view_id)
     };
     set_loading(view().is_loading());
 
-    view().on_top_level_navigation_commit = [this] {
+    view().on_top_level_navigation_commit = [this](bool commits_load) {
         m_is_waiting_for_response = false;
+        if (auto offer = m_host_lookup.did_commit(commits_load); offer.has_value())
+            show_host_suggestion(*offer);
         m_page_dialogs->did_commit_navigation();
     };
 
     view().on_url_change = [this](auto const& url) {
+        if (m_host_lookup.committed())
+            dismiss_host_suggestion();
         m_location_edit->set_url(url);
     };
 
@@ -387,6 +412,7 @@ void Tab::initialize(Optional<u64> hub_view_id)
             emit url_changed();
         if (previous_state.page_mute_state != view().page_mute_state())
             emit audio_state_changed(tab_index());
+        describe_display_sharing();
     };
 
     view().on_tab_indicator_change = [this](WebView::TabIndicator indicator, bool visible) {
@@ -395,20 +421,24 @@ void Tab::initialize(Optional<u64> hub_view_id)
             emit audio_state_changed(tab_index());
             break;
         case WebView::TabIndicator::UsingLocation:
-            m_location_edit->set_location_in_use(visible);
+            m_location_edit->set_in_use(indicator, visible);
             break;
         case WebView::TabIndicator::UsingMicrophone:
-            m_location_edit->set_microphone_in_use(visible);
+        case WebView::TabIndicator::UsingCamera:
+            m_location_edit->set_in_use(indicator, visible);
             emit capture_in_use_changed();
             break;
-        case WebView::TabIndicator::UsingCamera:
-            m_location_edit->set_camera_in_use(visible);
-            emit capture_in_use_changed();
+        case WebView::TabIndicator::SharingDisplay:
+            m_location_edit->set_in_use(indicator, visible);
+            if (!visible && m_display_sharing_menu)
+                m_display_sharing_menu->close();
             break;
         }
     };
-    // The view may be capturing already, which is only told of again when that changes.
-    m_location_edit->set_camera_in_use(view().tab_indicator_visible(WebView::TabIndicator::UsingCamera));
+    // The view may be capturing or sharing already, which is only told of again when that changes.
+    m_location_edit->set_in_use(WebView::TabIndicator::UsingCamera, view().tab_indicator_visible(WebView::TabIndicator::UsingCamera));
+    describe_display_sharing();
+    m_location_edit->set_in_use(WebView::TabIndicator::SharingDisplay, view().tab_indicator_visible(WebView::TabIndicator::SharingDisplay));
 
     view().on_find_in_page = [this](auto current_match_index, auto const& total_match_count) {
         if (m_find_in_page)
@@ -585,6 +615,8 @@ void Tab::create_tab_context_menu()
 // The window's toolbar can hold the address field while the tab goes away with the window.
 Tab::~Tab()
 {
+    if (m_view)
+        m_view->on_single_word_host_resolved = nullptr;
     if (m_deferred_tab.has_value() && m_deferred_tab->discarded_tab_state_id.has_value())
         WebContentView::forget_state_of_discarded_tab(*m_deferred_tab->discarded_tab_state_id);
     if (m_deferred_tab.has_value()) {
@@ -725,18 +757,46 @@ void Tab::load_html(StringView html)
     view().load_html(html);
 }
 
+void Tab::dismiss_host_suggestion()
+{
+    m_host_lookup.cancel();
+    if (m_host_suggestion) {
+        m_host_suggestion->hide();
+        m_host_suggestion->deleteLater();
+        m_host_suggestion = nullptr;
+    }
+}
+
+void Tab::show_host_suggestion(URL::URL const& url)
+{
+    auto address = qstring_from_ak_string(url.serialize()).toHtmlEscaped();
+    auto message = QStringLiteral("Did you mean to go to <a href=\"%1\">%1</a>?").arg(address);
+    auto follow_link = [this, url] {
+        dismiss_host_suggestion();
+        navigate(url);
+    };
+    m_host_suggestion = new NotificationBar(*this, message, {}, [this] { dismiss_host_suggestion(); }, AK::move(follow_link));
+    static_cast<QBoxLayout*>(layout())->insertWidget(0, m_host_suggestion);
+    m_host_suggestion->show();
+}
+
 void Tab::location_edit_return_pressed(String input, Optional<URL::URL> fallback_url, WebView::OmniboxDestinationKind destination_kind)
 {
     if (input.is_empty())
         return;
 
+    dismiss_host_suggestion();
+    m_single_word_search.clear();
     view().set_next_history_visit_transition(WebView::HistoryVisitTransition::Omnibox);
     if (destination_kind == WebView::OmniboxDestinationKind::Search) {
         m_window->on_tab_navigated_by_user(*this);
-        if (fallback_url.has_value())
+        if (fallback_url.has_value()) {
+            if (WebView::single_label_hostname(input).has_value())
+                m_single_word_search = SingleWordSearch { *fallback_url, input };
             view().load(*fallback_url);
-        else
+        } else {
             view().load_navigation_error_page(input);
+        }
     } else {
         view().load_from_user_input(input, AK::move(fallback_url));
     }
@@ -1102,6 +1162,22 @@ void Tab::show_translation_menu()
     }
     auto& button = m_location_edit->translate_button();
     m_translation_menu->popup(button.mapToGlobal(QPoint { 0, button.height() }));
+}
+
+void Tab::describe_display_sharing()
+{
+    m_location_edit->describe_in_use(WebView::TabIndicator::SharingDisplay, view().display_sharing_text(), view().display_sharing_tool_tip());
+}
+
+void Tab::show_display_sharing_menu()
+{
+    if (!m_display_sharing_menu) {
+        m_display_sharing_menu = new QMenu("Sharing", this);
+        add_menu_action(*m_display_sharing_menu, "Stop sharing"sv, [this] { view().stop_sharing_display(); });
+        m_location_edit->follow_in_use_menu(WebView::TabIndicator::SharingDisplay, *m_display_sharing_menu);
+    }
+    auto& chip = m_location_edit->in_use_chip(WebView::TabIndicator::SharingDisplay);
+    m_display_sharing_menu->popup(chip.mapToGlobal(QPoint { 0, chip.height() }));
 }
 
 void Tab::show_zoom_popover(QAction& zoom_level)

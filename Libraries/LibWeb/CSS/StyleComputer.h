@@ -119,8 +119,6 @@ public:
     [[nodiscard]] StyleRecordID intern_anonymous_layout_style(Layout::BegunRead const& read, ComputedValues const&) const;
 
     [[nodiscard]] ComputedStyleRecordView computed_style_record_view(InstalledStyle const&) const;
-    // The style an element or a pseudo-element installs as `style_record`, which a style update answered.
-    [[nodiscard]] InstalledStyle install_style(Layout::BegunRead const& read, StyleRecordID style_record) const;
     // A style installation swaps in the styles the render side noted the elements hold as it published them, so it
     // tells the render side only of the elements whose styles the installation cleared before swapping theirs in.
     void begin_style_installation();
@@ -179,9 +177,9 @@ public:
     // https://drafts.csswg.org/css-transitions-2/#defining-before-change-style
     // Keeps `before_change_style` as the style a later pass of the stabilization epoch decides the element's
     // transitions against, unless a pass already kept one.
-    void record_transition_stabilization_baseline(DOM::AbstractElement, InstalledStyle const& before_change_style) const;
+    void record_transition_stabilization_baseline(StyleNodeID, Optional<PseudoElement>, InstalledStyle const& before_change_style) const;
     // Keeps `before_change_style` that way for a later pass of the stabilization epoch, should one run.
-    void record_transition_baseline_for_later_passes(DOM::AbstractElement, InstalledStyle const& before_change_style) const;
+    void record_transition_baseline_for_later_passes(StyleNodeID, Optional<PseudoElement>, InstalledStyle const& before_change_style) const;
     void record_first_pass_transition_baselines() const;
     // Decide the transitions over the installed record and return a sample only if it changes the style.
     [[nodiscard]] Optional<SampledAnimationOverlay> sample_transition_step_for_installed_record(Layout::BegunRead const& read, DOM::AbstractElement, InstalledStyle const& before_change_style) const;

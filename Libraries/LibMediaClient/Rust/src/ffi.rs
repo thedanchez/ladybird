@@ -10,15 +10,20 @@
 #![allow(clippy::missing_safety_doc)]
 
 use crate::client::Client;
+use crate::remote_audio_encoder::RemoteAudioEncoder;
+use crate::remote_live_audio_source::RemoteLiveAudioSource;
+use crate::remote_live_picture_source::RemoteLivePictureSource;
 use crate::remote_live_source::RemoteLiveSource;
 use crate::remote_media_stream::RemoteMediaStream;
 use crate::remote_playback_manager::RemotePlaybackManager;
+use crate::remote_video_encoder::RemoteVideoEncoder;
 use ak::shared_memory_value::{DurationRepresentation, SharedMemoryCodec};
 use ak::time::Duration;
 use ak::time::MonotonicTime;
 use core::ffi::c_void;
 use libaudio_rust::playback_group_id::PlaybackGroupId;
 use libaudio_rust::sample_specification::SampleSpecification;
+use libipc_rust::transport_handle_ffi::{FfiTransportHandle, transport_handle_from_ffi};
 use libipc_rust::wire::{Decoder, Utf16String};
 use libmedia_rust::audio_block::AudioBlock;
 use libmedia_rust::audio_decoder::AudioDecoder;
@@ -675,16 +680,8 @@ pub unsafe extern "C" fn media_client_live_source_set_callbacks(
 #[unsafe(no_mangle)]
 pub extern "C" fn media_client_live_source_create_for_audio(
     playback_manager: &RemotePlaybackManager,
-    sample_rate: u32,
-    channel_count: u8,
-    label: ak::Span<'_, u16>,
 ) -> *const RemoteLiveSource {
-    Rc::into_raw(RemoteLiveSource::create_for_audio(
-        playback_manager,
-        sample_rate,
-        channel_count,
-        utf16_string_from(label),
-    ))
+    Rc::into_raw(RemoteLiveSource::create(playback_manager))
 }
 
 #[unsafe(no_mangle)]
@@ -712,18 +709,6 @@ pub extern "C" fn media_client_live_source_id(source: &RemoteLiveSource) -> u64 
     source.id()
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn media_client_live_source_push_audio(
-    source: &RemoteLiveSource,
-    captured_at_in_nanoseconds: i64,
-    interleaved_samples: ak::Span<'_, u8>,
-) {
-    source.push_audio(
-        MonotonicTime::from_nanoseconds(captured_at_in_nanoseconds),
-        interleaved_samples.as_slice(),
-    );
-}
-
 // Drops a frame whose codec ID is not one of CodecID's values.
 #[unsafe(no_mangle)]
 pub extern "C" fn media_client_live_source_push_video_frame(
@@ -745,18 +730,197 @@ pub extern "C" fn media_client_live_source_push_video_frame(
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn media_client_live_source_play_audio_source(
+    source: &RemoteLiveSource,
+    audio_source: &RemoteLiveAudioSource,
+    sample_rate: u32,
+    channel_count: u8,
+    label: ak::Span<'_, u16>,
+) {
+    source.play_audio_source(audio_source, sample_rate, channel_count, utf16_string_from(label));
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn media_client_live_audio_source_create(
+    client: *const Client,
+    context: *mut c_void,
+    on_connection_lost: unsafe extern "C" fn(*mut c_void),
+    destroy: unsafe extern "C" fn(*mut c_void),
+) -> *const RemoteLiveAudioSource {
+    let callback = CppCallbackContext { context, destroy };
+    // SAFETY: C++ holds a reference to the client.
+    let client = unsafe { borrow_rc(client) };
+    Rc::into_raw(RemoteLiveAudioSource::create(
+        client,
+        Box::new(move || {
+            // SAFETY: The callback owns its context.
+            unsafe { on_connection_lost(callback.get()) };
+        }),
+    ))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn media_client_live_audio_source_destroy(source: *const RemoteLiveAudioSource) {
+    // SAFETY: The caller gives up its reference.
+    drop(unsafe { adopt_rc(source) });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn media_client_live_audio_source_add_samples(
+    source: &RemoteLiveAudioSource,
+    captured_at_in_nanoseconds: i64,
+    start_time_ns: i64,
+    sample_rate: u32,
+    channel_count: u8,
+    interleaved_samples: ak::Span<'_, u8>,
+) {
+    source.add_samples(
+        MonotonicTime::from_nanoseconds(captured_at_in_nanoseconds),
+        start_time_ns,
+        sample_rate,
+        channel_count,
+        interleaved_samples.as_slice(),
+    );
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn media_client_live_source_play_picture_source(
+    source: &RemoteLiveSource,
+    picture_source: &RemoteLivePictureSource,
+) {
+    source.play_picture_source(picture_source);
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn media_client_live_picture_source_create(
+    client: *const Client,
+    context: *mut c_void,
+    on_connection_lost: unsafe extern "C" fn(*mut c_void),
+    destroy: unsafe extern "C" fn(*mut c_void),
+) -> *const RemoteLivePictureSource {
+    let callback = CppCallbackContext { context, destroy };
+    // SAFETY: C++ holds a reference to the client.
+    let client = unsafe { borrow_rc(client) };
+    Rc::into_raw(RemoteLivePictureSource::create(
+        client,
+        Box::new(move || {
+            // SAFETY: The callback owns its context.
+            unsafe { on_connection_lost(callback.get()) };
+        }),
+    ))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn media_client_live_picture_source_destroy(source: *const RemoteLivePictureSource) {
+    // SAFETY: The caller gives up its reference.
+    drop(unsafe { adopt_rc(source) });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn media_client_live_picture_source_has_lost_connection(source: &RemoteLivePictureSource) -> bool {
+    source.has_lost_connection()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn media_client_live_picture_source_set_feed(
+    source: &RemoteLivePictureSource,
+    pictures: FfiTransportHandle,
+) {
+    // SAFETY: C++ hands over the handle and lends its bytes and attachments for the call.
+    source.set_feed(unsafe { transport_handle_from_ffi(pictures) });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn media_client_live_picture_source_add_black_picture(
+    source: &RemoteLivePictureSource,
+    width: i32,
+    height: i32,
+) {
+    source.add_black_picture(IntSize::new(width, height));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn media_client_audio_encoder_create(
+    source: &RemoteLiveAudioSource,
+    codec_id: u8,
+    context: *mut c_void,
+    on_frame: unsafe extern "C" fn(*mut c_void, u64, ak::Span<'_, u8>),
+    on_refused: unsafe extern "C" fn(*mut c_void),
+    destroy: unsafe extern "C" fn(*mut c_void),
+) -> *const RemoteAudioEncoder {
+    let callback = Rc::new(CppCallbackContext { context, destroy });
+    let refusal = callback.clone();
+    let Some(codec_id) = codec_id_of(codec_id) else {
+        return std::ptr::null();
+    };
+    let encoder = RemoteAudioEncoder::create(
+        source,
+        codec_id,
+        Box::new(move |first_sample_index, data| {
+            // SAFETY: The callback owns its context and C++ copies the bytes during the call.
+            unsafe { on_frame(callback.get(), first_sample_index, ak::Span::new(data)) };
+        }),
+        Box::new(move || {
+            // SAFETY: The callbacks share ownership of the context.
+            unsafe { on_refused(refusal.get()) };
+        }),
+    );
+    Rc::into_raw(encoder)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn media_client_audio_encoder_destroy(encoder: *const RemoteAudioEncoder) {
+    // SAFETY: The caller gives up its reference.
+    drop(unsafe { adopt_rc(encoder) });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn media_client_video_encoder_create(
+    source: &RemoteLivePictureSource,
+    codec_id: u8,
+    context: *mut c_void,
+    on_frame: unsafe extern "C" fn(*mut c_void, bool, i64, ak::Span<'_, u8>),
+    destroy: unsafe extern "C" fn(*mut c_void),
+) -> *const RemoteVideoEncoder {
+    let callback = CppCallbackContext { context, destroy };
+    let Some(codec_id) = codec_id_of(codec_id) else {
+        return std::ptr::null();
+    };
+    let encoder = RemoteVideoEncoder::create(
+        source,
+        codec_id,
+        Box::new(move |is_keyframe, captured_at, data| {
+            // SAFETY: The callback owns its context and C++ reads the bytes only during the call.
+            unsafe {
+                on_frame(
+                    callback.get(),
+                    is_keyframe,
+                    captured_at.nanoseconds(),
+                    ak::Span::new(data),
+                );
+            }
+        }),
+    );
+    Rc::into_raw(encoder)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn media_client_video_encoder_destroy(encoder: *const RemoteVideoEncoder) {
+    // SAFETY: The caller gives up its reference.
+    drop(unsafe { adopt_rc(encoder) });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn media_client_video_encoder_request_keyframe(encoder: &RemoteVideoEncoder) {
+    encoder.request_keyframe();
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn media_client_live_source_end(source: &RemoteLiveSource) {
     source.end();
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn media_client_live_source_set_enabled(
-    source: &RemoteLiveSource,
-    enabled: bool,
-    has_picture_size: bool,
-    picture_width: i32,
-    picture_height: i32,
-) {
-    let picture_size = has_picture_size.then(|| IntSize::new(picture_width, picture_height));
-    source.set_enabled(enabled, picture_size);
+pub extern "C" fn media_client_live_source_set_enabled(source: &RemoteLiveSource, enabled: bool) {
+    source.set_enabled(enabled);
 }

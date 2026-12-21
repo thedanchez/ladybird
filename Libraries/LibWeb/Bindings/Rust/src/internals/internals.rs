@@ -41,6 +41,7 @@ use crate::html::devtools_object_table::{DebuggerObjectProperties, LoggedObjects
 use crate::html::environments::realm_execution_context_of_cell;
 use crate::html::scripts::javascript_state_of;
 use crate::html::timers::{GlobalTimersRef, timers_of, timers_of_window_if_any};
+use crate::html::window_proxy::web_html_window_proxy_window;
 use crate::internals::internal_animation_timeline::InternalAnimationTimeline;
 use crate::notifications_api::notification::Notification;
 use crate::service_worker::service_worker::ServiceWorker;
@@ -1029,6 +1030,15 @@ pub(crate) fn web_content_process_id(_this: &CppInterface, _cx: &BrandedCallCont
     Ok(std::process::id() as i32)
 }
 
+pub(crate) fn is_window_in_this_process(
+    _this: &CppInterface,
+    _cx: &BrandedCallContext<'_>,
+    window: CppInterface,
+) -> WebIdlResult<bool> {
+    // SAFETY: The WindowProxy object keeps its WindowProxy alive.
+    Ok(!unsafe { web_html_window_proxy_window(window_proxy_cell(window)) }.is_null())
+}
+
 pub(crate) fn force_parallel_layout(_this: &CppInterface, cx: &BrandedCallContext<'_>) -> WebIdlResult<()> {
     render_state_testing::force_parallel_layout(cx, associated_document(cx));
     Ok(())
@@ -1437,6 +1447,10 @@ pub(crate) fn dump_reported_session_history(
     Ok(request(cx, "reported-session-history", []))
 }
 
+pub(crate) fn get_echo_server_hostname(_this: &CppInterface, cx: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
+    Ok(request(cx, "echo-server-hostname", []))
+}
+
 pub(crate) fn dump_site_isolation_process_tree(
     _this: &CppInterface,
     cx: &BrandedCallContext<'_>,
@@ -1557,6 +1571,70 @@ pub(crate) fn release_held_permission_prompt(
 ) -> WebIdlResult<()> {
     request(cx, "release-held-permission-prompt", [text(waiters)]);
     Ok(())
+}
+
+pub(crate) fn set_next_display_capture_selection(
+    _this: &CppInterface,
+    cx: &BrandedCallContext<'_>,
+    selection: Utf16String,
+) -> WebIdlResult<()> {
+    request(cx, "set-next-display-capture-selection", [selection]);
+    Ok(())
+}
+
+pub(crate) fn display_capture_session_count(_this: &CppInterface, cx: &BrandedCallContext<'_>) -> WebIdlResult<u32> {
+    let count = request(cx, "display-capture-session-count", []);
+    Ok(String::from_utf16_lossy(&count.to_utf16()).parse().unwrap_or(0))
+}
+
+pub(crate) fn end_display_capture_sources(
+    _this: &CppInterface,
+    cx: &BrandedCallContext<'_>,
+    end: Utf16String,
+) -> WebIdlResult<()> {
+    request(cx, "end-display-capture-sources", [end]);
+    Ok(())
+}
+
+pub(crate) fn set_display_capture_sources_muted(
+    _this: &CppInterface,
+    cx: &BrandedCallContext<'_>,
+    muted: bool,
+) -> WebIdlResult<()> {
+    request(cx, "set-display-capture-sources-muted", [text(muted)]);
+    Ok(())
+}
+
+pub(crate) fn resize_display_capture_sources(
+    _this: &CppInterface,
+    cx: &BrandedCallContext<'_>,
+    width: u32,
+    height: u32,
+) -> WebIdlResult<()> {
+    request(cx, "resize-display-capture-sources", [text(width), text(height)]);
+    Ok(())
+}
+
+pub(crate) fn stop_display_capture(_this: &CppInterface, cx: &BrandedCallContext<'_>) -> WebIdlResult<()> {
+    request(cx, "stop-display-capture", []);
+    Ok(())
+}
+
+pub(crate) fn display_sharing_state(_this: &CppInterface, cx: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
+    Ok(request(cx, "display-sharing-state", []))
+}
+
+pub(crate) fn set_next_display_capture_choice(
+    _this: &CppInterface,
+    cx: &BrandedCallContext<'_>,
+    answer: Utf16String,
+) -> WebIdlResult<()> {
+    request(cx, "set-next-display-capture-choice", [answer]);
+    Ok(())
+}
+
+pub(crate) fn display_capture_choice_is_open(_this: &CppInterface, cx: &BrandedCallContext<'_>) -> WebIdlResult<bool> {
+    Ok(request(cx, "display-capture-choice-is-open", []) == "true")
 }
 
 pub(crate) fn virtual_authenticator_command_for_testing(

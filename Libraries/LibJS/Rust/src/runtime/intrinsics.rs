@@ -171,6 +171,11 @@ use crate::runtime::wrap_for_valid_iterator_prototype::WrapForValidIteratorProto
 use crate::source_code::SourceCode;
 
 pub(crate) static IS_NAN_FUNCTION: crate::layout_forward::RawNativeFunctionPointer = raw_native!(GlobalObject::is_nan);
+pub(crate) static IS_FINITE_FUNCTION: crate::layout_forward::RawNativeFunctionPointer =
+    raw_native!(GlobalObject::is_finite);
+/// %parseInt%, which is also `Number.parseInt`, and which JIT code calls inline.
+pub(crate) static PARSE_INT_FUNCTION: crate::layout_forward::RawNativeFunctionPointer =
+    raw_native!(GlobalObject::parse_int);
 
 /// Declares the intrinsics' slots, which all start out empty.
 macro_rules! define_intrinsics {
@@ -200,6 +205,7 @@ define_intrinsics! {
     new_object_shape: NullableMember<Shape>,
     new_regexp_object_shape: NullableMember<Shape>,
     new_array_shape: NullableMember<Shape>,
+    new_promise_shape: NullableMember<Shape>,
     bound_function_shape: NullableMember<Shape>,
     proxy_object_shape: NullableMember<Shape>,
 
@@ -999,6 +1005,11 @@ impl Intrinsics {
         self.console_object.get().expect("the console object was just created")
     }
 
+    /// The default collator, if the realm has made it (see `default_collator()`).
+    pub fn made_default_collator(&self) -> Option<Gc<Collator>> {
+        self.default_collator.get()
+    }
+
     pub fn default_collator(&self, vm: &Vm) -> ThrowCompletionOr<Gc<Collator>> {
         if self.default_collator.get().is_none() {
             let collator = construct(
@@ -1295,12 +1306,7 @@ impl Intrinsics {
             .upcast(),
         ));
         let global_object_functions = [
-            (
-                &self.is_finite_function,
-                raw_native!(GlobalObject::is_finite),
-                1,
-                &names.isFinite,
-            ),
+            (&self.is_finite_function, IS_FINITE_FUNCTION, 1, &names.isFinite),
             (&self.is_nan_function, IS_NAN_FUNCTION, 1, &names.isNaN),
             (
                 &self.parse_float_function,
@@ -1308,12 +1314,7 @@ impl Intrinsics {
                 1,
                 &names.parseFloat,
             ),
-            (
-                &self.parse_int_function,
-                raw_native!(GlobalObject::parse_int),
-                2,
-                &names.parseInt,
-            ),
+            (&self.parse_int_function, PARSE_INT_FUNCTION, 2, &names.parseInt),
             (
                 &self.decode_uri_function,
                 raw_native!(GlobalObject::decode_uri),
@@ -1559,9 +1560,25 @@ impl Intrinsics {
         shape
     }
 
+    pub fn new_promise_shape(&self, vm: &Vm) -> Gc<Shape> {
+        if let Some(shape) = self.new_promise_shape.get() {
+            return shape;
+        }
+        let shape = self
+            .empty_object_shape()
+            .create_prototype_transition(vm, Some(self.promise_prototype(vm)));
+        self.new_promise_shape.set(Some(shape));
+        shape
+    }
+
     /// The shape of a new array with %Array.prototype%, once CreateIntrinsics has created it.
     pub fn new_array_shape_if_created(&self) -> Option<Gc<Shape>> {
         self.new_array_shape.get()
+    }
+
+    /// %Boolean.prototype%, once something has asked for it (see `boolean_prototype()`).
+    pub fn boolean_prototype_if_created(&self) -> Option<Gc<Object>> {
+        self.boolean_prototype.get()
     }
 
     /// The shape of a bound function that Function.prototype.bind creates for a target with %Function.prototype% as

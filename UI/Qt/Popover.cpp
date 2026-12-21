@@ -661,6 +661,12 @@ void Popover::hideEvent(QHideEvent* event)
     setWindowOpacity(1);
     if (auto picture = exchange(m_closing_picture, {}); picture.has_value() && !event->spontaneous())
         new ClosingPopoverSnapshot(picture.release_value(), geometry());
+
+    // Qt still has the popover's window as the focused one while it hides.
+    QTimer::singleShot(0, parentWidget(), [parent = QPointer { parentWidget() }] {
+        if (parent)
+            give_qt_focus_to_key_appkit_window(*parent);
+    });
 #else
     stop_fading();
 #endif
@@ -690,10 +696,10 @@ MessagePopover::MessagePopover(QWidget* parent, int width, QString const& title,
     } else {
         auto* header = new QHBoxLayout;
         header->setSpacing(12);
-        auto* icon_label = new QLabel(&card());
-        icon_label->setFixedSize(32, 32);
-        icon_label->setPixmap(icon.pixmap(QSize(32, 32), devicePixelRatioF()));
-        header->addWidget(icon_label, 0, Qt::AlignTop);
+        m_icon_label = new QLabel(&card());
+        m_icon_label->setFixedSize(32, 32);
+        set_icon(icon);
+        header->addWidget(m_icon_label, 0, Qt::AlignTop);
         header->addWidget(title_label, 1);
         layout->addLayout(header);
     }
@@ -749,6 +755,12 @@ MessagePopover::MessagePopover(QWidget* parent, int width, QString const& title,
             dismiss_button->setFocusPolicy(Qt::NoFocus);
     }
     add_button(AK::move(accept), "LadybirdMessagePopoverAcceptButton")->setDefault(true);
+}
+
+void MessagePopover::set_icon(QIcon const& icon)
+{
+    if (m_icon_label)
+        m_icon_label->setPixmap(icon.pixmap(m_icon_label->size(), devicePixelRatioF()));
 }
 
 void MessagePopover::update_chrome_style(QPalette const& palette)

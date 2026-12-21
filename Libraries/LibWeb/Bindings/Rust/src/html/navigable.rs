@@ -7,6 +7,7 @@
 use core::ffi::c_void;
 
 use libjs_rust::api::Trace;
+use libweb_rust::html::navigable::is_in_a_destroyed_subtree;
 
 use crate::bindings::cpp_cell::CppCell;
 use crate::dom::document::CppDocument;
@@ -14,6 +15,7 @@ use crate::dom::document::CppDocument;
 unsafe extern "C" {
     fn web_html_navigable_container_document(navigable: *mut c_void) -> *mut c_void;
     fn web_html_navigable_is_top_level_traversable(navigable: *mut c_void) -> bool;
+    fn web_html_navigable_reload(navigable: *mut c_void);
 }
 
 /// https://html.spec.whatwg.org/multipage/document-sequences.html#navigable
@@ -33,6 +35,10 @@ impl CppNavigable {
         self.0.as_ptr()
     }
 
+    pub(crate) fn as_cell(&self) -> &CppCell {
+        &self.0
+    }
+
     /// https://html.spec.whatwg.org/multipage/document-sequences.html#nav-container-document
     pub(crate) fn container_document(&self) -> Option<CppDocument> {
         // SAFETY: The navigable is live, and LibWeb returns null or a live document.
@@ -45,5 +51,15 @@ impl CppNavigable {
     pub(crate) fn is_top_level_traversable(&self) -> bool {
         // SAFETY: The navigable is live.
         unsafe { web_html_navigable_is_top_level_traversable(self.0.as_ptr()) }
+    }
+
+    pub(crate) fn is_in_a_destroyed_subtree(&self) -> bool {
+        is_in_a_destroyed_subtree(self.0.non_null())
+    }
+
+    /// https://html.spec.whatwg.org/multipage/browsing-the-web.html#reload
+    pub(crate) fn reload(&self) {
+        // SAFETY: The navigable is live.
+        unsafe { web_html_navigable_reload(self.0.as_ptr()) };
     }
 }

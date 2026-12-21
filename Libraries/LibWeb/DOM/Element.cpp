@@ -1117,7 +1117,7 @@ void Element::set_needs_layout_tree_rebuild(Layout::BegunRead const& read, SetNe
     // presence change must still schedule the new box for insertion into the retained parent.
     if (may_reuse_layout_node_for_child_list_insertion()
         && rebuild_root != CSS::LayoutTreeRebuildRoot::BoxPresenceChange
-        && !unsafe_layout_node(read))
+        && (!may_have_layout_box() || !unsafe_layout_node(read)))
         return;
     if (rebuild_root == CSS::LayoutTreeRebuildRoot::PseudoElements) {
         set_needs_layout_tree_update(true, SetNeedsLayoutTreeUpdateReason::PseudoElementChange);
@@ -1173,7 +1173,7 @@ void Element::apply_computed_style_to_layout_node_if_needed(Layout::BegunRead co
 
     // If we're keeping the layout tree, we can just apply the new style to the existing layout tree.
     VERIFY(has_style());
-    layout_node->apply_style(style_record_identity());
+    layout_node->apply_style(installed_style());
     repaint_layout_node_after_style_change(*layout_node, invalidation);
 
     apply_computed_pseudo_element_styles_to_layout_nodes_if_needed(read, invalidation);
@@ -1201,7 +1201,7 @@ void Element::apply_computed_pseudo_element_styles_to_layout_nodes_if_needed(Lay
             return;
 
         if (auto node_with_style = pseudo_element.unsafe_layout_node(read)) {
-            node_with_style->apply_style(style_record_identity(pseudo_element_type));
+            node_with_style->apply_style(installed_style(pseudo_element_type));
             repaint_layout_node_after_style_change(*node_with_style, invalidation);
         }
     });
@@ -2237,13 +2237,13 @@ void Element::inserted()
     if (is_connected()) {
         if (has_element_state_flag(RustFFI::ELEMENT_STATE_STYLE_ATTRIBUTE_IS_DIRTY))
             document().mark_style_attribute_dirty(*this);
-        // The MathML and SVG user-agent sheets decide only for elements in their own namespaces, so
-        // the first such element to connect is what brings them into the document's user-agent
-        // origin. Asking here rather than at style time keeps a page without either from ever
-        // building their rules.
-        // OPTIMIZATION: An HTMLElement is always in the HTML namespace, which its class tells without its name.
-        if (!is_html_element() && (namespace_uri() == Namespace::MathML || namespace_uri() == Namespace::SVG))
-            document().set_needs_mathml_and_svg_user_agent_style_sheets();
+        // An HTMLElement is always in the HTML namespace, so it needs no name lookup here.
+        if (!is_html_element()) {
+            if (namespace_uri() == Namespace::SVG)
+                document().require_namespace_style_sheet(CSS::NamespaceStyleSheets::SVG);
+            else if (namespace_uri() == Namespace::MathML)
+                document().require_namespace_style_sheet(CSS::NamespaceStyleSheets::MathML);
+        }
         if (id().has_value())
             document().element_with_id_was_added({}, *this);
         if (id().has_value() || !m_element_core.data.classes().is_empty())
@@ -2733,6 +2733,12 @@ void Element::rust_prepare_geometry_read(Node* node, RustFFI::GeometryRead read,
         break;
     case RustFFI::GeometryRead::HTMLImageElementY:
         document.update_layout_if_needed_for_node(element(), UpdateLayoutReason::HTMLImageElementY);
+        break;
+    case RustFFI::GeometryRead::HTMLImageElementWidth:
+        document.update_layout_if_needed_for_node(element(), UpdateLayoutReason::HTMLImageElementWidth);
+        break;
+    case RustFFI::GeometryRead::HTMLImageElementHeight:
+        document.update_layout_if_needed_for_node(element(), UpdateLayoutReason::HTMLImageElementHeight);
         break;
     case RustFFI::GeometryRead::SVGTextContentElementTextQuery:
         document.update_layout_if_needed_for_node(element(), UpdateLayoutReason::SVGTextContentElementTextQuery);

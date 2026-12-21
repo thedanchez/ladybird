@@ -271,18 +271,17 @@ WebView::CanonicalBrowsingContext::BrowsingContextAndDocument give_active_docume
 
 WebView::CanonicalNavigable& append_iframe(WebView::CanonicalTraversable& traversable, WebView::CanonicalBrowsingContext::BrowsingContextAndDocument const& container, Vector<Web::ContentSecurityPolicy::SerializedPolicy> container_document_csp_list = {})
 {
-    Web::HTML::ReplicatedContainerState embedder {
-        .is_in_document_tree = true,
-        .document_policy_container = { .csp_list = move(container_document_csp_list), .embedder_policy = {}, .referrer_policy = {}, .force_load_at_top = false, .insecure_requests_policy = {}, .upgrade_insecure_navigations_set = {} },
-        .local_name = "iframe"_utf16_fly_string,
+    WebView::CanonicalNavigableContainer embedder {
+        .node_document = container.document,
+        .element = { .is_in_document_tree = true, .local_name = "iframe"_utf16_fly_string },
+        .reported_node_document_policy_container = { .csp_list = move(container_document_csp_list), .embedder_policy = {}, .referrer_policy = {}, .force_load_at_top = false, .insecure_requests_policy = {}, .upgrade_insecure_navigations_set = {} },
     };
     auto frame_document = WebView::CanonicalBrowsingContext::create_a_new_browsing_context_and_document(container.document.ptr(), embedder, *container.browsing_context->group(), {}, {}).document;
-    auto& frame = traversable.append_child(make<WebView::CanonicalNavigable>(Web::HTML::CrossProcessId { 2, 1 }, container.document));
+    auto& frame = traversable.append_child(make<WebView::CanonicalNavigable>(Web::HTML::CrossProcessId { 2, 1 }, move(embedder)));
     frame.set_active_session_history_entry(WebView::CanonicalSessionHistoryEntry::create(WebView::CanonicalDocumentState::create({}, frame_document)));
     frame.set_hosted_state({
         .active_document_is_fully_active = true,
         .is_closing = false,
-        .container = embedder,
         .delays_the_load_event_of_its_container = false,
         .compositor_context_id = {},
     });
@@ -760,8 +759,8 @@ TEST_CASE(a_blob_url_is_fetched_from_the_sessions_store)
         .origin = origin,
         .environment_policy_container = {},
     };
-    auto url = "blob:http://a.test/b8b6b0d6-7c3e-4c8e-9d2a-9a1f3f3d1c1a"sv;
-    (void)session.blob_url_store->add_entry(Utf16String::from_utf8(url), move(entry), WeakPtr<WebView::WebContentClient> {});
+    auto url_string = session.blob_url_store->add_an_entry(move(entry), origin, WeakPtr<WebView::WebContentClient> {}).url.to_utf8();
+    auto url = url_string.bytes_as_string_view();
 
     Clients clients;
     auto outcome = make_ref_counted<Outcome>();
@@ -1642,8 +1641,8 @@ TEST_CASE(a_blob_responses_policy_container_is_its_entrys_after_the_entry_is_rev
         .origin = origin_of("http://a.test/"sv),
         .environment_policy_container = move(environment_policy_container),
     };
-    auto url = "blob:http://a.test/0e2c6c0e-4c55-4c1b-9a43-6c8d0f1c5e2b"sv;
-    (void)session.blob_url_store->add_entry(Utf16String::from_utf8(url), move(entry), WeakPtr<WebView::WebContentClient> {});
+    auto url_string = session.blob_url_store->add_an_entry(move(entry), origin_of("http://a.test/"sv), WeakPtr<WebView::WebContentClient> {}).url.to_utf8();
+    auto url = url_string.bytes_as_string_view();
 
     WebView::CanonicalTraversable traversable { { 1, 1 }, initial_history_entry() };
     (void)give_active_document(traversable, URL::Origin::create_opaque());

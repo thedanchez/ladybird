@@ -10,6 +10,8 @@
 use super::Flow;
 use super::GraphBuilder;
 use super::checks::SlowPaths;
+use super::data_views::DATA_VIEW_GETTERS;
+use super::data_views::DATA_VIEW_SETTERS;
 use crate::CompileFailure;
 use crate::bytecode::Instruction;
 use crate::bytecode::Operand;
@@ -17,19 +19,23 @@ use crate::code::ExitKind;
 use crate::code::Repr;
 use crate::ir::BinaryOp;
 use crate::ir::BranchCondition;
+use crate::ir::Builtin;
 use crate::ir::Comparison;
 use crate::ir::ElementsKind;
 use crate::ir::Float64Function;
 use crate::ir::Float64UnaryOp;
 use crate::ir::NodeId;
 use crate::ir::Op;
+use crate::ir::value;
 use crate::snapshot::CellId;
+use crate::snapshot::Forwarding;
 use crate::snapshot::HelperOperand;
 use crate::snapshot::HelperResult;
 use crate::snapshot::Intrinsic;
 use crate::snapshot::keyed_feedback_bits;
 use crate::snapshot::value_feedback;
 use ak::ZoneVec;
+use libjs_abi::number::MAX_SAFE_INTEGER;
 
 /// What a call of a string builtin that reads a character returns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,6 +46,20 @@ pub enum StringCharacter {
     String,
     /// `String.prototype.codePointAt`: the code point that starts at the code unit.
     CodePoint,
+    /// `String.prototype.at`: the string of the code unit, counting negative indices from the end.
+    At,
+}
+
+impl StringCharacter {
+    /// The builtin function that returns the character.
+    fn builtin(self) -> Builtin {
+        match self {
+            StringCharacter::CodeUnit => Builtin::StringPrototypeCharCodeAt,
+            StringCharacter::String => Builtin::StringPrototypeCharAt,
+            StringCharacter::CodePoint => Builtin::StringPrototypeCodePointAt,
+            StringCharacter::At => Builtin::StringPrototypeAt,
+        }
+    }
 }
 
 /// How many values `try_build_array_push()` appends inline at most.
@@ -49,8 +69,60 @@ const MAX_INLINE_PUSHED_VALUES: usize = 8;
 /// input limit of direct calls on every target.
 const MAX_INLINE_SPLICED_VALUES: usize = crate::codegen::DIRECT_CALL_MAX_INPUTS - 3;
 
+/// How many arguments `try_build_string_concat()` concatenates inline at most.
+const MAX_INLINE_CONCATENATED_STRINGS: usize = 4;
+
 /// How many arguments `try_build_math_min_max()` compares inline at most.
 const MAX_MIN_MAX_ARGUMENTS: usize = 8;
+
+/// The functions of `Math` that compiled code computes inline as a
+/// `Float64Unary`.
+const MATH_UNARY_OPS: [(Builtin, Float64UnaryOp); 9] = [
+    (Builtin::MathAbs, Float64UnaryOp::Abs),
+    (Builtin::MathFloor, Float64UnaryOp::Floor),
+    (Builtin::MathCeil, Float64UnaryOp::Ceil),
+    (Builtin::MathRound, Float64UnaryOp::Round),
+    (Builtin::MathTrunc, Float64UnaryOp::Trunc),
+    (Builtin::MathSign, Float64UnaryOp::Sign),
+    (Builtin::MathFround, Float64UnaryOp::Fround),
+    (Builtin::MathF16round, Float64UnaryOp::F16round),
+    (Builtin::MathSqrt, Float64UnaryOp::Sqrt),
+];
+
+/// The functions of `Math` that compiled code calls the runtime's function of
+/// doubles for, as a `CallFloat64Function`.
+const MATH_FUNCTIONS: [(Builtin, Float64Function); 22] = [
+    (Builtin::MathExp, Float64Function::Exp),
+    (Builtin::MathLog, Float64Function::Log),
+    (Builtin::MathSin, Float64Function::Sin),
+    (Builtin::MathCos, Float64Function::Cos),
+    (Builtin::MathTan, Float64Function::Tan),
+    (Builtin::MathPow, Float64Function::Pow),
+    (Builtin::MathAcos, Float64Function::Acos),
+    (Builtin::MathAcosh, Float64Function::Acosh),
+    (Builtin::MathAsin, Float64Function::Asin),
+    (Builtin::MathAsinh, Float64Function::Asinh),
+    (Builtin::MathAtan, Float64Function::Atan),
+    (Builtin::MathAtanh, Float64Function::Atanh),
+    (Builtin::MathAtan2, Float64Function::Atan2),
+    (Builtin::MathCbrt, Float64Function::Cbrt),
+    (Builtin::MathCosh, Float64Function::Cosh),
+    (Builtin::MathExpm1, Float64Function::Expm1),
+    (Builtin::MathLog1p, Float64Function::Log1p),
+    (Builtin::MathLog10, Float64Function::Log10),
+    (Builtin::MathLog2, Float64Function::Log2),
+    (Builtin::MathSinh, Float64Function::Sinh),
+    (Builtin::MathTanh, Float64Function::Tanh),
+    (Builtin::MathRandom, Float64Function::Random),
+];
+
+/// What the functions of `String.prototype` that read a character return.
+const STRING_CHARACTERS: [StringCharacter; 4] = [
+    StringCharacter::CodeUnit,
+    StringCharacter::String,
+    StringCharacter::CodePoint,
+    StringCharacter::At,
+];
 
 impl<'a> GraphBuilder<'a, '_> {
     /// Calls the packed-array splice helper without a native frame. It
@@ -115,8 +187,10 @@ impl<'a> GraphBuilder<'a, '_> {
 
     /// Builds a `Call` whose feedback saw a builtin that compiled code runs
     /// inline: a function of `Math` that computes with numbers,
-    /// `String.prototype.charAt`, `charCodeAt` and `codePointAt`, or
-    /// `String.fromCharCode`.
+    /// `String.prototype.charAt`, `charCodeAt`, `codePointAt`, `at`, `valueOf`,
+    /// `toString` and `concat`, `String.fromCharCode`, `Array.prototype.at`, or
+    /// an accessor of
+    /// `DataView.prototype`.
     /// Returns `None`, having built nothing, if it is no such call.
     pub(super) fn try_build_builtin_call(&mut self, instruction: &Instruction) -> Result<Option<Flow>, CompileFailure> {
         let Instruction::Call {
@@ -139,94 +213,106 @@ impl<'a> GraphBuilder<'a, '_> {
         {
             return Ok(None);
         }
-        let layout = &self.runtime.layout;
-        let unary_ops = [
-            (layout.builtin_math_abs, Float64UnaryOp::Abs),
-            (layout.builtin_math_floor, Float64UnaryOp::Floor),
-            (layout.builtin_math_ceil, Float64UnaryOp::Ceil),
-            (layout.builtin_math_round, Float64UnaryOp::Round),
-            (layout.builtin_math_sqrt, Float64UnaryOp::Sqrt),
-        ];
-        let functions = [
-            (layout.builtin_math_exp, Float64Function::Exp),
-            (layout.builtin_math_log, Float64Function::Log),
-            (layout.builtin_math_sin, Float64Function::Sin),
-            (layout.builtin_math_cos, Float64Function::Cos),
-            (layout.builtin_math_tan, Float64Function::Tan),
-            (layout.builtin_math_pow, Float64Function::Pow),
-        ];
-        let characters = [
-            (layout.builtin_string_prototype_char_code_at, StringCharacter::CodeUnit),
-            (layout.builtin_string_prototype_char_at, StringCharacter::String),
-            (
-                layout.builtin_string_prototype_code_point_at,
-                StringCharacter::CodePoint,
-            ),
-        ];
         // NB: Only calls with as many arguments as the builtin reads take the inline path. The code calls the
         //     builtin directly for others, which are rare, and the slow path of the inline path would not.
-        if feedback.target_builtin == Some(layout.builtin_math_random) && arguments.is_empty() {
-            return self
-                .build_math_call(Float64Function::Random, dst, callee, arguments, call_feedback)
-                .map(Some);
+        if let Some(intrinsic @ (Intrinsic::StringFromCharCode | Intrinsic::StringFromCodePoint)) =
+            feedback.target_intrinsic
+            && arguments.len() == 1
+        {
+            return self.try_build_string_from_char_code(intrinsic, call_feedback, dst, callee, arguments[0]);
         }
-        let Some(&first) = arguments.first() else {
-            return Ok(None);
-        };
-        if feedback.target_intrinsic == Some(Intrinsic::StringFromCharCode) && arguments.len() == 1 {
-            return self.try_build_string_from_char_code(call_feedback, dst, callee, first);
+        if feedback.target_intrinsic == Some(Intrinsic::StringPrototypeValueOf) {
+            return self.try_build_string_value_of(call_feedback, dst, callee, this_value);
+        }
+        if feedback.target_intrinsic == Some(Intrinsic::StringPrototypeConcat)
+            && arguments.len() <= MAX_INLINE_CONCATENATED_STRINGS
+        {
+            return self.try_build_string_concat(call_feedback, dst, callee, this_value, arguments);
         }
         let Some(builtin) = feedback.target_builtin else {
             return Ok(None);
         };
-        if let Some(&(_, op)) = unary_ops.iter().find(|(id, _)| *id == builtin)
-            && arguments.len() == 1
-        {
-            return self
-                .build_math_function(op, dst, callee, first, call_feedback)
-                .map(Some);
-        }
-        if let Some(&(_, function)) = functions.iter().find(|(id, _)| *id == builtin) {
-            let count = if function == Float64Function::Pow { 2 } else { 1 };
-            if arguments.len() != count {
+        if let Some(&(_, function)) = MATH_FUNCTIONS.iter().find(|(id, _)| *id == builtin) {
+            if arguments.len() != function.argument_count() {
                 return Ok(None);
             }
             return self
-                .build_math_call(function, dst, callee, arguments, call_feedback)
+                .build_math_call(builtin, function, dst, callee, arguments, call_feedback)
                 .map(Some);
         }
-        if let Some(&(_, character)) = characters.iter().find(|(id, _)| *id == builtin)
-            && arguments.len() == 1
+        if builtin == Builtin::MathHypot {
+            let function = match arguments.len() {
+                2 => Float64Function::Hypot2,
+                3 => Float64Function::Hypot3,
+                4 => Float64Function::Hypot4,
+                _ => return Ok(None),
+            };
+            return self
+                .build_math_call(builtin, function, dst, callee, arguments, call_feedback)
+                .map(Some);
+        }
+        // NB: Getters take an index and a byte order, and setters a value between them.
+        for (accessors, is_setter) in [(&DATA_VIEW_GETTERS, false), (&DATA_VIEW_SETTERS, true)] {
+            let Some(&(_, element)) = accessors.iter().find(|(id, _)| *id == builtin) else {
+                continue;
+            };
+            let required = 1 + usize::from(is_setter);
+            if !(required..=required + 1).contains(&arguments.len()) {
+                return Ok(None);
+            }
+            return self
+                .build_data_view_access(
+                    builtin,
+                    element,
+                    is_setter,
+                    dst,
+                    callee,
+                    this_value,
+                    arguments,
+                    call_feedback,
+                )
+                .map(Some);
+        }
+        let &[first] = arguments else {
+            return Ok(None);
+        };
+        if let Some(&(_, op)) = MATH_UNARY_OPS.iter().find(|(id, _)| *id == builtin) {
+            return self
+                .build_math_function(builtin, op, dst, callee, first, call_feedback)
+                .map(Some);
+        }
+        if builtin == Builtin::MathClz32 {
+            return self.build_math_clz32(dst, callee, first, call_feedback).map(Some);
+        }
+        if let Some(&character) = STRING_CHARACTERS
+            .iter()
+            .find(|character| character.builtin() == builtin)
         {
             return self
                 .build_string_character(character, dst, callee, this_value, first, call_feedback)
                 .map(Some);
         }
+        if builtin == Builtin::ArrayPrototypeAt {
+            return self
+                .build_array_at(dst, callee, this_value, first, call_feedback)
+                .map(Some);
+        }
         Ok(None)
     }
 
-    /// Builds `Math.<op>(argument)`, a `Call` of the builtin, for
-    /// numbers, if `callee` is the builtin of any realm. The instruction's
-    /// slow path, which calls the callee, handles everything else, or the code
-    /// exits there where that did not happen before. A site that only saw
-    /// the builtin checks that `callee` is the function it saw instead.
-    pub(super) fn build_math_function(
+    /// Starts building a `Call` of `builtin` (like a `Math` function for
+    /// numbers) inline, which continues where `callee` is the builtin of any
+    /// realm. The instruction's slow path, which calls the callee, handles
+    /// everything else, or the code exits there where that did not happen
+    /// before. A site that only saw the builtin checks that `callee` is the
+    /// function it saw instead. Returns the callee's value and the slow
+    /// paths.
+    pub(super) fn start_builtin_call(
         &mut self,
-        op: Float64UnaryOp,
-        dst: Operand,
+        builtin: Builtin,
         callee: Operand,
-        argument: Operand,
         call_feedback: u16,
-    ) -> Result<Flow, CompileFailure> {
-        let layout = &self.runtime.layout;
-        let builtin = match op {
-            Float64UnaryOp::Abs => layout.builtin_math_abs,
-            Float64UnaryOp::Floor => layout.builtin_math_floor,
-            Float64UnaryOp::Ceil => layout.builtin_math_ceil,
-            Float64UnaryOp::Round => layout.builtin_math_round,
-            Float64UnaryOp::Sqrt => layout.builtin_math_sqrt,
-            Float64UnaryOp::Negate => unreachable!("no Math function negates"),
-        };
+    ) -> Result<(NodeId, SlowPaths<'a>), CompileFailure> {
         let target = self
             .call_feedback(call_feedback)
             .and_then(|feedback| feedback.monomorphic_builtin(builtin))
@@ -235,12 +321,27 @@ impl<'a> GraphBuilder<'a, '_> {
             self.check_callee(callee, target)?;
         }
         let callee = self.read(callee)?;
-        let argument = self.read(argument)?;
         let mut slow_paths = self.start_slow_paths(Some(Repr::Tagged))?;
         self.exit_instead_of_slow_path(&mut slow_paths);
         if target.is_none() {
             self.branch_to_slow_path(&mut slow_paths, BranchCondition::Builtin(builtin), &[callee], true);
         }
+        Ok((callee, slow_paths))
+    }
+
+    /// Builds `Math.<op>(argument)`, a `Call` of the builtin, for numbers
+    /// (see `start_builtin_call()`).
+    pub(super) fn build_math_function(
+        &mut self,
+        builtin: Builtin,
+        op: Float64UnaryOp,
+        dst: Operand,
+        callee: Operand,
+        argument: Operand,
+        call_feedback: u16,
+    ) -> Result<Flow, CompileFailure> {
+        let (_, mut slow_paths) = self.start_builtin_call(builtin, callee, call_feedback)?;
+        let argument = self.read(argument)?;
         let result = if let Some(integer) = self.int32_value_of(argument) {
             self.build_int32_math_function(&mut slow_paths, op, integer)
         } else if let Some(double) = self.float64_value_of(argument) {
@@ -272,49 +373,50 @@ impl<'a> GraphBuilder<'a, '_> {
         Ok(Flow::Continue)
     }
 
+    /// Builds `Math.clz32(argument)`, a `Call` of the builtin, for numbers
+    /// (see `start_builtin_call()`): the leading zero bits of ToInt32 of the
+    /// number, whose bits are those of its ToUint32.
+    fn build_math_clz32(
+        &mut self,
+        dst: Operand,
+        callee: Operand,
+        argument: Operand,
+        call_feedback: u16,
+    ) -> Result<Flow, CompileFailure> {
+        let (_, mut slow_paths) = self.start_builtin_call(Builtin::MathClz32, callee, call_feedback)?;
+        let argument = self.read(argument)?;
+        let integer = match self.float64_value_of(argument) {
+            Some(double) => self.emit(Op::Float64ToInt32, &[double], Some(Repr::Int32)),
+            None => self.int32_of_operand_on_path(&mut slow_paths, argument, true, false),
+        };
+        let count = self.emit(Op::Int32CountLeadingZeros, &[integer], Some(Repr::Int32));
+        let result = self.emit(Op::BoxInt32, &[count], Some(Repr::Tagged));
+        let result = self
+            .join_slow_paths(slow_paths, Some(result))
+            .expect("the instruction has a value");
+        self.write(dst, result)?;
+        Ok(Flow::Continue)
+    }
+
     /// Builds `Math.<function>(arguments...)`, a `Call` of the builtin, for
-    /// numbers, like `build_math_function()`: the code
-    /// calls the runtime's function of doubles for it, which only computes,
-    /// so nothing after the call forgets what it knew. `Math.random()` takes
-    /// no number: the code draws one from the generator of the callee's
-    /// realm, which changes nothing but the state of that generator.
+    /// numbers (see `start_builtin_call()`): the code calls the runtime's
+    /// function of doubles for it, which only computes, so nothing after
+    /// the call forgets what it knew. `Math.random()` takes no number: the
+    /// code draws one from the generator of the callee's realm, which
+    /// changes nothing but the state of that generator.
     pub(super) fn build_math_call(
         &mut self,
+        builtin: Builtin,
         function: Float64Function,
         dst: Operand,
         callee: Operand,
         arguments: &[Operand],
         call_feedback: u16,
     ) -> Result<Flow, CompileFailure> {
-        let layout = &self.runtime.layout;
-        let builtin = match function {
-            Float64Function::Exp => layout.builtin_math_exp,
-            Float64Function::Log => layout.builtin_math_log,
-            Float64Function::Sin => layout.builtin_math_sin,
-            Float64Function::Cos => layout.builtin_math_cos,
-            Float64Function::Tan => layout.builtin_math_tan,
-            Float64Function::Pow => layout.builtin_math_pow,
-            Float64Function::Random => layout.builtin_math_random,
-        };
-        let target = self
-            .call_feedback(call_feedback)
-            .and_then(|feedback| feedback.monomorphic_builtin(builtin))
-            .filter(|_| self.may_speculate(ExitKind::BadCallTarget));
-        if let Some(target) = target {
-            self.check_callee(callee, target)?;
-        }
-        let callee = self.read(callee)?;
-        let mut values = self.node_list();
-        for argument in arguments {
-            values.push(self.read(*argument)?);
-        }
-        let mut slow_paths = self.start_slow_paths(Some(Repr::Tagged))?;
-        self.exit_instead_of_slow_path(&mut slow_paths);
-        if target.is_none() {
-            self.branch_to_slow_path(&mut slow_paths, BranchCondition::Builtin(builtin), &[callee], true);
-        }
+        let (callee, mut slow_paths) = self.start_builtin_call(builtin, callee, call_feedback)?;
         let mut numbers = self.node_list();
-        for &value in &values {
+        for argument in arguments {
+            let value = self.read(*argument)?;
             numbers.push(self.float64_of_number(&mut slow_paths, value));
         }
         if function == Float64Function::Random {
@@ -323,7 +425,6 @@ impl<'a> GraphBuilder<'a, '_> {
         }
         let result = self.emit(Op::CallFloat64Function { function }, &numbers, Some(Repr::Float64));
         self.release_node_list(numbers);
-        self.release_node_list(values);
         let result = self.emit(Op::BoxFloat64, &[result], Some(Repr::Tagged));
         let result = self
             .join_slow_paths(slow_paths, Some(result))
@@ -431,9 +532,10 @@ impl<'a> GraphBuilder<'a, '_> {
 
     /// The tagged result of `Math.<op>(integer)` of a `Repr::Int32`
     /// `integer`: itself for the functions that round, where it may stand
-    /// for the result (see `may_stand_for_result()`), and the absolute
-    /// value but for the smallest int32, whose absolute value is no int32
-    /// and goes to a slow path of `slow_paths`.
+    /// for the result (see `may_stand_for_result()`), the integer clamped
+    /// to -1 and 1 for its sign, and the absolute value but for the
+    /// smallest int32, whose absolute value is no int32 and goes to a slow
+    /// path of `slow_paths`.
     fn build_int32_math_function(
         &mut self,
         slow_paths: &mut SlowPaths<'a>,
@@ -441,7 +543,7 @@ impl<'a> GraphBuilder<'a, '_> {
         integer: NodeId,
     ) -> NodeId {
         match op {
-            Float64UnaryOp::Floor | Float64UnaryOp::Ceil | Float64UnaryOp::Round
+            Float64UnaryOp::Floor | Float64UnaryOp::Ceil | Float64UnaryOp::Round | Float64UnaryOp::Trunc
                 if crate::passes::may_stand_for_result(&self.graph, integer) =>
             {
                 self.tagged(integer)
@@ -451,6 +553,12 @@ impl<'a> GraphBuilder<'a, '_> {
                 let zero = self.int32_constant(0);
                 let negated = self.int32_binary(BinaryOp::Sub, zero, integer);
                 let result = self.emit(Op::Int32Max, &[integer, negated], Some(Repr::Int32));
+                self.tagged(result)
+            }
+            Float64UnaryOp::Sign => {
+                let (one, minus_one) = (self.int32_constant(1), self.int32_constant(-1));
+                let at_most_one = self.emit(Op::Int32Min, &[integer, one], Some(Repr::Int32));
+                let result = self.emit(Op::Int32Max, &[at_most_one, minus_one], Some(Repr::Int32));
                 self.tagged(result)
             }
             Float64UnaryOp::Abs => {
@@ -465,10 +573,13 @@ impl<'a> GraphBuilder<'a, '_> {
                 self.tagged(result)
             }
             Float64UnaryOp::Sqrt
+            | Float64UnaryOp::Fround
+            | Float64UnaryOp::F16round
             | Float64UnaryOp::Negate
             | Float64UnaryOp::Floor
             | Float64UnaryOp::Ceil
-            | Float64UnaryOp::Round => {
+            | Float64UnaryOp::Round
+            | Float64UnaryOp::Trunc => {
                 let double = self.int32_to_float64(integer);
                 let result = self.emit(Op::Float64Unary { op }, &[double], Some(Repr::Float64));
                 self.emit(Op::BoxFloat64, &[result], Some(Repr::Tagged))
@@ -492,12 +603,7 @@ impl<'a> GraphBuilder<'a, '_> {
         argument: Operand,
         call_feedback: u16,
     ) -> Result<Flow, CompileFailure> {
-        let layout = &self.runtime.layout;
-        let builtin = match character {
-            StringCharacter::CodeUnit => layout.builtin_string_prototype_char_code_at,
-            StringCharacter::String => layout.builtin_string_prototype_char_at,
-            StringCharacter::CodePoint => layout.builtin_string_prototype_code_point_at,
-        };
+        let builtin = character.builtin();
         let callee = self.read(callee)?;
         let string = self.read(this_value)?;
         let index = self.read(argument)?;
@@ -521,15 +627,88 @@ impl<'a> GraphBuilder<'a, '_> {
             self.write(dst, result)?;
             return Ok(Flow::Continue);
         }
-        let code_unit = self.string_code_unit(&mut slow_paths, string, index);
+        let code_unit = self.string_code_unit(&mut slow_paths, string, index, character == StringCharacter::At);
         let result = match character {
             StringCharacter::CodeUnit => self.emit(Op::BoxInt32, &[code_unit], Some(Repr::Tagged)),
-            StringCharacter::String => self.ascii_character_string(&mut slow_paths, code_unit),
+            StringCharacter::String | StringCharacter::At => self.ascii_character_string(&mut slow_paths, code_unit),
             StringCharacter::CodePoint => unreachable!("code points are built above"),
         };
         let result = self
             .join_slow_paths(slow_paths, Some(result))
             .expect("the instruction has a value");
+        self.write(dst, result)?;
+        Ok(Flow::Continue)
+    }
+
+    /// Builds `this_value.at(argument)`, a `Call` of
+    /// `Array.prototype.at`, for arrays with packed or holey elements and
+    /// int32 indices, if `callee` is the builtin of any realm: an index
+    /// that is negative counts from the end of the array, an element that
+    /// the array has is the result, and an index outside the array gives
+    /// `undefined`, which the builtin returns without a Get. The
+    /// instruction's slow path, which calls the callee, handles everything
+    /// else, like holes and elements past the capacity, whose Get reads the
+    /// prototype chain.
+    fn build_array_at(
+        &mut self,
+        dst: Operand,
+        callee: Operand,
+        this_value: Operand,
+        argument: Operand,
+        call_feedback: u16,
+    ) -> Result<Flow, CompileFailure> {
+        let builtin = Builtin::ArrayPrototypeAt;
+        let callee = self.read(callee)?;
+        let object = self.read(this_value)?;
+        let index = self.read(argument)?;
+        // NB: A callee that is the constant the site saw is the builtin.
+        let is_builtin = self
+            .call_feedback(call_feedback)
+            .and_then(|feedback| feedback.monomorphic_builtin(builtin))
+            .is_some_and(|target| self.graph.constant_value(callee) == Some(self.boxed_object(target)));
+        let mut slow_paths = self.start_slow_paths(Some(Repr::Tagged))?;
+        if !is_builtin {
+            self.branch_to_slow_path(&mut slow_paths, BranchCondition::Builtin(builtin), &[callee], true);
+        }
+        let index = self.int32_or_slow_path(&mut slow_paths, index);
+        // NB: Arrays have a magical length, which is their length. Their elements of these kinds are own data
+        //     properties, which a Get reads without running code.
+        let kind = ElementsKind::Holey;
+        let object = self.branch_to_slow_path(&mut slow_paths, BranchCondition::ElementsKind(kind), &[object], true);
+        let address = self.cell_address(object);
+        let address = self.branch_to_slow_path(&mut slow_paths, BranchCondition::MagicalLength, &[address], true);
+        let length = self.emit(Op::LoadElementsLength, &[address], Some(Repr::Int32));
+        // NB: Lengths of 2^31 or more are negative as int32 values, and take the slow path, so that the sum below
+        //     stays an int32 and the unsigned comparisons with the length are comparisons of numbers.
+        let zero = self.int32_constant(0);
+        let length = self.branch_to_slow_path(
+            &mut slow_paths,
+            BranchCondition::Int32(Comparison::GreaterThanEquals),
+            &[length, zero],
+            true,
+        );
+        // NB: The length where the index is negative (all of whose bits its sign makes), and 0 otherwise.
+        let thirty_one = self.int32_constant(31);
+        let sign = self.int32_binary(BinaryOp::RightShift, index, thirty_one);
+        let offset = self.int32_binary(BinaryOp::BitwiseAnd, sign, length);
+        let index = self.emit(
+            Op::Int32WrappingBinary { op: BinaryOp::Add },
+            &[index, offset],
+            Some(Repr::Int32),
+        );
+        let (storage, bound) = self.element_storage_and_bound(kind, address);
+        let (inside, outside) = self.branch_both_ways(BranchCondition::IndexInBounds, &[index, bound]);
+        self.block = outside;
+        self.branch_to_slow_path(&mut slow_paths, BranchCondition::IndexInBounds, &[index, length], false);
+        let undefined = self.constant(crate::ir::value::UNDEFINED);
+        self.end_hot_path(&mut slow_paths, &[undefined]);
+        self.block = inside;
+        let index = self.refine(BranchCondition::IndexInBounds, true, &[index, bound]);
+        let element = self.load_element(kind, storage, index);
+        let element = self.tagged(element);
+        let element = self.branch_if_empty(&mut slow_paths, element);
+        self.end_hot_path(&mut slow_paths, &[element]);
+        let result = self.join_hot_paths(slow_paths).expect("the instruction has a value");
         self.write(dst, result)?;
         Ok(Flow::Continue)
     }
@@ -593,12 +772,34 @@ impl<'a> GraphBuilder<'a, '_> {
 
     /// The code unit at `index`, a `Repr::Int32`, of the tagged `string`,
     /// taking a slow path of `slow_paths` unless it is a string whose
-    /// characters can be read and the index is in its bounds.
-    pub(super) fn string_code_unit(&mut self, slow_paths: &mut SlowPaths<'a>, string: NodeId, index: NodeId) -> NodeId {
+    /// characters can be read and the index is in its bounds. Where
+    /// `relative`, a negative index counts from the end of the string, like
+    /// `String.prototype.at` takes it.
+    pub(super) fn string_code_unit(
+        &mut self,
+        slow_paths: &mut SlowPaths<'a>,
+        string: NodeId,
+        index: NodeId,
+        relative: bool,
+    ) -> NodeId {
         let string = self.branch_to_slow_path(slow_paths, BranchCondition::String, &[string], true);
         let address = self.emit(Op::StringAddress, &[string], Some(Repr::Pointer));
         let readable = self.branch_to_slow_path(slow_paths, BranchCondition::ResolvedString, &[address], true);
         let length = self.string_length_bounding_indices(slow_paths, address);
+        let index = if relative {
+            // NB: The length where the index is negative (all of whose bits its sign makes), and 0 otherwise. The sum
+            //     of a negative int32 and a length below 2^31 is an int32.
+            let thirty_one = self.int32_constant(31);
+            let sign = self.int32_binary(BinaryOp::RightShift, index, thirty_one);
+            let offset = self.int32_binary(BinaryOp::BitwiseAnd, sign, length);
+            self.emit(
+                Op::Int32WrappingBinary { op: BinaryOp::Add },
+                &[index, offset],
+                Some(Repr::Int32),
+            )
+        } else {
+            index
+        };
         let index = self.branch_to_slow_path(slow_paths, BranchCondition::IndexInBounds, &[index, length], true);
         self.emit(Op::LoadStringCodeUnit, &[readable, index], Some(Repr::Int32))
     }
@@ -711,6 +912,145 @@ impl<'a> GraphBuilder<'a, '_> {
         self.join_blocks(&[hot, cold]);
         let length = self.add_phi(&[new_length, pushed]);
         self.write(*dst, length)?;
+        Ok(Some(Flow::Continue))
+    }
+
+    /// Builds `array.pop()`, a `Call` whose callee is known to be
+    /// `Array.prototype.pop`, for arrays that `Array.prototype.push` appends
+    /// to without any observable step, and exits for anything else: an empty
+    /// array gives `undefined`, and packed elements give their last one,
+    /// which the code takes where the runtime keeps the elements. Where it
+    /// would give memory back, which it does for elements with a capacity
+    /// above `RuntimeLayout::indexed_elements_max_cell_capacity` that keep a
+    /// third of it or less in use, and for arrays without indexed storage
+    /// whose length is not 0, the call's slow path runs. Returns `None`,
+    /// having built nothing, if it is not such a call.
+    pub(super) fn try_build_array_pop(&mut self, instruction: &Instruction) -> Result<Option<Flow>, CompileFailure> {
+        let Instruction::Call {
+            dst,
+            callee,
+            this_value,
+            ..
+        } = *instruction
+        else {
+            return Ok(None);
+        };
+        if !self.may_speculate(ExitKind::SlowPath)
+            || self.holds_virtual_arguments(this_value)
+            || self.constant_intrinsic(callee) != Some(Intrinsic::ArrayPrototypePop)
+        {
+            return Ok(None);
+        }
+        let receiver = self.read(this_value)?;
+        let mut slow_paths = self.start_slow_paths(Some(Repr::Tagged))?;
+        self.embed(self.runtime.array_prototype);
+        self.embed(self.runtime.object_prototype);
+        let receiver = self.emit_checked(Op::CheckAppendableArray, &[receiver], Some(Repr::Tagged));
+        let array = self.cell_address(receiver);
+        let length = self.emit(Op::LoadElementsLength, &[array], Some(Repr::Int32));
+        let zero = self.int32_constant(0);
+        let (empty, not_empty) =
+            self.branch_both_ways(BranchCondition::Int32(Comparison::StrictlyEquals), &[length, zero]);
+        self.block = empty;
+        let undefined = self.constant(crate::ir::value::UNDEFINED);
+        self.end_hot_path(&mut slow_paths, &[undefined]);
+
+        self.block = not_empty;
+        let one = self.int32_constant(1);
+        let new_length = self.emit(
+            Op::Int32WrappingBinary { op: BinaryOp::Sub },
+            &[length, one],
+            Some(Repr::Int32),
+        );
+        // NB: The last element is below the capacity of packed elements, which is 0 without indexed storage.
+        let capacity = self.emit(Op::LoadElementsCapacity, &[array], Some(Repr::Int32));
+        let new_length = self.branch_to_slow_path(
+            &mut slow_paths,
+            BranchCondition::IndexInBounds,
+            &[new_length, capacity],
+            true,
+        );
+        // NB: The runtime keeps elements whose capacity is at most the maximum capacity of a cell, and elements that
+        //     keep more than a third of their capacity (`new_length <= capacity / 3` is `capacity - 2 * new_length
+        //     >= new_length`, which cannot overflow, as `new_length` is below `capacity`).
+        let max_cell_capacity = self
+            .int32_constant(i32::try_from(self.runtime.layout.indexed_elements_max_cell_capacity).unwrap_or(i32::MAX));
+        let (small, large) = self.branch_both_ways(
+            BranchCondition::Int32(Comparison::LessThanEquals),
+            &[capacity, max_cell_capacity],
+        );
+        self.block = large;
+        let rest = self.emit(
+            Op::Int32WrappingBinary { op: BinaryOp::Sub },
+            &[capacity, new_length],
+            Some(Repr::Int32),
+        );
+        let rest = self.emit(
+            Op::Int32WrappingBinary { op: BinaryOp::Sub },
+            &[rest, new_length],
+            Some(Repr::Int32),
+        );
+        self.branch_to_slow_path(
+            &mut slow_paths,
+            BranchCondition::Int32(Comparison::LessThan),
+            &[rest, new_length],
+            true,
+        );
+        let large = self.block;
+        self.join_blocks(&[small, large]);
+        let element = self.emit(Op::PopElement, &[array, new_length], Some(Repr::Tagged));
+        let result = self
+            .join_slow_paths(slow_paths, Some(element))
+            .expect("the call has a value");
+        self.write(dst, result)?;
+        Ok(Some(Flow::Continue))
+    }
+
+    /// Builds `object.isPrototypeOf(value)`, a `Call` of
+    /// `Object.prototype.isPrototypeOf`, if the site saw only it, as a walk
+    /// of the prototype chain of `value` (see `Op::HasInPrototypeChain`):
+    /// false where `value` is no object, and whether `object` is in its
+    /// chain otherwise. The walk exits where the `this` value is no object,
+    /// and where an object of the chain does not have the ordinary
+    /// `[[GetPrototypeOf]]`. Returns `None`, having built nothing, if the
+    /// `Call` is no such call.
+    pub(super) fn try_build_is_prototype_of(
+        &mut self,
+        instruction: &Instruction,
+    ) -> Result<Option<Flow>, CompileFailure> {
+        let Instruction::Call {
+            call_feedback,
+            dst,
+            callee,
+            this_value,
+            arguments,
+            ..
+        } = *instruction
+        else {
+            return Ok(None);
+        };
+        let Some((target, Intrinsic::ObjectPrototypeIsPrototypeOf)) = self
+            .call_feedback(call_feedback)
+            .and_then(|feedback| feedback.monomorphic_intrinsic())
+        else {
+            return Ok(None);
+        };
+        let Some(&argument) = arguments.first() else {
+            return Ok(None);
+        };
+        if self.holds_virtual_arguments(this_value)
+            || self.holds_virtual_arguments(argument)
+            || !self.may_speculate(ExitKind::BadCallTarget)
+            || !self.may_speculate(ExitKind::BadType)
+        {
+            return Ok(None);
+        }
+        self.check_callee(callee, target)?;
+        let object = self.read(this_value)?;
+        let value = self.read(argument)?;
+        let result = self.emit_checked(Op::HasInPrototypeChain, &[value, object], Some(Repr::Bool));
+        let boolean = self.emit(Op::BoxBool, &[result], Some(Repr::Tagged));
+        self.write(dst, boolean)?;
         Ok(Some(Flow::Continue))
     }
 
@@ -842,7 +1182,18 @@ impl<'a> GraphBuilder<'a, '_> {
         Ok(Some(Flow::Continue))
     }
 
-    pub(super) fn try_build_is_nan(&mut self, instruction: &Instruction) -> Result<Option<Flow>, CompileFailure> {
+    /// Builds `isNaN(value)`, `isFinite(value)`, `Number.isNaN(value)`,
+    /// `Number.isFinite(value)`, `Number.isInteger(value)` and
+    /// `Number.isSafeInteger(value)`, a `Call` of the builtin, if the site saw
+    /// only it. The global functions apply ToNumber, and exit before
+    /// coercing a non-number. The others never coerce and return false for
+    /// non-numbers: `Number.isNaN` tells them apart by its bits, and the
+    /// others branch on numbers. Returns `None`, having built nothing, if the
+    /// `Call` is no such call.
+    pub(super) fn try_build_number_predicate(
+        &mut self,
+        instruction: &Instruction,
+    ) -> Result<Option<Flow>, CompileFailure> {
         let Instruction::Call {
             call_feedback,
             dst,
@@ -853,7 +1204,15 @@ impl<'a> GraphBuilder<'a, '_> {
         else {
             return Ok(None);
         };
-        let Some((target, intrinsic @ (Intrinsic::GlobalIsNaN | Intrinsic::NumberIsNaN))) = self
+        let Some((
+            target,
+            intrinsic @ (Intrinsic::GlobalIsNaN
+            | Intrinsic::NumberIsNaN
+            | Intrinsic::GlobalIsFinite
+            | Intrinsic::NumberIsFinite
+            | Intrinsic::NumberIsInteger
+            | Intrinsic::NumberIsSafeInteger),
+        )) = self
             .call_feedback(call_feedback)
             .and_then(|feedback| feedback.monomorphic_intrinsic())
         else {
@@ -866,32 +1225,235 @@ impl<'a> GraphBuilder<'a, '_> {
             return Ok(None);
         }
         let value = self.read_value(argument)?;
-        if intrinsic == Intrinsic::GlobalIsNaN
-            && (!self.may_speculate(ExitKind::BadType) || !self.may_be_number(&[value]))
-        {
+        let is_known_number = self.int32_value_of(value).is_some() || self.float64_value_of(value).is_some();
+        let coerces = matches!(intrinsic, Intrinsic::GlobalIsNaN | Intrinsic::GlobalIsFinite);
+        if coerces && !is_known_number && (!self.may_speculate(ExitKind::BadType) || !self.may_be_number(&[value])) {
             return Ok(None);
         }
         self.check_callee(callee, target)?;
+        // NB: Int32 values are finite, integral and safe.
+        let int32_result = u64::from(intrinsic != Intrinsic::GlobalIsNaN && intrinsic != Intrinsic::NumberIsNaN);
         let result = if self.int32_value_of(value).is_some() {
-            self.typed_constant(0, Repr::Bool)
-        } else if intrinsic == Intrinsic::GlobalIsNaN || self.float64_value_of(value).is_some() {
-            // The global function applies ToNumber. Exit before coercing a non-number.
-            let number = self.number(value);
-            self.emit(
-                Op::Float64Compare {
-                    comparison: Comparison::StrictlyInequals,
-                },
-                &[number, number],
-                Some(Repr::Bool),
-            )
-        } else {
+            self.typed_constant(int32_result, Repr::Bool)
+        } else if intrinsic == Intrinsic::NumberIsNaN && self.float64_value_of(value).is_none() {
             // Number.isNaN never coerces its argument. Only the canonical NaN has these bits.
             let value = self.tagged(value);
             let nan = self.constant(crate::ir::value::CANONICAL_NAN);
             self.emit(Op::TaggedEquals { equal: true }, &[value, nan], Some(Repr::Bool))
+        } else if !coerces && self.float64_value_of(value).is_none() {
+            // The other Number functions never coerce their argument either, and return false for non-numbers.
+            let value = self.tagged(value);
+            let (int32, other) = self.branch_both_ways(BranchCondition::Int32Value, &[value]);
+            self.block = other;
+            let (double, not_number) = self.branch_both_ways(BranchCondition::Double, &[value]);
+            self.block = double;
+            let number = self.refine(BranchCondition::Double, true, &[value]);
+            let number = self.emit(Op::UnboxDouble, &[number], Some(Repr::Float64));
+            let double_result = self.build_number_predicate(intrinsic, number);
+            let double = self.block;
+            self.join_blocks(&[int32, double, not_number]);
+            let int32_result = self.typed_constant(int32_result, Repr::Bool);
+            let falsity = self.typed_constant(0, Repr::Bool);
+            let result = self.add_phi(&[int32_result, double_result, falsity]);
+            self.graph.nodes[result.index()].repr = Some(Repr::Bool);
+            result
+        } else {
+            let number = self.number(value);
+            self.build_number_predicate(intrinsic, number)
         };
         let boolean = self.emit(Op::BoxBool, &[result], Some(Repr::Tagged));
         self.write(dst, boolean)?;
+        Ok(Some(Flow::Continue))
+    }
+
+    /// The `Repr::Bool` result of the number predicate `intrinsic` (see
+    /// `try_build_number_predicate()`) of the `Repr::Float64` `number`.
+    fn build_number_predicate(&mut self, intrinsic: Intrinsic, number: NodeId) -> NodeId {
+        let compare = |this: &mut Self, comparison, lhs, rhs| {
+            this.emit(Op::Float64Compare { comparison }, &[lhs, rhs], Some(Repr::Bool))
+        };
+        let zero = self.typed_constant(0.0_f64.to_bits(), Repr::Float64);
+        match intrinsic {
+            Intrinsic::GlobalIsNaN | Intrinsic::NumberIsNaN => {
+                compare(self, Comparison::StrictlyInequals, number, number)
+            }
+            // NB: The difference of a number and itself is 0, but NaN for infinities and NaN.
+            Intrinsic::GlobalIsFinite | Intrinsic::NumberIsFinite => {
+                let difference = self.emit(
+                    Op::Float64Binary { op: BinaryOp::Sub },
+                    &[number, number],
+                    Some(Repr::Float64),
+                );
+                compare(self, Comparison::StrictlyEquals, difference, zero)
+            }
+            // NB: The difference of the truncation of a finite number and the number is 0 where it is integral, and
+            //     NaN for infinities and NaN.
+            Intrinsic::NumberIsInteger | Intrinsic::NumberIsSafeInteger => {
+                let truncated = self.emit(
+                    Op::Float64Unary {
+                        op: Float64UnaryOp::Trunc,
+                    },
+                    &[number],
+                    Some(Repr::Float64),
+                );
+                let difference = self.emit(
+                    Op::Float64Binary { op: BinaryOp::Sub },
+                    &[truncated, number],
+                    Some(Repr::Float64),
+                );
+                let is_integral = compare(self, Comparison::StrictlyEquals, difference, zero);
+                if intrinsic == Intrinsic::NumberIsInteger {
+                    return is_integral;
+                }
+                let magnitude = self.emit(
+                    Op::Float64Unary {
+                        op: Float64UnaryOp::Abs,
+                    },
+                    &[number],
+                    Some(Repr::Float64),
+                );
+                let max_safe_integer = self.typed_constant(MAX_SAFE_INTEGER.to_bits(), Repr::Float64);
+                let is_safe = compare(self, Comparison::LessThanEquals, magnitude, max_safe_integer);
+                let [is_integral, is_safe] =
+                    [is_integral, is_safe].map(|bool| self.emit(Op::BoolToInt32, &[bool], Some(Repr::Int32)));
+                let both = self.emit(
+                    Op::Int32Binary {
+                        op: BinaryOp::BitwiseAnd,
+                    },
+                    &[is_integral, is_safe],
+                    Some(Repr::Int32),
+                );
+                let zero = self.int32_constant(0);
+                self.emit(
+                    Op::Int32Compare {
+                        comparison: Comparison::StrictlyInequals,
+                    },
+                    &[both, zero],
+                    Some(Repr::Bool),
+                )
+            }
+            _ => unreachable!("only number predicates are built here"),
+        }
+    }
+
+    /// Builds `parseInt(string, radix)`, a `Call` of the builtin (which is
+    /// also `Number.parseInt`), if the site saw only it. ToString of an
+    /// int32 is its decimal digits, which parse back to it in radix 10 (or
+    /// 0, which stands for 10). ToString of a double whose magnitude is at
+    /// least 1e-6 and below 1e21 is its shortest decimal notation without
+    /// an exponent, whose digits before the point are those of its
+    /// truncation, so that is the result (-0 where the double is between -1
+    /// and -0, as for the string "-0.5"). Strings are parsed by the runtime
+    /// (`Intrinsic::ParseIntOfString`) in any radix. Everything else exits,
+    /// or takes the call's slow path where that exit happened before.
+    /// Returns `None`, having built nothing, if the `Call` is no such call.
+    pub(super) fn try_build_parse_int(&mut self, instruction: &Instruction) -> Result<Option<Flow>, CompileFailure> {
+        let Instruction::Call {
+            call_feedback,
+            dst,
+            callee,
+            arguments,
+            ..
+        } = *instruction
+        else {
+            return Ok(None);
+        };
+        let Some(feedback) = self.call_feedback(call_feedback) else {
+            return Ok(None);
+        };
+        let Some((target, Intrinsic::GlobalParseInt)) = feedback.monomorphic_intrinsic() else {
+            return Ok(None);
+        };
+        // NB: The runtime helper runs in the realm of the calling code.
+        let realm = self
+            .function
+            .executable
+            .function
+            .map_or(self.runtime.realm, |function| function.realm);
+        if arguments.is_empty()
+            || arguments.len() > 2
+            || arguments.iter().any(|operand| self.holds_virtual_arguments(*operand))
+            || feedback.native_call.map(|native| native.realm) != Some(realm)
+            || !self.may_speculate(ExitKind::BadCallTarget)
+        {
+            return Ok(None);
+        }
+        self.check_callee(callee, target)?;
+        let mut slow_paths = self.start_slow_paths(Some(Repr::Tagged))?;
+        self.exit_instead_of_slow_path(&mut slow_paths);
+        let value = self.read(arguments[0])?;
+        let (radix, constant_radix) = match arguments.get(1) {
+            Some(radix) => {
+                let radix = self.read(*radix)?;
+                let constant = self.int32_constant_of(radix);
+                (self.int32_or_slow_path(&mut slow_paths, radix), constant)
+            }
+            None => (self.int32_constant(0), Some(0)),
+        };
+        // NB: Whether the radix is 10, where it is a constant.
+        let decimal = constant_radix.map(|radix| matches!(radix, 0 | 10));
+        if decimal != Some(false) {
+            let ten = self.int32_constant(10);
+            let radix_condition = BranchCondition::Int32(Comparison::StrictlyEquals);
+            let (int32, other) = self.branch_both_ways(BranchCondition::Int32Value, &[value]);
+            self.block = int32;
+            let integer = self.refine(BranchCondition::Int32Value, true, &[value]);
+            if decimal.is_none() {
+                self.branch_to_slow_path(&mut slow_paths, radix_condition, &[radix, ten], true);
+            }
+            self.end_hot_path(&mut slow_paths, &[integer]);
+
+            self.block = other;
+            let (double, other) = self.branch_both_ways(BranchCondition::Double, &[value]);
+            self.block = double;
+            let number = self.refine(BranchCondition::Double, true, &[value]);
+            if decimal.is_none() {
+                self.branch_to_slow_path(&mut slow_paths, radix_condition, &[radix, ten], true);
+            }
+            let number = self.emit(Op::UnboxDouble, &[number], Some(Repr::Float64));
+            let magnitude = self.emit(
+                Op::Float64Unary {
+                    op: Float64UnaryOp::Abs,
+                },
+                &[number],
+                Some(Repr::Float64),
+            );
+            // NB: NaN fails both comparisons.
+            for (comparison, bound) in [
+                (Comparison::GreaterThanEquals, 1e-6_f64),
+                (Comparison::LessThan, 1e21_f64),
+            ] {
+                let bound = self.typed_constant(bound.to_bits(), Repr::Float64);
+                self.branch_to_slow_path(
+                    &mut slow_paths,
+                    BranchCondition::Float64(comparison),
+                    &[magnitude, bound],
+                    true,
+                );
+            }
+            let truncated = self.emit(
+                Op::Float64Unary {
+                    op: Float64UnaryOp::Trunc,
+                },
+                &[number],
+                Some(Repr::Float64),
+            );
+            let result = self.emit(Op::BoxFloat64, &[truncated], Some(Repr::Tagged));
+            self.end_hot_path(&mut slow_paths, &[result]);
+            self.block = other;
+        }
+        let string = self.branch_to_slow_path(&mut slow_paths, BranchCondition::String, &[value], true);
+        let result = self.emit(
+            Op::CallIntrinsic {
+                intrinsic: Intrinsic::ParseIntOfString,
+            },
+            &[string, radix],
+            Some(Repr::Tagged),
+        );
+        let result = self
+            .join_slow_paths(slow_paths, Some(result))
+            .expect("calls have a value");
+        self.write(dst, result)?;
         Ok(Some(Flow::Continue))
     }
 
@@ -972,6 +1534,98 @@ impl<'a> GraphBuilder<'a, '_> {
         Ok(Some(Flow::Continue))
     }
 
+    /// Builds a `Call` of `Date.now` or a getter of `Date.prototype` (of
+    /// which `getTime` is `valueOf` too), if the site saw only that builtin,
+    /// without a native frame: the code reads the system clock like
+    /// `Date.now` does, or loads the time value of a Date object, and calls
+    /// the function the builtin computes its result from it with. The
+    /// builtins of every realm do the same, and take the Date objects of
+    /// every realm. A `this` value that is no Date object exits, where that
+    /// did not happen at the site before, and takes the slow path
+    /// otherwise, which calls the builtin and throws. Returns `None`, having
+    /// built nothing, if it is no such call.
+    pub(super) fn try_build_date_call(&mut self, instruction: &Instruction) -> Result<Option<Flow>, CompileFailure> {
+        let Instruction::Call {
+            call_feedback,
+            dst,
+            callee,
+            this_value,
+            ..
+        } = *instruction
+        else {
+            return Ok(None);
+        };
+        let Some((
+            target,
+            intrinsic @ (Intrinsic::DateNow | Intrinsic::DatePrototypeGetTime | Intrinsic::DatePrototypeGetter(_)),
+        )) = self
+            .call_feedback(call_feedback)
+            .and_then(|feedback| feedback.monomorphic_intrinsic())
+        else {
+            return Ok(None);
+        };
+        if !self.may_speculate(ExitKind::BadCallTarget) || self.holds_virtual_arguments(this_value) {
+            return Ok(None);
+        }
+        self.check_callee(callee, target)?;
+        if intrinsic == Intrinsic::DateNow {
+            let function = Float64Function::DateNow;
+            let now = self.emit(Op::CallFloat64Function { function }, &[], Some(Repr::Float64));
+            let result = self.emit(Op::BoxFloat64, &[now], Some(Repr::Tagged));
+            self.write(dst, result)?;
+            return Ok(Some(Flow::Continue));
+        }
+        let mut slow_paths = self.start_slow_paths(Some(Repr::Tagged))?;
+        let value = self.read(this_value)?;
+        let date = if self.may_speculate(ExitKind::BadType) {
+            self.emit_checked(Op::CheckDate, &[value], Some(Repr::Tagged))
+        } else {
+            self.branch_to_slow_path(&mut slow_paths, BranchCondition::Date, &[value], true)
+        };
+        let address = self.cell_address(date);
+        let mut number = self.emit(Op::LoadDateValue, &[address], Some(Repr::Float64));
+        if let Intrinsic::DatePrototypeGetter(getter) = intrinsic {
+            let function = Float64Function::DateGetter(getter);
+            number = self.emit(Op::CallFloat64Function { function }, &[number], Some(Repr::Float64));
+        }
+        let result = self.emit(Op::BoxFloat64, &[number], Some(Repr::Tagged));
+        let result = self
+            .join_slow_paths(slow_paths, Some(result))
+            .expect("calls have a value");
+        self.write(dst, result)?;
+        Ok(Some(Flow::Continue))
+    }
+
+    /// Builds a `Call` of a builtin that returns its `this` value
+    /// (`Intrinsic::ReturnsThisValue`), like `%IteratorPrototype%[@@iterator]`,
+    /// if the site saw only it: the `this` value, whatever it is, after the
+    /// check of the callee. Returns `None`, having built nothing, if the
+    /// `Call` is no such call.
+    pub(super) fn try_build_this_value_call(
+        &mut self,
+        instruction: &Instruction,
+    ) -> Result<Option<Flow>, CompileFailure> {
+        let Instruction::Call {
+            call_feedback,
+            dst,
+            callee,
+            this_value,
+            ..
+        } = *instruction
+        else {
+            return Ok(None);
+        };
+        if self.peek_intrinsic_callee(call_feedback) != Some(Intrinsic::ReturnsThisValue)
+            || self.holds_virtual_arguments(this_value)
+            || self.checked_intrinsic_callee(call_feedback, callee)?.is_none()
+        {
+            return Ok(None);
+        }
+        let value = self.read(this_value)?;
+        self.write(dst, value)?;
+        Ok(Some(Flow::Continue))
+    }
+
     /// The intrinsic a call site's feedback saw as its single callee, with
     /// the code checking that `callee` is still that function. Returns `None`,
     /// having built nothing, if the site saw another callee.
@@ -986,7 +1640,7 @@ impl<'a> GraphBuilder<'a, '_> {
         let Some((target, intrinsic)) = feedback.monomorphic_intrinsic() else {
             return Ok(None);
         };
-        if !self.may_speculate(ExitKind::SlowPath) || !self.may_speculate(ExitKind::BadCallTarget) {
+        if !self.may_speculate(ExitKind::BadCallTarget) {
             return Ok(None);
         }
         self.check_callee(callee, target)?;
@@ -1011,6 +1665,59 @@ impl<'a> GraphBuilder<'a, '_> {
             None,
         );
         Ok(())
+    }
+
+    /// Builds `new Object()` of the `Object` constructor, if the site saw
+    /// only it, and that of the realm of the code: since the constructor is
+    /// its own NewTarget, it makes what an empty object literal of the code
+    /// makes, `OrdinaryObjectCreate(%Object.prototype%)`. Returns `None`,
+    /// having built nothing, if the construct is no such construct.
+    pub(super) fn try_build_object_construct(
+        &mut self,
+        instruction: &Instruction,
+    ) -> Result<Option<Flow>, CompileFailure> {
+        let Instruction::CallConstruct {
+            call_feedback,
+            dst,
+            callee,
+            arguments: &[],
+            ..
+        } = *instruction
+        else {
+            return Ok(None);
+        };
+        if self.peek_intrinsic_callee(call_feedback) != Some(Intrinsic::ObjectConstructor) {
+            return Ok(None);
+        }
+        let realm = self
+            .function
+            .executable
+            .function
+            .map_or(self.runtime.realm, |function| function.realm);
+        let Some(new_object_shape) = self.function.executable.new_object_shape else {
+            return Ok(None);
+        };
+        if self
+            .call_feedback(call_feedback)
+            .and_then(|feedback| feedback.native_call)
+            .map(|native| native.realm)
+            != Some(realm)
+            || self.checked_intrinsic_callee(call_feedback, callee)?.is_none()
+        {
+            return Ok(None);
+        }
+        self.embed(new_object_shape.shape);
+        let object = self.emit(
+            Op::AllocateObject {
+                shape: new_object_shape.shape,
+                property_count: new_object_shape.property_count,
+                reserve: new_object_shape.property_count,
+            },
+            &[],
+            Some(Repr::Tagged),
+        );
+        self.write(dst, object)?;
+        Ok(Some(Flow::Continue))
     }
 
     /// Builds a call or construct of the `Array` constructor `callee`, which
@@ -1097,6 +1804,304 @@ impl<'a> GraphBuilder<'a, '_> {
         if !self.try_build_new_array(*dst, &elements)? {
             return Ok(None);
         }
+        Ok(Some(Flow::Continue))
+    }
+
+    /// Builds `Array.of(...values)`, a `Call` of the builtin, if the site saw
+    /// only it, where the `this` value is the `Array` constructor of the
+    /// realm of the code, which the code checks: since that is a
+    /// constructor, the builtin makes `new Array(count)` of it and defines
+    /// the values as its elements, which makes what an array literal of the
+    /// values makes in that realm. Returns `None`, having built nothing, if
+    /// the call is no such call.
+    pub(super) fn try_build_array_of(&mut self, instruction: &Instruction) -> Result<Option<Flow>, CompileFailure> {
+        let Instruction::Call {
+            call_feedback,
+            dst,
+            callee,
+            this_value,
+            arguments,
+            ..
+        } = instruction
+        else {
+            return Ok(None);
+        };
+        if self.peek_intrinsic_callee(*call_feedback) != Some(Intrinsic::ArrayOf)
+            || !self.can_allocate_array(arguments.len())
+            || self.holds_virtual_arguments(*this_value)
+            || arguments.iter().any(|operand| self.holds_virtual_arguments(*operand))
+            || self.checked_intrinsic_callee(*call_feedback, *callee)?.is_none()
+        {
+            return Ok(None);
+        }
+        self.check_callee(*this_value, self.runtime.array_constructor)?;
+        let elements = ZoneVec::from_iter_in(
+            arguments.iter().copied().map(super::allocation::ArrayElement::Operand),
+            self.work,
+        );
+        // NB: Arrays with holes are left to the call, which reading the operands does not affect.
+        if !self.try_build_new_array(*dst, &elements)? {
+            return Ok(None);
+        }
+        Ok(Some(Flow::Continue))
+    }
+
+    /// Builds `new String(string)` of the `String` constructor, if the site
+    /// saw only it, through the runtime helper that makes the String object
+    /// (`Intrinsic::NewStringObject`). The constructor is its own NewTarget,
+    /// so the object gets the `%String.prototype%` of its realm. Other
+    /// arguments take the cold slow path of the construct. Returns `None`,
+    /// having built nothing, if the construct is no such construct.
+    pub(super) fn try_build_string_construct(
+        &mut self,
+        instruction: &Instruction,
+    ) -> Result<Option<Flow>, CompileFailure> {
+        let Instruction::CallConstruct {
+            call_feedback,
+            dst,
+            callee,
+            arguments: &[argument],
+            ..
+        } = *instruction
+        else {
+            return Ok(None);
+        };
+        if self.peek_intrinsic_callee(call_feedback) != Some(Intrinsic::StringConstructor)
+            || self.holds_virtual_arguments(argument)
+            || self.checked_intrinsic_callee(call_feedback, callee)?.is_none()
+        {
+            return Ok(None);
+        }
+        let mut slow_paths = self.start_slow_paths(Some(Repr::Tagged))?;
+        let constructor = self.read(callee)?;
+        let value = self.read(argument)?;
+        let string = self.branch_to_slow_path(&mut slow_paths, BranchCondition::String, &[value], true);
+        let object = self.emit(
+            Op::CallIntrinsic {
+                intrinsic: Intrinsic::NewStringObject,
+            },
+            &[constructor, string],
+            Some(Repr::Tagged),
+        );
+        let object = self.branch_if_empty(&mut slow_paths, object);
+        let object = self
+            .join_slow_paths(slow_paths, Some(object))
+            .expect("constructs have a value");
+        self.write(dst, object)?;
+        Ok(Some(Flow::Continue))
+    }
+
+    /// Builds `new Map()`, `new Set()`, `new WeakMap()` and `new WeakSet()`
+    /// of the constructor the site saw only, through the runtime helper
+    /// that makes the empty collection (like `Intrinsic::NewMap`). The
+    /// constructor is its own NewTarget, so the collection gets the
+    /// prototype of its realm. A first argument that is not undefined or
+    /// null (the iterable) takes the cold slow path of the construct, which
+    /// runs the constructor. Returns `None`, having built nothing, if the
+    /// construct is no such construct.
+    pub(super) fn try_build_collection_construct(
+        &mut self,
+        instruction: &Instruction,
+    ) -> Result<Option<Flow>, CompileFailure> {
+        let Instruction::CallConstruct {
+            call_feedback,
+            dst,
+            callee,
+            arguments,
+            ..
+        } = *instruction
+        else {
+            return Ok(None);
+        };
+        let intrinsic = match self.peek_intrinsic_callee(call_feedback) {
+            Some(Intrinsic::MapConstructor) => Intrinsic::NewMap,
+            Some(Intrinsic::SetConstructor) => Intrinsic::NewSet,
+            Some(Intrinsic::WeakMapConstructor) => Intrinsic::NewWeakMap,
+            Some(Intrinsic::WeakSetConstructor) => Intrinsic::NewWeakSet,
+            _ => return Ok(None),
+        };
+        if arguments.iter().any(|operand| self.holds_virtual_arguments(*operand))
+            || self.checked_intrinsic_callee(call_feedback, callee)?.is_none()
+        {
+            return Ok(None);
+        }
+        let mut slow_paths = self.start_slow_paths(Some(Repr::Tagged))?;
+        let constructor = self.read(callee)?;
+        if let Some(&iterable) = arguments.first() {
+            let iterable = self.read(iterable)?;
+            self.branch_to_slow_path(&mut slow_paths, BranchCondition::Nullish, &[iterable], true);
+        }
+        let collection = self.emit(Op::CallIntrinsic { intrinsic }, &[constructor], Some(Repr::Tagged));
+        let collection = self
+            .join_slow_paths(slow_paths, Some(collection))
+            .expect("constructs have a value");
+        self.write(dst, collection)?;
+        Ok(Some(Flow::Continue))
+    }
+
+    /// Builds `new T(length)` and `new T()` of a typed array constructor
+    /// `T`, if the site saw only it, through the runtime helper that
+    /// constructs (`Intrinsic::NewTypedArray`). The constructor is its own
+    /// NewTarget, so the helper makes what its construct makes, for an int32
+    /// length, without a native frame. Other arguments, and lengths the
+    /// helper declines, take the cold slow path of the construct. Returns
+    /// `None`, having built nothing, if the construct is no such construct.
+    pub(super) fn try_build_typed_array_construct(
+        &mut self,
+        instruction: &Instruction,
+    ) -> Result<Option<Flow>, CompileFailure> {
+        let Instruction::CallConstruct {
+            call_feedback,
+            dst,
+            callee,
+            arguments,
+            ..
+        } = *instruction
+        else {
+            return Ok(None);
+        };
+        if self.peek_intrinsic_callee(call_feedback) != Some(Intrinsic::TypedArrayConstructor)
+            || arguments.len() > 1
+            || arguments.iter().any(|operand| self.holds_virtual_arguments(*operand))
+            || self.checked_intrinsic_callee(call_feedback, callee)?.is_none()
+        {
+            return Ok(None);
+        }
+        let mut slow_paths = self.start_slow_paths(Some(Repr::Tagged))?;
+        let constructor = self.read(callee)?;
+        let length = match arguments.first() {
+            Some(argument) => {
+                let length = self.read(*argument)?;
+                self.int32_or_slow_path(&mut slow_paths, length)
+            }
+            None => self.int32_constant(0),
+        };
+        let array = self.emit(
+            Op::CallIntrinsic {
+                intrinsic: Intrinsic::NewTypedArray,
+            },
+            &[constructor, length],
+            Some(Repr::Tagged),
+        );
+        let array = self.branch_if_empty(&mut slow_paths, array);
+        let array = self
+            .join_slow_paths(slow_paths, Some(array))
+            .expect("constructs have a value");
+        self.write(dst, array)?;
+        Ok(Some(Flow::Continue))
+    }
+
+    /// Builds `new Proxy(target, handler)` of the `Proxy` constructor, if the
+    /// site saw only it, through the runtime helper that makes the proxy
+    /// (`Intrinsic::NewProxy`): ProxyCreate runs no code. A target or handler
+    /// that is no object takes the cold slow path of the construct, where
+    /// the constructor throws. Returns `None`, having built nothing, if the
+    /// construct is no such construct.
+    pub(super) fn try_build_proxy_construct(
+        &mut self,
+        instruction: &Instruction,
+    ) -> Result<Option<Flow>, CompileFailure> {
+        let Instruction::CallConstruct {
+            call_feedback,
+            dst,
+            callee,
+            arguments: &[target, handler, ..],
+            ..
+        } = *instruction
+        else {
+            return Ok(None);
+        };
+        // NB: Helpers run in the realm of the calling code, which makes the proxy.
+        let realm = self
+            .function
+            .executable
+            .function
+            .map_or(self.runtime.realm, |function| function.realm);
+        if self.peek_intrinsic_callee(call_feedback) != Some(Intrinsic::ProxyConstructor)
+            || self
+                .call_feedback(call_feedback)
+                .and_then(|feedback| feedback.native_call)
+                .map(|native| native.realm)
+                != Some(realm)
+            || self.holds_virtual_arguments(target)
+            || self.holds_virtual_arguments(handler)
+            || self.checked_intrinsic_callee(call_feedback, callee)?.is_none()
+        {
+            return Ok(None);
+        }
+        let mut slow_paths = self.start_slow_paths(Some(Repr::Tagged))?;
+        let inputs = [self.read(callee)?, self.read(target)?, self.read(handler)?];
+        let proxy = self.emit(
+            Op::CallIntrinsic {
+                intrinsic: Intrinsic::NewProxy,
+            },
+            &inputs,
+            Some(Repr::Tagged),
+        );
+        let proxy = self.branch_if_empty(&mut slow_paths, proxy);
+        let proxy = self
+            .join_slow_paths(slow_paths, Some(proxy))
+            .expect("constructs have a value");
+        self.write(dst, proxy)?;
+        Ok(Some(Flow::Continue))
+    }
+
+    /// Builds `new Date()` and `new Date(number)` of the `Date`
+    /// constructor, if the site saw only it: the code computes the time
+    /// value, the time `Date.now()` reads or TimeClip of the number, and the
+    /// runtime helper makes the Date object of it (`Intrinsic::NewDateObject`).
+    /// The constructor is its own NewTarget, so the object gets the
+    /// `%Date.prototype%` of its realm. Other arguments take the cold slow
+    /// path of the construct. Returns `None`, having built nothing, if the
+    /// construct is no such construct.
+    pub(super) fn try_build_date_construct(
+        &mut self,
+        instruction: &Instruction,
+    ) -> Result<Option<Flow>, CompileFailure> {
+        let Instruction::CallConstruct {
+            call_feedback,
+            dst,
+            callee,
+            arguments,
+            ..
+        } = *instruction
+        else {
+            return Ok(None);
+        };
+        if arguments.len() > 1
+            || self.peek_intrinsic_callee(call_feedback) != Some(Intrinsic::DateConstructor)
+            || arguments.iter().any(|argument| self.holds_virtual_arguments(*argument))
+            || self.checked_intrinsic_callee(call_feedback, callee)?.is_none()
+        {
+            return Ok(None);
+        }
+        let mut slow_paths = self.start_slow_paths(Some(Repr::Tagged))?;
+        let constructor = self.read(callee)?;
+        let time = match arguments.first() {
+            None => {
+                let function = Float64Function::DateNow;
+                self.emit(Op::CallFloat64Function { function }, &[], Some(Repr::Float64))
+            }
+            Some(argument) => {
+                let value = self.read(*argument)?;
+                let number = self.float64_of_number(&mut slow_paths, value);
+                let function = Float64Function::TimeClip;
+                self.emit(Op::CallFloat64Function { function }, &[number], Some(Repr::Float64))
+            }
+        };
+        let time = self.emit(Op::BoxFloat64, &[time], Some(Repr::Tagged));
+        let object = self.emit(
+            Op::CallIntrinsic {
+                intrinsic: Intrinsic::NewDateObject,
+            },
+            &[constructor, time],
+            Some(Repr::Tagged),
+        );
+        let object = self.branch_if_empty(&mut slow_paths, object);
+        let object = self
+            .join_slow_paths(slow_paths, Some(object))
+            .expect("constructs have a value");
+        self.write(dst, object)?;
         Ok(Some(Flow::Continue))
     }
 
@@ -1207,8 +2212,8 @@ impl<'a> GraphBuilder<'a, '_> {
     /// helpers (see `Intrinsic::helper_call()`), if the site saw only that
     /// builtin, as a `CallIntrinsic` node for a `this` value and arguments
     /// of the kinds the helper takes. The call runs in a cold slow path
-    /// otherwise. Returns `None`, having built nothing, if the `Call` is no
-    /// such call.
+    /// otherwise, or exits there for lookups (see `HelperResult::Lookup`).
+    /// Returns `None`, having built nothing, if the `Call` is no such call.
     pub(super) fn try_build_helper_call(&mut self, instruction: &Instruction) -> Result<Option<Flow>, CompileFailure> {
         let Instruction::Call {
             call_feedback,
@@ -1221,11 +2226,35 @@ impl<'a> GraphBuilder<'a, '_> {
         else {
             return Ok(None);
         };
-        let Some((intrinsic, call)) = self
-            .peek_intrinsic_callee(*call_feedback)
-            .and_then(|intrinsic| Some((intrinsic, intrinsic.helper_call()?)))
-        else {
+        let Some(feedback) = self.call_feedback(*call_feedback) else {
             return Ok(None);
+        };
+        // NB: `builtin.call(receiver, ...arguments)` calls the builtin with the first argument as its `this` value and
+        //     the other arguments, which the code checks the callee and its `this` value are.
+        let through_call = feedback.function_prototype_call_target().and_then(|call_function| {
+            let forwarded = feedback
+                .forwarded
+                .filter(|forwarded| forwarded.forwarding == Forwarding::Call)?;
+            Some((
+                call_function,
+                forwarded.target,
+                forwarded.target_intrinsic?,
+                forwarded.native_call?,
+            ))
+        });
+        let (intrinsic, native_call) = match through_call {
+            Some((_, _, intrinsic, native_call)) => (intrinsic, Some(native_call)),
+            None => match feedback.monomorphic_intrinsic() {
+                Some((_, intrinsic)) => (intrinsic, feedback.native_call),
+                None => return Ok(None),
+            },
+        };
+        let Some(call) = intrinsic.helper_call() else {
+            return Ok(None);
+        };
+        let (receiver, arguments) = match through_call {
+            Some(_) => (arguments.first().copied(), arguments.get(1..).unwrap_or(&[])),
+            None => (Some(*this_value), &arguments[..]),
         };
         assert_ne!(
             (self.runtime.helper_calls.0)(intrinsic),
@@ -1238,39 +2267,71 @@ impl<'a> GraphBuilder<'a, '_> {
             .executable
             .function
             .map_or(self.runtime.realm, |function| function.realm);
-        let builtin_realm = self
-            .call_feedback(*call_feedback)
-            .and_then(|feedback| feedback.native_call)
-            .map(|native| native.realm);
-        if builtin_realm != Some(realm) {
+        if native_call.map(|native| native.realm) != Some(realm) {
             return Ok(None);
         }
         if intrinsic == Intrinsic::ObjectKeys
+            && through_call.is_none()
             && let Some(flow) = self.try_build_keys_length(instruction)?
         {
             return Ok(Some(flow));
         }
-        // NB: Calls without a required argument pass undefined, which the
-        //     slow path converts.
-        let passes_required_arguments = call
-            .arguments
-            .iter()
-            .skip(arguments.len())
-            .all(|operand| matches!(operand, HelperOperand::Int32 { absent: Some(_) }));
-        if !passes_required_arguments
-            || self.holds_virtual_arguments(*this_value)
-            || arguments.iter().any(|operand| self.holds_virtual_arguments(*operand))
-            || self.checked_intrinsic_callee(*call_feedback, *callee)?.is_none()
+        // The helpers concatenate two arrays, create objects without
+        // defining properties, bind at most three arguments, unshift one
+        // item, and compare strings and map their case without locales and
+        // options. Extra arguments are observable.
+        if matches!(
+            intrinsic,
+            Intrinsic::ArrayPrototypeConcat
+                | Intrinsic::ObjectCreate
+                | Intrinsic::FunctionPrototypeBind
+                | Intrinsic::ArrayPrototypeUnshift
+                | Intrinsic::StringPrototypeLocaleCompare
+                | Intrinsic::StringPrototypeToLocaleLowerCase
+                | Intrinsic::StringPrototypeToLocaleUpperCase
+        ) && arguments.len() > call.arguments.len()
         {
             return Ok(None);
         }
+        // NB: Calls without a required argument pass undefined, which the
+        //     slow path converts.
+        let passes_required_arguments = call.arguments.iter().skip(arguments.len()).all(|operand| {
+            matches!(
+                operand,
+                HelperOperand::Int32 { absent: Some(_) } | HelperOperand::OptionalValue
+            )
+        });
+        if !passes_required_arguments
+            || (receiver.is_none() && call.receiver != HelperOperand::Value)
+            || self.holds_virtual_arguments(*this_value)
+            || receiver.is_some_and(|operand| self.holds_virtual_arguments(operand))
+            || arguments.iter().any(|operand| self.holds_virtual_arguments(*operand))
+        {
+            return Ok(None);
+        }
+        match through_call {
+            Some((call_function, target, _, _)) => {
+                if !self.may_speculate(ExitKind::BadCallTarget) {
+                    return Ok(None);
+                }
+                self.check_callee(*callee, call_function)?;
+                self.check_callee(*this_value, target)?;
+            }
+            None => {
+                if self.checked_intrinsic_callee(*call_feedback, *callee)?.is_none() {
+                    return Ok(None);
+                }
+            }
+        }
         let mut slow_paths = self.start_slow_paths(Some(Repr::Tagged))?;
         let mut inputs = self.node_list();
-        let operands = core::iter::once(Some(*this_value))
-            .chain((0..call.arguments.len()).map(|index| arguments.get(index).copied()));
+        let operands =
+            core::iter::once(receiver).chain((0..call.arguments.len()).map(|index| arguments.get(index).copied()));
         for (operand, kind) in operands.zip(core::iter::once(call.receiver).chain(call.arguments.iter().copied())) {
             let input = match (operand, kind) {
-                (Some(operand), HelperOperand::Value) => self.read(operand)?,
+                // NB: `builtin.call()` calls the builtin with an undefined `this` value.
+                (None, HelperOperand::Value) if through_call.is_some() => self.constant(value::UNDEFINED),
+                (Some(operand), HelperOperand::Value | HelperOperand::OptionalValue) => self.read(operand)?,
                 (Some(operand), HelperOperand::String) => {
                     let value = self.read(operand)?;
                     self.branch_to_slow_path(&mut slow_paths, BranchCondition::String, &[value], true)
@@ -1280,6 +2341,7 @@ impl<'a> GraphBuilder<'a, '_> {
                     self.int32_or_slow_path(&mut slow_paths, value)
                 }
                 (None, HelperOperand::Int32 { absent: Some(absent) }) => self.int32_constant(absent),
+                (None, HelperOperand::OptionalValue) => self.constant(value::EMPTY),
                 (None, _) => unreachable!("calls pass the required arguments"),
             };
             inputs.push(input);
@@ -1295,6 +2357,10 @@ impl<'a> GraphBuilder<'a, '_> {
             HelperResult::Bool => self.emit(Op::BoxBool, &[result], Some(Repr::Tagged)),
             HelperResult::String => result,
             HelperResult::Value => self.branch_if_empty(&mut slow_paths, result),
+            HelperResult::Lookup => {
+                self.exit_instead_of_slow_path(&mut slow_paths);
+                self.branch_if_empty(&mut slow_paths, result)
+            }
         };
         let result = self
             .join_slow_paths(slow_paths, Some(result))
@@ -1395,18 +2461,21 @@ impl<'a> GraphBuilder<'a, '_> {
     }
 
     /// Builds `String.fromCharCode` of an int32 whose code unit (ToUint16)
-    /// is ASCII as the VM's string of that character, if the site saw only
-    /// the builtin, and in a cold slow path otherwise. Returns `None`,
-    /// having built nothing, if the site saw something else.
+    /// is ASCII, and `String.fromCodePoint` (`intrinsic`) of an int32 that is
+    /// an ASCII code point, as the VM's string of that character, if the
+    /// site saw only the builtin, and in a cold slow path otherwise, which
+    /// also throws the RangeError of code points out of range. Returns
+    /// `None`, having built nothing, if the site saw something else.
     pub(super) fn try_build_string_from_char_code(
         &mut self,
+        intrinsic: Intrinsic,
         call_feedback: u16,
         dst: Operand,
         callee: Operand,
         argument: Operand,
     ) -> Result<Option<Flow>, CompileFailure> {
         // NB: Checks nothing yet, so building nothing is fine.
-        if self.peek_intrinsic_callee(call_feedback) != Some(Intrinsic::StringFromCharCode)
+        if self.peek_intrinsic_callee(call_feedback) != Some(intrinsic)
             || self.checked_intrinsic_callee(call_feedback, callee)?.is_none()
         {
             return Ok(None);
@@ -1414,24 +2483,104 @@ impl<'a> GraphBuilder<'a, '_> {
         let mut slow_paths = self.start_slow_paths(Some(Repr::Tagged))?;
         let code = self.read(argument)?;
         let code = self.int32_or_slow_path(&mut slow_paths, code);
-        let mask = self.int32_constant(0xFFFF);
-        let code_unit = self.emit(
-            Op::Int32Binary {
-                op: BinaryOp::BitwiseAnd,
-            },
-            &[code, mask],
-            Some(Repr::Int32),
-        );
+        // NB: A code point is no code unit: Negative ones go to the slow path, which throws, as unsigned numbers
+        //     above the ASCII ones.
+        let (code_unit, ascii) = if intrinsic == Intrinsic::StringFromCharCode {
+            let mask = self.int32_constant(0xFFFF);
+            let code_unit = self.emit(
+                Op::Int32Binary {
+                    op: BinaryOp::BitwiseAnd,
+                },
+                &[code, mask],
+                Some(Repr::Int32),
+            );
+            (code_unit, Comparison::LessThan)
+        } else {
+            (code, Comparison::Below)
+        };
         let ascii_limit = self.int32_constant(0x80);
         let code_unit = self.branch_to_slow_path(
             &mut slow_paths,
-            BranchCondition::Int32(Comparison::LessThan),
+            BranchCondition::Int32(ascii),
             &[code_unit, ascii_limit],
             true,
         );
         let string = self.emit(Op::SingleCharacterString, &[code_unit], Some(Repr::Tagged));
         let result = self
             .join_slow_paths(slow_paths, Some(string))
+            .expect("calls have a value");
+        self.write(dst, result)?;
+        Ok(Some(Flow::Continue))
+    }
+
+    /// Builds `String.prototype.valueOf` and `toString` of a string, which
+    /// is their result, if the site saw only the builtin, and in a cold slow
+    /// path otherwise, which unwraps String objects and throws for other
+    /// values. Returns `None`, having built nothing, if the site saw
+    /// something else.
+    fn try_build_string_value_of(
+        &mut self,
+        call_feedback: u16,
+        dst: Operand,
+        callee: Operand,
+        this_value: Operand,
+    ) -> Result<Option<Flow>, CompileFailure> {
+        // NB: Checks nothing yet, so building nothing is fine.
+        if self.peek_intrinsic_callee(call_feedback) != Some(Intrinsic::StringPrototypeValueOf)
+            || self.checked_intrinsic_callee(call_feedback, callee)?.is_none()
+        {
+            return Ok(None);
+        }
+        let mut slow_paths = self.start_slow_paths(Some(Repr::Tagged))?;
+        let value = self.read(this_value)?;
+        let string = self.branch_to_slow_path(&mut slow_paths, BranchCondition::String, &[value], true);
+        let result = self
+            .join_slow_paths(slow_paths, Some(string))
+            .expect("calls have a value");
+        self.write(dst, result)?;
+        Ok(Some(Flow::Continue))
+    }
+
+    /// Builds `String.prototype.concat` of a string and string arguments as
+    /// their concatenation, with a `ConcatenateStrings` for each argument,
+    /// if the site saw only the builtin, and in a cold slow path otherwise,
+    /// which converts other values to strings, running their code, or makes
+    /// what the concatenations did not make (they make nothing observable
+    /// before). Returns `None`, having built nothing, if the site saw
+    /// something else.
+    fn try_build_string_concat(
+        &mut self,
+        call_feedback: u16,
+        dst: Operand,
+        callee: Operand,
+        this_value: Operand,
+        arguments: &[Operand],
+    ) -> Result<Option<Flow>, CompileFailure> {
+        // NB: Checks nothing yet, so building nothing is fine.
+        if self.peek_intrinsic_callee(call_feedback) != Some(Intrinsic::StringPrototypeConcat)
+            || self.checked_intrinsic_callee(call_feedback, callee)?.is_none()
+        {
+            return Ok(None);
+        }
+        let mut slow_paths = self.start_slow_paths(Some(Repr::Tagged))?;
+        let value = self.read(this_value)?;
+        let mut result = self.branch_to_slow_path(&mut slow_paths, BranchCondition::String, &[value], true);
+        let mut strings = self.node_list();
+        for argument in arguments {
+            let value = self.read(*argument)?;
+            strings.push(self.branch_to_slow_path(&mut slow_paths, BranchCondition::String, &[value], true));
+        }
+        for &string in &strings {
+            let concatenation = self.emit(
+                Op::ConcatenateStrings { key: false },
+                &[result, string],
+                Some(Repr::Tagged),
+            );
+            result = self.branch_if_empty(&mut slow_paths, concatenation);
+        }
+        self.release_node_list(strings);
+        let result = self
+            .join_slow_paths(slow_paths, Some(result))
             .expect("calls have a value");
         self.write(dst, result)?;
         Ok(Some(Flow::Continue))

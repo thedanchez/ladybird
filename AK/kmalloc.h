@@ -9,18 +9,30 @@
 
 #include <AK/Assertions.h>
 #include <AK/Checked.h>
+#include <AK/Forward.h>
 #include <new>
 #include <stdlib.h>
 
+// These numbers are part of the allocation trace format. Append new partitions before Count.
 enum class HeapPartition {
-    General,
-    ArrayBuffer,
-    Buffer,
-    Layout,
-    String,
+    General = 0,
+    ArrayBuffer = 1,
+    Buffer = 2,
+    Layout = 3,
+    String = 4,
+    PointerArray = 5,
+    Container = 6,
+    HashTable = 7,
+    Rust = 8,
+    Object = 9,
+    RustUnaligned = 10,
+    Callable = 11,
+    Bytecode = 12,
+    Count,
 };
 
 [[nodiscard]] void* ak_kcalloc(size_t count, size_t size);
+[[nodiscard]] void* ak_kcalloc(HeapPartition, size_t count, size_t size);
 void ak_kfree(void* ptr);
 [[nodiscard]] void* ak_kmalloc(size_t size);
 [[nodiscard]] void* ak_kmalloc(HeapPartition, size_t size);
@@ -39,6 +51,11 @@ void ak_release_idle_thread_memory();
 [[nodiscard]] inline void* kcalloc(size_t count, size_t size)
 {
     return ak_kcalloc(count, size);
+}
+
+[[nodiscard]] inline void* kcalloc(HeapPartition partition, size_t count, size_t size)
+{
+    return ak_kcalloc(partition, count, size);
 }
 
 inline void kfree(void* ptr)
@@ -83,6 +100,45 @@ inline void kfree(void* ptr)
 
 using std::nothrow;
 
+namespace AK {
+
+// Use the element type while we still know it. In particular, trivially
+// copyable records may contain pointers, and user data may fill a whole
+// record. Neither belongs in a heap for individually allocated objects.
+template<typename T>
+inline constexpr HeapPartition ArrayHeapPartition = [] {
+    using U = RemoveCV<T>;
+    if constexpr (!IsSame<T, U>)
+        return ArrayHeapPartition<U>;
+    if constexpr (IsArithmetic<U> || IsEnum<U>)
+        return HeapPartition::Buffer;
+    if constexpr (IsSpecializationOf<U, Function> || (IsPointer<U> && IsFunction<RemovePointer<U>>))
+        return HeapPartition::Callable;
+    if constexpr (IsPointer<U> || IsSpecializationOf<U, RefPtr> || IsSpecializationOf<U, NonnullRefPtr>
+        || IsSpecializationOf<U, OwnPtr> || IsSpecializationOf<U, NonnullOwnPtr> || IsSpecializationOf<U, WeakPtr>
+        || IsSpecializationOf<U, ValueComparingRefPtr> || IsSpecializationOf<U, ValueComparingNonnullRefPtr>)
+        return HeapPartition::PointerArray;
+    return HeapPartition::Container;
+}();
+
+template<typename T, size_t N>
+inline constexpr HeapPartition ArrayHeapPartition<Array<T, N>> = ArrayHeapPartition<T>;
+
+}
+
+template<typename T>
+[[nodiscard]] inline T* kmalloc_array(size_t count)
+{
+    AK::Checked<size_t> bytes = count;
+    bytes *= sizeof(T);
+    if (bytes.has_overflow())
+        return nullptr;
+    constexpr auto partition = AK::ArrayHeapPartition<T>;
+    if constexpr (alignof(T) > alignof(max_align_t))
+        return static_cast<T*>(kmalloc_aligned(partition, bytes.value(), alignof(T)));
+    return static_cast<T*>(kmalloc(partition, bytes.value()));
+}
+
 inline void* kmalloc_array(AK::Checked<size_t> a, AK::Checked<size_t> b)
 {
     auto size = a * b;
@@ -100,29 +156,30 @@ inline void* kmalloc_array(AK::Checked<size_t> a, AK::Checked<size_t> b, AK::Che
 #define AK_ALLOC_WITH_KMALLOC_PARTITION(partition)                                                         \
 public:                                                                                                    \
     using AllocatedWithKmallocTag [[maybe_unused]] = int;                                                  \
+    static constexpr HeapPartition kmalloc_partition() { return partition; }                               \
                                                                                                            \
     static void* operator new(size_t size)                                                                 \
     {                                                                                                      \
-        auto* ptr = ak_kmalloc(partition, size);                                                           \
+        auto* ptr = ak_kmalloc(kmalloc_partition(), size);                                                 \
         VERIFY(ptr);                                                                                       \
         return ptr;                                                                                        \
     }                                                                                                      \
                                                                                                            \
     static void* operator new(size_t size, std::nothrow_t const&) noexcept                                 \
     {                                                                                                      \
-        return ak_kmalloc(partition, size);                                                                \
+        return ak_kmalloc(kmalloc_partition(), size);                                                      \
     }                                                                                                      \
                                                                                                            \
     static void* operator new(size_t size, std::align_val_t alignment)                                     \
     {                                                                                                      \
-        auto* ptr = ak_kmalloc_aligned(partition, size, static_cast<size_t>(alignment));                   \
+        auto* ptr = ak_kmalloc_aligned(kmalloc_partition(), size, static_cast<size_t>(alignment));         \
         VERIFY(ptr);                                                                                       \
         return ptr;                                                                                        \
     }                                                                                                      \
                                                                                                            \
     static void* operator new(size_t size, std::align_val_t alignment, std::nothrow_t const&) noexcept     \
     {                                                                                                      \
-        return ak_kmalloc_aligned(partition, size, static_cast<size_t>(alignment));                        \
+        return ak_kmalloc_aligned(kmalloc_partition(), size, static_cast<size_t>(alignment));              \
     }                                                                                                      \
                                                                                                            \
     static void* operator new(size_t, void* location) noexcept                                             \

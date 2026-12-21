@@ -21,6 +21,7 @@
 #include <LibWebView/Application.h>
 #include <LibWebView/CanonicalNavigable.h>
 #include <LibWebView/CanonicalTraversable.h>
+#include <LibWebView/DisplayCaptureManager.h>
 #include <LibWebView/Extension.h>
 #include <LibWebView/ExtensionActions.h>
 #include <LibWebView/ExtensionBackgroundPage.h>
@@ -29,7 +30,6 @@
 #include <LibWebView/ExtensionRegistry.h>
 #include <LibWebView/ExtensionTabs.h>
 #include <LibWebView/Omnibox.h>
-#include <LibWebView/ProcessResponsiveness.h>
 #include <LibWebView/RequestServerManager.h>
 #include <LibWebView/Settings.h>
 #include <LibWebView/ViewImplementation.h>
@@ -149,8 +149,7 @@ struct TabState {
     bool pinned { false };
     bool audible { false };
     bool muted { false };
-    bool camera { false };
-    bool microphone { false };
+    ExtensionTabSharingState sharing_state;
     double zoom { 1 };
 };
 
@@ -177,6 +176,28 @@ bool is_tab_of(Extension const& extension, ViewImplementation const& view)
     return is_tab(view) && extension.may_run_in(view.is_private());
 }
 
+static ExtensionTabSharingState sharing_state_of(ViewImplementation const& view)
+{
+    ExtensionTabSharingState sharing_state;
+    for (auto device : CAPTURE_DEVICES) {
+        auto capturing = view.is_capturing(device);
+        switch (device) {
+        case CaptureDevice::Microphone:
+            sharing_state.microphone = capturing;
+            break;
+        case CaptureDevice::Camera:
+            sharing_state.camera = capturing;
+            break;
+        }
+    }
+    // A monitor shows whatever is on it, the windows that the tab also shares included.
+    for (auto const& source : DisplayCaptureManager::the().sources_shared_by(view.view_id())) {
+        if (sharing_state.screen != ScreenCapture::SurfaceKind::Monitor)
+            sharing_state.screen = source.kind;
+    }
+    return sharing_state;
+}
+
 static TabState state_of(ViewImplementation const& view)
 {
     auto const& favicon_url = view.favicon_url();
@@ -188,8 +209,7 @@ static TabState state_of(ViewImplementation const& view)
         .pinned = view.is_pinned(),
         .audible = view.is_playing_audio(),
         .muted = view.page_mute_state() == Web::HTML::MuteState::Muted,
-        .camera = view.is_capturing_video(),
-        .microphone = view.is_capturing_audio(),
+        .sharing_state = sharing_state_of(view),
         .zoom = view.zoom_level(),
     };
 }
@@ -246,8 +266,7 @@ static ExtensionTab tab_of(ViewImplementation const& view, FFI::FfiPlacement pla
         .pinned = state.pinned,
         .audible = state.audible,
         .muted = state.muted,
-        .camera = state.camera,
-        .microphone = state.microphone,
+        .sharing_state = state.sharing_state,
         .loading = state.loading,
         .zoom = state.zoom,
         .default_zoom = Application::settings().zoom_for_host({}, IsPrivate::No),
@@ -962,6 +981,12 @@ Optional<u64> window_key_of(u64 window_id)
     return key ? Optional<u64> { key } : Optional<u64> {};
 }
 
+Optional<u64> focused_window()
+{
+    auto window_id = FFI::web_extensions_window_model_focused_window(&window_model());
+    return window_id != 0 ? Optional<u64> { window_id } : Optional<u64> {};
+}
+
 Optional<u64> window_id_of(ViewImplementation const& view)
 {
     if (view.extension_sidebar_window().has_value())
@@ -1043,7 +1068,7 @@ void view_did_change(ViewImplementation const& view)
         .pinned = state.pinned != previous->pinned,
         .audible = state.audible != previous->audible,
         .muted = state.muted != previous->muted,
-        .sharing_state = state.camera != previous->camera || state.microphone != previous->microphone,
+        .sharing_state = state.sharing_state != previous->sharing_state,
     };
     auto old_zoom = previous->zoom;
     auto new_zoom = state.zoom;
@@ -1375,8 +1400,7 @@ static ErrorOr<void, String> listen(Web::HTML::CrossProcessId document_id, Strin
 // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/tabs/remove
 // The check of tabs.remove() whether a tab may close, over each document of the tab in whichever process hosts it, with
 // one prompt for all of them. The tab closes once the calls that wait for the check heard its answer.
-class TabCloseCheck : public RefCounted<TabCloseCheck>
-    , public Weakable<TabCloseCheck> {
+class TabCloseCheck : public RefCounted<TabCloseCheck> {
 public:
     using OnAnswer = Function<void(bool closes)>;
 
@@ -1440,61 +1464,24 @@ private:
                 return;
             }
         }
-        // NB: Every page is asked, as its report of a handler may still be on its way. A page without one answers at once.
-        //     A page whose process does not respond cannot prompt either, so it counts as if it had let the tab close,
-        //     and the answers of the other pages still count.
-        m_document_id = traversable.active_document().id();
-        m_check_id = {};
-        m_responsiveness_watches.clear();
-        traversable.for_each_hosting_page([&](WebContentPage& page) { watch(page); });
-        Vector<Web::HTML::CrossProcessId> navigables;
-        traversable.for_each_in_inclusive_subtree([&](CanonicalNavigable const& navigable) {
-            navigables.append(navigable.id());
-            return IterationDecision::Continue;
-        });
-        auto check_id = traversable.check_if_unloading_is_canceled(move(navigables), {}, {}, {}, Web::HTML::UnloadPromptShown::No,
-            [self = NonnullRefPtr { *this }](Web::HTML::CheckIfUnloadingIsCanceledResult result, Web::HTML::UnloadPromptShown) {
-                // NB: A check that a process which stopped responding answered meanwhile is over.
-                if (running_checks().get(self->m_view_id) != self.ptr())
-                    return;
-                if (!self->m_view) {
-                    self->answer(true);
-                    return;
-                }
-                if (result != Web::HTML::CheckIfUnloadingIsCanceledResult::Continue) {
-                    self->answer(false);
-                    return;
-                }
-                // NB: The pages approved for a document that is gone, so the one that replaced it is asked.
-                if (self->m_view->traversable().active_document().id() != self->m_document_id) {
-                    self->start();
-                    return;
-                }
-                self->answer(true);
-            });
-        if (running_checks().get(m_view_id) == this)
-            m_check_id = check_id;
-    }
 
-    // NB: The pages are asked one after another, so a page whose process stops responding before it is asked is
-    //     watched again until it is.
-    void watch(WebContentPage& page)
-    {
-        m_responsiveness_watches.append(ResponsivenessWatch::create(page, [weak_self = make_weak_ptr(), page = NonnullRefPtr { page }] {
-            // NB: The check owns its watches, so a strong reference here would keep it alive for ever.
-            RefPtr self = weak_self.strong_ref();
-            if (!self || running_checks().get(self->m_view_id) != self.ptr() || !self->m_check_id.has_value() || !self->m_view)
+        traversable.request_close_preflight([self = NonnullRefPtr { *this }, document_id = traversable.active_document().id()](bool approved) {
+            if (!self->m_view) {
+                self->answer(true);
                 return;
-            self->m_view->traversable().did_receive_beforeunload_check_result(*page, *self->m_check_id, Web::HTML::CheckIfUnloadingIsCanceledResult::Continue, Web::HTML::UnloadPromptShown::No);
-            if (running_checks().get(self->m_view_id) == self.ptr() && page->is_open())
-                self->watch(*page);
-        }));
+            }
+            // The pages approved for a document that is gone, so ask the one that replaced it.
+            if (approved && self->m_view->traversable().active_document().id() != document_id) {
+                self->start();
+                return;
+            }
+            self->answer(approved);
+        });
     }
 
     void answer(bool closes)
     {
         running_checks().remove(m_view_id);
-        m_responsiveness_watches.clear();
         auto waiters = move(m_waiters);
         for (auto& waiter : waiters)
             waiter(closes);
@@ -1504,9 +1491,6 @@ private:
 
     WeakPtr<ViewImplementation> m_view;
     u64 m_view_id { 0 };
-    Web::HTML::CrossProcessId m_document_id;
-    Optional<Web::HTML::CrossProcessId> m_check_id;
-    Vector<NonnullRefPtr<ResponsivenessWatch>> m_responsiveness_watches;
     Vector<OnAnswer> m_waiters;
 };
 

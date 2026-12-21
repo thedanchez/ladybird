@@ -366,11 +366,10 @@ fn topmost_layout_node_of_top_layer_placement(arena: &LayoutNodeArena, layout_no
 /// the caret anchors in and the control takes its baseline from.
 pub(crate) fn text_produces_line_box_fragment_when_empty(
     engine: &RetainedState,
-    text: StyleNodeID,
+    parent: Option<StyleNodeID>,
     is_in_user_agent_shadow_tree: bool,
 ) -> bool {
     use crate::css::style::bridge::element_construction_fact::{IS_EDITING_HOST, IS_HTML_INPUT_ELEMENT};
-    let parent = engine.text_parent(text);
     let parent_is_editing_host = parent
         .filter(|parent| parent.element_index().is_some())
         .is_some_and(|parent| engine.element_construction_facts(parent) & IS_EDITING_HOST != 0);
@@ -568,12 +567,8 @@ impl TreeBuildJob {
 
         // Table fixup can free a rebuilt root after it was recorded, such as whitespace at the edge of a
         // row group, so only the roots that are still live wait for the partial relayout plan.
-        let live_rebuilt_subtree_roots: Vec<NodeSlotId> = state
-            .rebuilt_subtree_roots
-            .iter()
-            .copied()
-            .filter(|root| arena.slot_is_live(*root))
-            .collect();
+        let mut live_rebuilt_subtree_roots = std::mem::take(&mut state.rebuilt_subtree_roots);
+        live_rebuilt_subtree_roots.retain(|&root| arena.slot_is_live(root));
         if traces_build {
             let created = arena.take_live_tree_build_allocations();
             arena.layout_trace.note_tree_build(
@@ -1325,11 +1320,10 @@ impl<'a> TreeBuilderHost<'a> {
         let is_in_user_agent_shadow_tree =
             self.arena().node_flags(slot) & NodeFlag::IsInUserAgentShadowTree as u32 != 0;
         let (produces_line_box_fragment_when_empty, parent_element) = self.arena().with_style_store(|engine| {
+            let parent = engine.text_parent(text);
             (
-                text_produces_line_box_fragment_when_empty(engine, text, is_in_user_agent_shadow_tree),
-                engine
-                    .text_parent(text)
-                    .filter(|parent| parent.element_index().is_some()),
+                text_produces_line_box_fragment_when_empty(engine, parent, is_in_user_agent_shadow_tree),
+                parent.filter(|parent| parent.element_index().is_some()),
             )
         });
         self.arena_mut().set_node_flag(

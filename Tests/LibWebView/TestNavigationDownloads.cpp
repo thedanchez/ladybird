@@ -113,6 +113,9 @@ public:
     // The number of requests for url(), not counting the page.
     size_t request_count() const { return m_request_count.load(); }
 
+    void hold_headers(bool hold) { m_hold_headers.store(hold); }
+    bool disconnected_before_headers() const { return m_disconnected_before_headers.load(); }
+
     // The head of the last request for url().
     ByteString last_request() const
     {
@@ -185,6 +188,17 @@ private:
             m_last_request = request.to_byte_string();
         }
         m_request_count.fetch_add(1);
+        while (m_hold_headers.load() && !m_shutting_down.load()) {
+            pollfd poll_fd { .fd = client, .events = POLLIN, .revents = 0 };
+            auto ready = Core::System::poll({ &poll_fd, 1 }, 10);
+            if (!ready.is_error() && ready.value() > 0) {
+                auto read = Core::System::read(client, buffer);
+                if (read.is_error() || read.value() == 0) {
+                    m_disconnected_before_headers.store(true);
+                    return;
+                }
+            }
+        }
 
         auto head = ByteString::formatted("HTTP/1.1 {}\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n", m_status, m_headers, m_body.size());
         if (!write_all(client, head.bytes()))
@@ -226,6 +240,8 @@ private:
     u16 m_port { 0 };
     RefPtr<Threading::Thread> m_thread;
     Atomic<bool> m_shutting_down { false };
+    Atomic<bool> m_hold_headers { false };
+    Atomic<bool> m_disconnected_before_headers { false };
     Atomic<size_t> m_request_count { 0 };
     Atomic<bool> m_served_changing_url { false };
     Atomic<int> m_held_client { -1 };
@@ -448,7 +464,7 @@ ByteString name_of_download(StringView what, FinishedDownloadRecorder const& rec
     return recorder.finished()->destination.basename();
 }
 
-void expect_inline_filename_is_used_if_the_source_document_is_same_origin(Core::AnonymousBuffer const& theme)
+void expect_inline_filename_is_used(Core::AnonymousBuffer const& theme)
 {
     auto headers = [](StringView filename) {
         return ByteString::formatted("Content-Type: application/octet-stream\r\nContent-Disposition: inline; filename=\"{}\"\r\n", filename);
@@ -475,7 +491,7 @@ void expect_inline_filename_is_used_if_the_source_document_is_same_origin(Core::
         load_page(*view, server.page_url());
         FinishedDownloadRecorder recorder;
         view->run_javascript(MUST(String::formatted("location.href = '{}'", server.url(true))));
-        EXPECT_NE(name_of_download("a navigation from a cross-site document"sv, recorder), "from-cross-site.bin"sv);
+        EXPECT_EQ(name_of_download("a navigation from a cross-site document"sv, recorder), "from-cross-site.bin"sv);
     }
 }
 
@@ -885,6 +901,86 @@ void expect_navigation_renders_sniffed_html(Core::AnonymousBuffer const& theme)
 
 }
 
+TEST_CASE(private_hyperlink_download_outlives_its_window_before_headers)
+{
+    Test::HeadlessTestEnvironment environment { "TestPrivateHyperlinkDownload"sv };
+    VERIFY(setenv("XDG_DOWNLOAD_DIR", environment.directory().characters(), 1) == 0);
+    signal(SIGPIPE, SIG_IGN);
+    auto app = TRY_OR_FAIL(environment.create_application());
+    auto theme = TRY_OR_FAIL(Gfx::load_system_theme(LexicalPath::join(WebView::s_ladybird_resource_root, "themes"sv, "Default.ini"sv).string()));
+    auto body = make_body(4096);
+    TestHttpServer server { "Content-Type: application/octet-stream\r\n"sv, body, {} };
+    FinishedDownloadRecorder recorder;
+    WeakPtr<WebView::BrowsingSession> original;
+    {
+        auto view = WebView::HeadlessWebView::create(theme, { 800, 600 }, WebView::IsPrivate::Yes);
+        original = view->session().make_weak_ptr();
+        load_page(*view, server.page_url());
+        server.hold_headers(true);
+        click_download_link(*view, server.url().serialize(), "private-link.bin"sv);
+        Core::EventLoop::current().spin_until([&] { return app->file_downloader().has_detached_downloads(); });
+    }
+    Core::EventLoop::current().spin_until([] { return !WebView::Application::private_session_if_open(); });
+    VERIFY(original);
+    auto next = WebView::HeadlessWebView::create(theme, { 800, 600 }, WebView::IsPrivate::Yes);
+    VERIFY(&next->session() != original.ptr());
+    server.hold_headers(false);
+    Core::EventLoop::current().spin_until([&] { return !original; });
+
+    EXPECT(!recorder.has_started());
+    EXPECT(!app->file_downloader().has_detached_downloads());
+    EXPECT(app->file_downloader().downloads_of_session(WebView::IsPrivate::Yes).is_empty());
+    auto file = TRY_OR_FAIL(Core::File::open(LexicalPath::join(environment.directory(), "private-link.bin"sv).string(), Core::File::OpenMode::Read));
+    auto contents = TRY_OR_FAIL(file->read_until_eof());
+    EXPECT(contents.bytes() == body.bytes());
+}
+
+TEST_CASE(resetting_private_browsing_stops_a_pending_hyperlink_request)
+{
+    Test::HeadlessTestEnvironment environment { "TestResetPrivateHyperlink"sv };
+    auto app = TRY_OR_FAIL(environment.create_application());
+    auto theme = TRY_OR_FAIL(Gfx::load_system_theme(LexicalPath::join(WebView::s_ladybird_resource_root, "themes"sv, "Default.ini"sv).string()));
+    TestHttpServer server { "Content-Type: application/octet-stream\r\n"sv, make_body(4096), {} };
+    auto view = WebView::HeadlessWebView::create(theme, { 800, 600 }, WebView::IsPrivate::Yes);
+    load_page(*view, server.page_url());
+    server.hold_headers(true);
+    click_download_link(*view, server.url().serialize(), "reset.bin"sv);
+    auto timer = Core::Timer::create_repeating(AK::Duration::from_milliseconds(10), [] { });
+    timer->start();
+    Core::EventLoop::current().spin_until([&] { return server.request_count() > 0; });
+    VERIFY(app->file_downloader().has_detached_downloads());
+    app->reset_private_browsing_session();
+    EXPECT(!app->file_downloader().has_detached_downloads());
+    Core::EventLoop::current().spin_until([&] { return server.disconnected_before_headers(); });
+}
+
+TEST_CASE(old_private_views_cannot_start_downloads_after_reset)
+{
+    Test::HeadlessTestEnvironment environment { "TestPrivateDownloadsAfterReset"sv };
+    VERIFY(setenv("XDG_DOWNLOAD_DIR", environment.directory().characters(), 1) == 0);
+    signal(SIGPIPE, SIG_IGN);
+    auto app = TRY_OR_FAIL(environment.create_application());
+    auto theme = TRY_OR_FAIL(Gfx::load_system_theme(LexicalPath::join(WebView::s_ladybird_resource_root, "themes"sv, "Default.ini"sv).string()));
+    TestHttpServer server { "Content-Disposition: attachment\r\n"sv, make_body(4096), {} };
+    auto view = WebView::HeadlessWebView::create(theme, { 800, 600 }, WebView::IsPrivate::Yes);
+    load_page(*view, server.page_url());
+    FinishedDownloadRecorder recorder;
+    server.hold_headers(true);
+    view->load_from_browser_ui(server.url());
+    auto timer = Core::Timer::create_repeating(AK::Duration::from_milliseconds(10), [] { });
+    timer->start();
+    Core::EventLoop::current().spin_until([&] { return server.request_count() > 0; });
+
+    app->reset_private_browsing_session();
+    auto next = WebView::HeadlessWebView::create(theme, { 800, 600 }, WebView::IsPrivate::Yes);
+    EXPECT(next->session().may_start_download());
+    server.hold_headers(false);
+    view->download_url(server.url(), WebView::ViewImplementation::PromptForPath::No);
+    click_download_link(*view, server.url().serialize(), "late.bin"sv);
+    expect_nothing_downloads("an old private view after a reset"sv, recorder);
+    EXPECT_EQ(server.request_count(), 1uz);
+}
+
 TEST_CASE(navigation_downloads)
 {
     Test::HeadlessTestEnvironment environment { "TestNavigationDownloads"sv, 120 };
@@ -929,7 +1025,7 @@ TEST_CASE(navigation_downloads)
     expect_cross_site_navigation_downloads_body(theme, "a cross-site response sniffed from bytes that arrive in parts"sv, {}, body, false, 500);
     expect_navigation_downloads_buffered_body(theme);
     expect_reload_downloads_body(theme, body);
-    expect_inline_filename_is_used_if_the_source_document_is_same_origin(theme);
+    expect_inline_filename_is_used(theme);
     expect_navigation_renders_sniffed_html(theme);
     expect_response_that_fails_before_its_type_is_known_downloads_nothing(theme);
     expect_navigation_ended_while_the_type_is_unknown_downloads_nothing(theme, NavigationEnd::NavigationAway);

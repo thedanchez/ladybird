@@ -518,7 +518,18 @@ void HubConnection::app_read_clipboard_item(u64 request_id)
 
 void HubConnection::app_ask_user_for_download_path(u64 request_id, ByteString file)
 {
+    // The picker can be the last window. Give the Hub time to report a canceled save
+    // before closing the picker lets Qt quit.
+    if (++m_pending_download_paths == 1 && QApplication::quitOnLastWindowClosed())
+        m_download_path_quit_lock.emplace();
     Application::the().ask_user_for_download_path(request_id, file);
+}
+
+void HubConnection::app_did_handle_download_path()
+{
+    VERIFY(m_pending_download_paths > 0);
+    if (--m_pending_download_paths == 0)
+        m_download_path_quit_lock.clear();
 }
 
 void HubConnection::download_added(Hub::DownloadState download)
@@ -529,6 +540,11 @@ void HubConnection::download_added(Hub::DownloadState download)
 void HubConnection::download_updated(Hub::DownloadState download)
 {
     RemoteDownloads::the().did_update(download);
+}
+
+void HubConnection::detached_downloads_changed(bool active)
+{
+    RemoteDownloads::the().set_has_detached_downloads(active);
 }
 
 void HubConnection::download_removed(u64 id, WebView::IsPrivate is_private)
@@ -554,6 +570,18 @@ void HubConnection::pip_set_video_size(u64 view_id, Gfx::IntSize video_size)
 void HubConnection::pip_close(u64 view_id)
 {
     Application::the().close_picture_in_picture_window(view_id);
+}
+
+void HubConnection::extension_shortcuts_changed(Vector<String> shortcuts, Vector<String> private_shortcuts)
+{
+    if (shortcuts == m_extension_shortcuts && private_shortcuts == m_private_extension_shortcuts)
+        return;
+    m_extension_shortcuts = move(shortcuts);
+    m_private_extension_shortcuts = move(private_shortcuts);
+    for (auto* widget : QApplication::topLevelWidgets()) {
+        if (auto* window = as_if<BrowserWindow>(widget))
+            window->update_extension_shortcuts();
+    }
 }
 
 void HubConnection::extension_actions_changed(Vector<Hub::ExtensionAction> actions, bool has_loaded_extensions)
@@ -1152,6 +1180,12 @@ void HubConnection::view_state_changed(u64 view_id, Hub::ViewState state)
     }
 }
 
+void HubConnection::view_single_word_host_resolved(u64 view_id, u64 lookup_id, URL::URL url)
+{
+    if (auto* view = RemoteView::find(view_id); view && view->on_single_word_host_resolved)
+        view->on_single_word_host_resolved(lookup_id, move(url));
+}
+
 void HubConnection::view_load_start(u64 view_id)
 {
     if (auto* view = RemoteView::find(view_id); view && view->on_load_start)
@@ -1222,10 +1256,10 @@ void HubConnection::view_loading_state_change(u64 view_id, bool is_loading)
         view->on_loading_state_change(move(is_loading));
 }
 
-void HubConnection::view_top_level_navigation_commit(u64 view_id)
+void HubConnection::view_top_level_navigation_commit(u64 view_id, bool commits_load)
 {
     if (auto* view = RemoteView::find(view_id); view && view->on_top_level_navigation_commit)
-        view->on_top_level_navigation_commit();
+        view->on_top_level_navigation_commit(commits_load);
 }
 
 void HubConnection::view_browser_history_traversal_complete(u64 view_id)
@@ -1280,6 +1314,26 @@ void HubConnection::view_request_prompt(u64 view_id, Utf16String message, Utf16S
 {
     if (auto* view = RemoteView::find(view_id); view && view->on_request_prompt)
         view->on_request_prompt(move(message), move(default_value));
+}
+
+void HubConnection::view_request_authentication(u64 view_id, u64 request_id, URL::URL url, bool navigates_top_level_traversable)
+{
+    if (auto* view = RemoteView::find(view_id); view && view->on_request_authentication)
+        view->on_request_authentication(request_id, url, navigates_top_level_traversable);
+    else
+        async_view_authentication_closed(view_id, request_id, Optional<Utf16String> {}, Utf16String {});
+}
+
+void HubConnection::view_cancel_authentication_request(u64 view_id, u64 request_id)
+{
+    if (auto* view = RemoteView::find(view_id); view && view->on_cancel_authentication_request)
+        view->on_cancel_authentication_request(request_id);
+}
+
+void HubConnection::view_page_cover_change(u64 view_id, bool is_covered)
+{
+    if (auto* view = RemoteView::find(view_id); view && view->on_page_cover_change)
+        view->on_page_cover_change(is_covered);
 }
 
 void HubConnection::view_request_set_prompt_text(u64 view_id, Utf16String message)
@@ -1413,6 +1467,25 @@ void HubConnection::view_cancel_paste_confirmation(u64 view_id)
 {
     if (auto* view = RemoteView::find(view_id); view && view->on_cancel_paste_confirmation)
         view->on_cancel_paste_confirmation();
+}
+
+void HubConnection::view_request_display_capture_choice(u64 view_id, u64 choice_id, ScreenCapture::SelectionOptions options, URL::Origin origin_of_asking_document)
+{
+    auto* view = RemoteView::find(view_id);
+    if (!view || !view->on_request_display_capture_choice) {
+        async_view_answer_display_capture_choice(view_id, choice_id, {});
+        return;
+    }
+    view->on_request_display_capture_choice(choice_id, options, origin_of_asking_document, [view_id, choice_id](Optional<WebView::DisplayCaptureChoice> choice) {
+        if (auto* hub = HubConnection::the_if_connected())
+            hub->async_view_answer_display_capture_choice(view_id, choice_id, move(choice));
+    });
+}
+
+void HubConnection::view_withdraw_display_capture_choice(u64 view_id, u64 choice_id)
+{
+    if (auto* view = RemoteView::find(view_id); view && view->on_withdraw_display_capture_choice)
+        view->on_withdraw_display_capture_choice(choice_id);
 }
 
 void HubConnection::view_tab_indicator_change(u64 view_id, WebView::TabIndicator indicator, bool visible)

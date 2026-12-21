@@ -4,6 +4,7 @@ set(SOURCES
     ApplyHistoryStep.cpp
     AudioServerActivity.cpp
     AudioServerControlClient.cpp
+    AuthenticationStore.cpp
     Authenticator.cpp
     AuthenticatorManager.cpp
     BluetoothAdvertScanner.cpp
@@ -32,6 +33,7 @@ set(SOURCES
     CrashReportReview.cpp
     CrashReportStore.cpp
     CrashReportSubmission.cpp
+    DisplayCaptureManager.cpp
     DownloadSegmentation.cpp
     DownloadStore.cpp
     Extension.cpp
@@ -64,6 +66,7 @@ set(SOURCES
     HelperProcess.cpp
     HistoryDebug.cpp
     HistoryStore.cpp
+    HostDisplay.cpp
     HybridSession.cpp
     HSTSStore.cpp
     ImageDecoderControlClient.cpp
@@ -104,6 +107,7 @@ set(SOURCES
     RecordingNotificationBackend.cpp
     RequestServerManager.cpp
     RequestServerSiteBindings.cpp
+    ScreenCaptureServerControlClient.cpp
     SearchEngine.cpp
     ServiceWorkerCacheStorage.cpp
     ServiceWorkerCacheStore.cpp
@@ -167,7 +171,7 @@ if (APPLE)
     )
     set_source_files_properties(BluetoothAdvertScannerMacOS.mm MediaSessionPlatformBackendMacOS.mm NotificationBackendMacOS.mm PlatformAuthenticatorBackendMacOS.mm QuarantineMacOS.mm StringConversionsMacOS.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
 elseif (LINUX)
-    list(APPEND SOURCES AudioDaemonSocket.cpp BluetoothAdvertScannerLinux.cpp CameraDaemonSocket.cpp CrashReportPOSIX.cpp FidoHIDDeviceLinux.cpp PlatformAuthenticatorBackendLinux.cpp)
+    list(APPEND SOURCES AudioDaemonSocket.cpp BluetoothAdvertScannerLinux.cpp CameraDaemonSocket.cpp CrashReportPOSIX.cpp CrashSymbolizerClient.cpp FidoHIDDeviceLinux.cpp PlatformAuthenticatorBackendLinux.cpp)
 endif()
 
 if (NOT WIN32)
@@ -178,11 +182,11 @@ endif()
 
 if (LINUX OR CMAKE_SYSTEM_NAME STREQUAL "FreeBSD")
     # Web notifications reach the desktop's notification daemon over the session bus, and a sandboxed browser's
-    # positions and external URLs go through the desktop portals on it. On Linux, the passkeys of the browser reach the
-    # keyring of the user over it too, and a passkey ceremony with a phone reaches the Bluetooth daemon over the system
-    # bus.
+    # positions and external URLs go through the desktop portals on it, as do the screens and windows that pages capture.
+    # On Linux, the passkeys of the browser reach the keyring of the user over it too, and a passkey ceremony with a phone
+    # reaches the Bluetooth daemon over the system bus.
     pkg_check_modules(DBUS REQUIRED IMPORTED_TARGET dbus-1)
-    list(APPEND SOURCES DBusEventLoopConnection.cpp DesktopPortal.cpp GeolocationProviderPortal.cpp NotificationBackendFreedesktop.cpp)
+    list(APPEND SOURCES DBusEventLoopConnection.cpp DesktopPortal.cpp GeolocationProviderPortal.cpp NotificationBackendFreedesktop.cpp ScreenCastPortal.cpp)
 endif()
 
 set(GENERATED_SOURCES ${CURRENT_LIB_GENERATED})
@@ -191,6 +195,8 @@ compile_ipc(UIProcessServer.ipc UIProcessServerEndpoint.h)
 compile_ipc(UIProcessClient.ipc UIProcessClientEndpoint.h)
 compile_ipc(../../Services/VideoDecoderServer/VideoDecoderServerControl.ipc ../../Services/VideoDecoderServer/VideoDecoderServerControlEndpoint.h)
 compile_ipc(../../Services/VideoDecoderServer/VideoDecoderServerControlClient.ipc ../../Services/VideoDecoderServer/VideoDecoderServerControlClientEndpoint.h)
+compile_ipc(../../Services/ScreenCaptureServer/ScreenCaptureServerControl.ipc ../../Services/ScreenCaptureServer/ScreenCaptureServerControlEndpoint.h)
+compile_ipc(../../Services/ScreenCaptureServer/ScreenCaptureServerControlClient.ipc ../../Services/ScreenCaptureServer/ScreenCaptureServerControlClientEndpoint.h)
 
 set(GENERATED_SOURCES
     ${GENERATED_SOURCES}
@@ -202,6 +208,8 @@ set(GENERATED_SOURCES
     ../../Services/ImageDecoder/ImageDecoderControlEndpoint.h
     ../../Services/RequestServer/RequestClientEndpoint.h
     ../../Services/RequestServer/RequestServerEndpoint.h
+    ../../Services/ScreenCaptureServer/ScreenCaptureServerControlClientEndpoint.h
+    ../../Services/ScreenCaptureServer/ScreenCaptureServerControlEndpoint.h
     ../../Services/VideoDecoderServer/VideoDecoderServerControlClientEndpoint.h
     ../../Services/VideoDecoderServer/VideoDecoderServerControlEndpoint.h
     UIProcessClientEndpoint.h

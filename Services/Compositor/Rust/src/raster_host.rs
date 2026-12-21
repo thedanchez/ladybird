@@ -387,6 +387,7 @@ pub struct FfiRasterHost {
     pub make_webgl_context_current: unsafe extern "C" fn(*mut c_void, u64, CanvasId, *mut DefaultBuffers),
     pub resolve_webgl_drawing_buffer: unsafe extern "C" fn(*mut c_void, u64, CanvasId),
     pub set_webgl_drawing_buffer_size: unsafe extern "C" fn(*mut c_void, u64, CanvasId, IntSize),
+    pub webgl_drawing_buffer_size: unsafe extern "C" fn(*mut c_void, u64, CanvasId, *mut IntSize) -> bool,
     /// Arguments: the client, the canvas, whether the drawing buffer is preserved, and whether the frame presented last
     /// goes on being shown where there is one.
     pub present_webgl_context: unsafe extern "C" fn(*mut c_void, u64, CanvasId, bool, bool) -> PresentOutcome,
@@ -395,6 +396,22 @@ pub struct FfiRasterHost {
     pub read_back_webgl_drawing_buffer:
         unsafe extern "C" fn(*mut c_void, u64, CanvasId, bool, IntRect, *mut u8, usize, *mut IntSize) -> bool,
     pub webgl_can_copy_images_into_textures: unsafe extern "C" fn(*mut c_void, u64, CanvasId) -> bool,
+    /// Arguments: the client, its placeholder canvas, and where the size of the frame a capture reads is written.
+    /// Answers false where there is no such placeholder or its frame is not origin-clean. The owner of the placeholder
+    /// hears of the next frame committed to it.
+    pub placeholder_canvas_size_for_capture: unsafe extern "C" fn(*mut c_void, u64, CanvasId, *mut IntSize) -> bool,
+    /// Arguments: the client, its placeholder canvas, where the premultiplied sRGB pixels go, how many bytes fit there,
+    /// and where the size of what was read is written.
+    pub read_back_placeholder_canvas_for_capture:
+        unsafe extern "C" fn(*mut c_void, u64, CanvasId, *mut u8, usize, *mut IntSize) -> bool,
+    /// Arguments: the client, an image frame it registered, and where the frame's size is written. Answers false where
+    /// the client has registered no frame under the id.
+    pub image_frame_size_for_capture:
+        unsafe extern "C" fn(*mut c_void, u64, ImageFrameResourceId, *mut IntSize) -> bool,
+    /// Arguments: the client, an image frame it registered, where the premultiplied sRGB pixels go, how many bytes fit
+    /// there, and where the size of what was read is written.
+    pub read_image_frame_for_capture:
+        unsafe extern "C" fn(*mut c_void, u64, ImageFrameResourceId, *mut u8, usize, *mut IntSize) -> bool,
     /// Arguments: the client, the sink of the video, the generation of its frame, and where the frame and its size are
     /// written. Answers whether the client holds that frame, which it hands over with one reference.
     pub held_video_frame:
@@ -429,8 +446,6 @@ pub struct FfiImageConversion {
     pub export_format: u8,
     pub flip_y: bool,
     pub premultiply_alpha: bool,
-    pub has_target_size: bool,
-    pub target_size: IntSize,
 }
 
 #[repr(C)]
@@ -997,6 +1012,76 @@ impl RasterHost {
         unsafe { (self.0.destroy_canvas_2d_context)(self.host(), client, canvas_id) };
     }
 
+    pub(crate) fn webgl_drawing_buffer_size(&self, client: WebContentClientId, canvas_id: CanvasId) -> Option<IntSize> {
+        let mut size = IntSize::default();
+        // SAFETY: The host outlives this and writes the size during the call.
+        unsafe { (self.0.webgl_drawing_buffer_size)(self.host(), client.0, canvas_id, &raw mut size) }.then_some(size)
+    }
+
+    pub(crate) fn placeholder_canvas_size_for_capture(
+        &self,
+        client: WebContentClientId,
+        canvas_id: CanvasId,
+    ) -> Option<IntSize> {
+        let mut size = IntSize::default();
+        // SAFETY: The host outlives this and writes the size during the call.
+        unsafe { (self.0.placeholder_canvas_size_for_capture)(self.host(), client.0, canvas_id, &raw mut size) }
+            .then_some(size)
+    }
+
+    pub(crate) fn read_back_placeholder_canvas_for_capture(
+        &self,
+        client: WebContentClientId,
+        canvas_id: CanvasId,
+        pixels: &SharedMemory,
+    ) -> Option<IntSize> {
+        let mut size = IntSize::default();
+        // SAFETY: The host outlives this, the mapping holds as many writable bytes, and the host writes the size.
+        unsafe {
+            (self.0.read_back_placeholder_canvas_for_capture)(
+                self.host(),
+                client.0,
+                canvas_id,
+                pixels.as_ptr(),
+                pixels.len(),
+                &raw mut size,
+            )
+        }
+        .then_some(size)
+    }
+
+    pub(crate) fn image_frame_size_for_capture(
+        &self,
+        client: WebContentClientId,
+        image_frame_id: ImageFrameResourceId,
+    ) -> Option<IntSize> {
+        let mut size = IntSize::default();
+        // SAFETY: The host outlives this and writes the size during the call.
+        unsafe { (self.0.image_frame_size_for_capture)(self.host(), client.0, image_frame_id, &raw mut size) }
+            .then_some(size)
+    }
+
+    pub(crate) fn read_image_frame_for_capture(
+        &self,
+        client: WebContentClientId,
+        image_frame_id: ImageFrameResourceId,
+        pixels: &SharedMemory,
+    ) -> Option<IntSize> {
+        let mut size = IntSize::default();
+        // SAFETY: The host outlives this, the mapping holds as many writable bytes, and the host writes the size.
+        unsafe {
+            (self.0.read_image_frame_for_capture)(
+                self.host(),
+                client.0,
+                image_frame_id,
+                pixels.as_ptr(),
+                pixels.len(),
+                &raw mut size,
+            )
+        }
+        .then_some(size)
+    }
+
     pub fn read_back_canvas_2d_pixels(
         &self,
         client: u64,
@@ -1238,8 +1323,6 @@ impl WebGLHost for RasterHost {
             export_format: conversion.export_format as u8,
             flip_y: conversion.flip_y,
             premultiply_alpha: conversion.premultiply_alpha,
-            has_target_size: conversion.target_size.is_some(),
-            target_size: conversion.target_size.unwrap_or_default(),
         };
         let mut converted = FfiConvertedPixels {
             pixels: FfiCppObject::default(),
@@ -1278,7 +1361,8 @@ pub struct Canvas2DPainting<'a> {
 }
 
 impl Canvas2DPainting<'_> {
-    pub fn play_tape(&mut self, tape: &[u8], state: &mut Canvas2DState) {
+    /// Answers whether the tape drew.
+    pub fn play_tape(&mut self, tape: &[u8], state: &mut Canvas2DState) -> bool {
         let FfiCanvas2DPainter {
             painter,
             canvas_host,
@@ -1298,7 +1382,7 @@ impl Canvas2DPainting<'_> {
                     color_space,
                 } => put_pixels(*canvas_host, ak::Span::new(pixels), position, size, color_space),
             }
-        });
+        })
     }
 
     pub fn end_reporting_whether_it_read_gpu_pixels_that_change_outside_skia(self) -> bool {

@@ -111,13 +111,10 @@ pub struct FfiAnimationInvalidation {
 
 /// One final style assignment.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(C)]
 pub struct FfiStyleDelta {
     pub style_node: u32,
     pub old_style_record: u64,
     pub new_style_record: u64,
-    pub reaction: u8,
-    pub inherited_style_groups: u8,
     pub pseudo_kind: u8,
     /// The non-inherited style groups an engine-computed element read straight from its parent
     /// through an explicit `inherit`, which the host marks the parent with; all of them when
@@ -141,7 +138,23 @@ pub struct FfiStyleDelta {
     pub composed_by_the_host: bool,
 }
 
-impl FfiStyleDelta {}
+impl FfiStyleDelta {
+    /// Each element with its pseudo-elements. Skip rows for a hidden element's pseudo-elements
+    /// where the element has no row of its own.
+    pub(crate) fn element_groups(rows: &[Self]) -> impl Iterator<Item = &[Self]> {
+        rows.chunk_by(|a, b| a.style_node == b.style_node && b.pseudo_kind != u8::MAX)
+            .filter(|group| group[0].pseudo_kind == u8::MAX)
+    }
+
+    /// A published element always receives a recomputed style. Its pseudo-elements follow in the same update.
+    pub(crate) fn reaction(&self) -> u8 {
+        use super::input_types::{STYLE_REACTION_PUBLISHED_STYLE, STYLE_REACTION_RECOMPUTE_STYLE};
+        match self.pseudo_kind {
+            u8::MAX => STYLE_REACTION_PUBLISHED_STYLE | STYLE_REACTION_RECOMPUTE_STYLE,
+            _ => STYLE_REACTION_PUBLISHED_STYLE,
+        }
+    }
+}
 
 /// An engine record a demand settled.
 #[derive(Clone, Copy, Debug)]
@@ -166,9 +179,9 @@ impl Default for FfiEngineComputedRecord {
 pub const PSEUDO_RECORD_SLOTS: usize = 11;
 
 #[derive(Default)]
-pub(crate) struct FfiStyleUpdateOutput {
-    answers: Vec<FfiStyleDelta>,
-    reclaimed_style_atoms: Vec<super::atoms::ReclaimedStyleAtom>,
+pub(super) struct StyleUpdateOutput {
+    pub(super) rows: Vec<FfiStyleDelta>,
+    pub(super) reclaimed_style_atoms: Vec<super::atoms::ReclaimedStyleAtom>,
 }
 
 /// A host-owned object the engine names but never follows.
@@ -253,12 +266,9 @@ pub struct FfiDocumentStyleComputationInputs {
     pub style_sheet_resource_context_count: usize,
     /// Which collection of the contexts the host lends, which the engine need not read where it holds that one.
     pub style_sheet_resource_contexts_version: u64,
-    /// What `media()` conditions in `if()` read, lent for the boundary call only as the style
-    /// update's media environment holds them: an `FfiMediaFeatureValue` for each media feature,
-    /// and the `FfiLengthResolutionContext` lengths in a media query resolve against. The engine
-    /// copies them and clears these fields before it keeps the inputs.
-    pub media_feature_values: FfiHostHandle,
-    pub media_feature_value_count: usize,
+    /// The inputs for media() conditions in if(), lent for the boundary call only. The engine
+    /// copies the window and page features and the length context before it keeps the inputs.
+    pub media_features: FfiHostHandle,
     pub media_length_resolution_context: FfiHostHandle,
     /// What a custom function call reads, lent for the boundary call only: an
     /// `FfiCustomFunctionEntry` for each `@function` rule of each scope. None where no scope holds
@@ -346,8 +356,7 @@ impl Default for FfiDocumentStyleComputationInputs {
             style_sheet_resource_contexts: FfiHostHandle { address: 0 },
             style_sheet_resource_context_count: 0,
             style_sheet_resource_contexts_version: 0,
-            media_feature_values: FfiHostHandle { address: 0 },
-            media_feature_value_count: 0,
+            media_features: FfiHostHandle { address: 0 },
             media_length_resolution_context: FfiHostHandle { address: 0 },
             custom_functions: FfiHostHandle { address: 0 },
             custom_function_count: 0,
@@ -837,7 +846,6 @@ pub mod element_construction_fact {
 /// order and crosses the boundary as its underlying byte.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
 #[repr(u8)]
-#[cfg_attr(not(test), expect(dead_code, reason = "C++ constructs the variants Rust does not"))]
 pub enum ElementBoxKind {
     /// The computed display decides the box on its own.
     #[default]
@@ -1663,11 +1671,11 @@ pub(crate) fn intern_native_text(engine: &mut StyleEngine, units: &[u16]) -> Sty
 ///
 /// # Safety
 /// The host lends the buffers `computation_inputs` names for this call.
-pub(crate) unsafe fn run_style_update(
+pub(super) unsafe fn run_style_update(
     engine: &mut StyleEngine,
     root: StyleNodeID,
     mut computation_inputs: FfiDocumentStyleComputationInputs,
-) -> FfiStyleUpdateOutput {
+) -> StyleUpdateOutput {
     // SAFETY: Guaranteed by the caller.
     unsafe { engine.document_resource_contexts.take_in(&mut computation_inputs) };
     // SAFETY: The host lends the media environment the inputs name for this call.
@@ -1705,21 +1713,9 @@ pub(crate) unsafe fn run_style_update(
         )
     };
     engine.document_style_computation_inputs = computation_inputs;
-    FfiStyleUpdateOutput {
-        answers: engine.run_style_update(root),
+    StyleUpdateOutput {
+        rows: engine.run_style_update(root),
         reclaimed_style_atoms: std::mem::take(&mut engine.host.reclaimed_style_atoms),
-    }
-}
-
-impl FfiStyleUpdateOutput {
-    /// The rows the transaction answered.
-    pub(crate) fn answers(&self) -> &[FfiStyleDelta] {
-        &self.answers
-    }
-
-    /// The atoms the engine reclaimed as it took the transaction.
-    pub(crate) fn reclaimed_style_atoms(&self) -> &[super::atoms::ReclaimedStyleAtom] {
-        &self.reclaimed_style_atoms
     }
 }
 
