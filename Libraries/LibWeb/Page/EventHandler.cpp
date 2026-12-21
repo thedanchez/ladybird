@@ -1002,7 +1002,7 @@ static Vector<Web::AsyncScrollNodeStableID> wheel_scroll_chain_from(Layout::Node
     return scroll_chain;
 }
 
-EventResult EventHandler::handle_mousewheel(CSSPixelPoint visual_viewport_position, CSSPixelPoint screen_position, u32 button, u32 buttons, u32 modifiers, double wheel_delta_x, double wheel_delta_y, double wheel_tick_120ths_x, double wheel_tick_120ths_y, Web::WheelDeltaPrecision wheel_delta_precision, Web::ScrollGesturePhase scroll_gesture_phase, bool async_scroll_performed_default_action, Optional<AsyncScrollOperation>* async_scroll_operation, Optional<RemoteInputEventTarget>* remote_target, Optional<Web::WheelGestureMark> wheel_gesture_mark)
+EventResult EventHandler::handle_mousewheel(CSSPixelPoint visual_viewport_position, CSSPixelPoint screen_position, u32 button, u32 buttons, u32 modifiers, double wheel_delta_x, double wheel_delta_y, double wheel_tick_120ths_x, double wheel_tick_120ths_y, Web::WheelDeltaPrecision wheel_delta_precision, Web::ScrollGesturePhase scroll_gesture_phase, bool async_scroll_performed_default_action, Optional<AsyncScrollOperation>* async_scroll_operation, Optional<RemoteInputEventTarget>* remote_target, Optional<Web::WheelGestureMark> wheel_gesture_mark, bool wheel_turned_sideways)
 {
     // Don't consider the mouse within the viewport if an enter event hasn't occurred. This prevents elements being
     // hovered while the window is inactive on macOS.
@@ -1169,8 +1169,8 @@ EventResult EventHandler::handle_mousewheel(CSSPixelPoint visual_viewport_positi
     //     under the pointer, hosts a navigable.
     bool offer_to_nested_navigable = !pointer_lock_target && (!continues_latched_gesture || m_wheel_event_target_latch->gesture_handed_to_nested_navigable);
     if (wheel_event_target_node && offer_to_nested_navigable) {
-        if (auto result = dispatch_event_to_nested_navigable(*this, *wheel_event_target_layout_node, wheel_event_target_node, visual_viewport_position, remote_target, [screen_position, button, buttons, modifiers, wheel_delta_x, wheel_delta_y, wheel_tick_120ths_x, wheel_tick_120ths_y, wheel_delta_precision, scroll_gesture_phase, async_scroll_performed_default_action, async_scroll_operation, remote_target, wheel_gesture_mark](EventHandler& event_handler, CSSPixelPoint position) -> EventResult {
-                return event_handler.handle_mousewheel(position, screen_position, button, buttons, modifiers, wheel_delta_x, wheel_delta_y, wheel_tick_120ths_x, wheel_tick_120ths_y, wheel_delta_precision, scroll_gesture_phase, async_scroll_performed_default_action, async_scroll_operation, remote_target, wheel_gesture_mark);
+        if (auto result = dispatch_event_to_nested_navigable(*this, *wheel_event_target_layout_node, wheel_event_target_node, visual_viewport_position, remote_target, [screen_position, button, buttons, modifiers, wheel_delta_x, wheel_delta_y, wheel_tick_120ths_x, wheel_tick_120ths_y, wheel_delta_precision, scroll_gesture_phase, async_scroll_performed_default_action, async_scroll_operation, remote_target, wheel_gesture_mark, wheel_turned_sideways](EventHandler& event_handler, CSSPixelPoint position) -> EventResult {
+                return event_handler.handle_mousewheel(position, screen_position, button, buttons, modifiers, wheel_delta_x, wheel_delta_y, wheel_tick_120ths_x, wheel_tick_120ths_y, wheel_delta_precision, scroll_gesture_phase, async_scroll_performed_default_action, async_scroll_operation, remote_target, wheel_gesture_mark, wheel_turned_sideways);
             });
             result.has_value()) {
             record_input_routing(InputRoutingDecision::HandedToNestedNavigable, {}, wheel_event_target_node);
@@ -1214,7 +1214,12 @@ EventResult EventHandler::handle_mousewheel(CSSPixelPoint visual_viewport_positi
             // NB: The page's listeners have run by now and may have changed the page.
             document->update_layout(DOM::UpdateLayoutReason::EventHandlerHandleMouseWheel);
             auto* app_layout_node = app->layout_node(read);
-            if (app_layout_node && HTML::forward_pointer_event_to_app_element(*app, *app_layout_node, HTML::AppPointerEventKind::Wheel, visual_viewport_position, button, buttons, { CSSPixels(wheel_tick_120ths_x), CSSPixels(wheel_tick_120ths_y) }))
+            // NB: The client turns a step sideways for Shift itself, as it does under any other compositor, so it gets
+            //     the step as the wheel turned rather than as the UI turned it for the page.
+            CSSPixelPoint app_wheel_step { CSSPixels(wheel_tick_120ths_x), CSSPixels(wheel_tick_120ths_y) };
+            if (wheel_turned_sideways)
+                app_wheel_step = { CSSPixels(wheel_tick_120ths_y), CSSPixels(wheel_tick_120ths_x) };
+            if (app_layout_node && HTML::forward_pointer_event_to_app_element(*app, *app_layout_node, HTML::AppPointerEventKind::Wheel, visual_viewport_position, button, buttons, app_wheel_step))
                 dispatch_result = EventResult::Cancelled;
         }
     }

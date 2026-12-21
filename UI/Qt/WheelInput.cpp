@@ -136,6 +136,7 @@ WheelDelta wheel_delta_from_qt_event(QWheelEvent const& wheel_event)
     if (wheel_event.modifiers().testFlag(Qt::ShiftModifier) && wheel_delta.delta.x() == 0) {
         wheel_delta.delta = wheel_delta.delta.transposed();
         wheel_delta.tick_120ths = wheel_delta.tick_120ths.transposed();
+        wheel_delta.turned_sideways = true;
     }
 #endif
     return wheel_delta;

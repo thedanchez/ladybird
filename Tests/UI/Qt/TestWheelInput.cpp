@@ -45,13 +45,18 @@ TEST_CASE(shift_turns_a_vertical_wheel_step_sideways)
     // macOS has already turned the step sideways, if it was going to.
     EXPECT(down.delta.y() > 0);
     EXPECT_EQ(down.delta.x(), 0);
+    EXPECT(!down.turned_sideways);
 #else
     EXPECT(down.delta.x() > 0);
     EXPECT(down.tick_120ths.x() > 0);
     EXPECT_EQ(down.delta.y(), 0);
+    // An <app>'s client gets the step as the wheel turned, and turns it for Shift itself.
+    EXPECT(down.turned_sideways);
 #endif
     EXPECT(tilted_right.delta.x() > 0);
     EXPECT_EQ(tilted_right.delta.y(), 0);
+    // A wheel tilted sideways was not turned: the client gets it sideways too.
+    EXPECT(!tilted_right.turned_sideways);
 }
 
 TEST_CASE(alt_leaves_a_wheel_step_on_its_axis)
@@ -66,5 +71,6 @@ TEST_CASE(alt_leaves_a_wheel_step_on_its_axis)
     EXPECT(down.delta.y() > 0);
     EXPECT(down.tick_120ths.y() > 0);
     EXPECT_EQ(down.delta.x(), 0);
+    EXPECT(!down.turned_sideways);
 #endif
 }
