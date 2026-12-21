@@ -29,6 +29,8 @@ crate::stage::main_thread_ffi_entries!(without_host);
 
 unsafe extern "C" {
     safe fn web_html_expose_experimental_interfaces() -> bool;
+    /// Whether the app element may draw: only in the Domicile shell's own top-level document (HTML/AppElement.cpp).
+    fn web_html_app_element_may_draw(element: NodeRef) -> bool;
 }
 
 const APP_ID: usize = ak::fly_string_raw!("app-id");
@@ -59,6 +61,10 @@ pub(crate) unsafe fn surface_handle_of(element: &NodeCell) -> Option<ExternalSur
     let main_thread = unsafe { main_thread() };
     // SAFETY: The element is live.
     let element = unsafe { NodeRef::from_cell(element, &main_thread) };
+    // SAFETY: The element is live, and the call is made on the main thread.
+    if !unsafe { web_html_app_element_may_draw(element) } {
+        return None;
+    }
     surface_handle(as_element(&main_thread, element))
 }
 
@@ -73,13 +79,16 @@ pub(crate) fn attribute_change_steps(
     if name.namespace().is_some() || !value_changed || name.local_name().raw_identity() != APP_ID {
         return;
     }
+    // SAFETY: The element is live, and the call is made on the main thread.
+    let may_draw = unsafe { web_html_app_element_may_draw(element) };
     {
         let node = element.read(main_thread);
         let (Some(host), Some(style_node)) = (node.document_core().style_engine_host(), node.core().style_node_id())
         else {
             return;
         };
-        set_external_surface_paint_facts(host, style_node, surface_handle(as_element(main_thread, element)));
+        let handle = if may_draw { surface_handle(as_element(main_thread, element)) } else { None };
+        set_external_surface_paint_facts(host, style_node, handle);
     }
     hooks::image_step(
         main_thread,

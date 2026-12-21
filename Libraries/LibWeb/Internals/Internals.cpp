@@ -31,6 +31,8 @@
 #include <LibURL/Parser.h>
 #include <LibWeb/Animations/RecordHandles.h>
 #include <LibWeb/Bindings/Internals.h>
+#include <LibWeb/HTML/AppElement.h>
+#include <LibWeb/HTML/HTMLAppElement.h>
 #include <LibWeb/Bindings/MainThreadVM.h>
 #include <LibWeb/Bindings/Node.h>
 #include <LibWeb/Bindings/PlatformObject.h>
@@ -446,6 +448,13 @@ static void collect_garbage_from_the_outermost_event_loop_turn(MoveCells move_ce
 void Internals::set_delay_before_decoding_images_smaller(WebIDL::UnsignedLong milliseconds)
 {
     DOM::RustFFI::rust_bitmap_images_set_delay_before_decoding_smaller_for_testing(true, milliseconds);
+}
+
+// Whether an <app> draws, sizes and takes input for the surface its app-id names: only in the Domicile shell's document.
+bool Internals::app_element_names_a_surface(DOM::Element& element)
+{
+    auto* app = as_if<HTML::HTMLAppElement>(element);
+    return app && HTML::app_element_surface_handle(*app) != 0;
 }
 
 String Internals::decoded_image_frame_size(DOM::Element& element)

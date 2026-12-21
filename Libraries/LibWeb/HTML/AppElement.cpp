@@ -7,6 +7,7 @@
 #include <AK/Math.h>
 #include <LibWeb/Compositor/CompositorHost.h>
 #include <LibWeb/DOM/Document.h>
+#include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/HTML/AppElement.h>
 #include <LibWeb/HTML/HTMLAppElement.h>
 #include <LibWeb/Page/Page.h>
@@ -14,8 +15,18 @@
 
 namespace Web::HTML {
 
+bool app_element_may_draw_in(DOM::Document const& document)
+{
+    auto navigable = document.navigable();
+    if (!navigable || !navigable->is_top_level_traversable())
+        return false;
+    return document.origin().serialize() == "domicile://shell"sv;
+}
+
 u64 app_element_surface_handle(HTMLAppElement const& element)
 {
+    if (!app_element_may_draw_in(element.document()))
+        return 0;
     auto app_id = element.get_attribute("app-id"_utf16_fly_string);
     if (!app_id.has_value())
         return 0;
@@ -63,6 +74,14 @@ void forward_key_event_to_app_element(HTMLAppElement& element, UIEvents::KeyCode
         compositor_host->external_surface_key_event(handle, key, pressed);
 }
 
+}
+
+// Whether the app element `element` draws, for Rust/src/html/app.rs.
+extern "C" WEB_API bool web_html_app_element_may_draw(Web::DOM::Node const* element);
+
+bool web_html_app_element_may_draw(Web::DOM::Node const* element)
+{
+    return Web::HTML::app_element_may_draw_in(element->document());
 }
 
 // What HTMLAppElement.configure() in libweb_bindings_rust asks the compositor for: frames of the size, in CSS pixels, of

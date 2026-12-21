@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<script src="../include.js"></script>
+<app id="top" app-id="app-1"></app>
+<iframe id="frame" srcdoc='<app app-id="app-1"></app>'></iframe>
+<script>
+    // An <app> draws, sizes and takes input for a window only in the Domicile shell's own top-level document, whose
+    // origin is domicile://shell. This document, its frame and an SVG image's document are none of those.
+    const frame = document.getElementById("frame");
+    const frameLoaded = new Promise(resolve => frame.addEventListener("load", resolve));
+    asyncTest(async done => {
+        const top = document.getElementById("top");
+        println(`an <app> here is an HTMLAppElement: ${top instanceof HTMLAppElement}`);
+        println(`it names a surface: ${internals.appElementNamesASurface(top)}`);
+        const made = document.createElement("app");
+        made.setAttribute("app-id", "app-2");
+        document.body.append(made);
+        println(`one made by script names a surface: ${internals.appElementNamesASurface(made)}`);
+        println(`configure() answers at once that no frame comes: ${await made.configure(100, 100, 600000)}`);
+
+        await frameLoaded;
+        const framed = frame.contentDocument.querySelector("app");
+        println(`one in a frame names a surface: ${internals.appElementNamesASurface(framed)}`);
+        done();
+    });
+</script>

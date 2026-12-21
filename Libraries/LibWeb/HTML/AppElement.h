@@ -15,6 +15,11 @@ namespace Web::HTML {
 // What an <app> element hands the compositor for the producer of the external surface that it draws: the input that
 // the page leaves to it, and the sizes that the page asks it for. See Rust/src/html/app.rs for the element itself.
 
+// Whether an <app> in the document may draw, size and take input for a surface: only in the Domicile shell's own
+// document, the top-level one of the domicile://shell origin. Elsewhere, in a frame, a popup or an SVG image's document,
+// an <app> is inert: it names no surface.
+bool app_element_may_draw_in(DOM::Document const&);
+
 // The handle of the surface that the element's app-id attribute names, as the compositor computes it, or 0.
 u64 app_element_surface_handle(HTMLAppElement const&);
 

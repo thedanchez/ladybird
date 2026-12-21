@@ -1712,8 +1712,10 @@ bool CompositorState::begin_staged_rasterization(WebContentClientId client, u64 
             return this->current_video_frame(web_content_client, handle);
         };
     }
-    // NB: A rasterization for WebContent is not a frame, so what it draws of an external surface is not presented.
-    auto current_external_surface = [this](u64 handle, Gfx::IntSize drawn_size) { return external_surface_content(handle, drawn_size); };
+    // NB: A rasterization for WebContent ends up where WebContent, and so a page, may read it back: an image drawn into
+    //     a canvas, say. Another program's window is not the page's to read, so external surfaces draw nothing here, and
+    //     the sizes they are drawn at here do not configure them.
+    auto current_external_surface = [](u64, Gfx::IntSize) -> Optional<ExternalSurfaceContent> { return {}; };
     rasterization->painter_resources.emplace(rasterization->target_surface->skia_backend_context(), rasterization->fonts, rasterization->raster_cache, &rasterization->image_frames, &*rasterization->canvas_surfaces, move(current_video_frame), move(current_external_surface));
     Compositing::RustFFI::CanvasAtStart whole_surface_as_it_is { .matrix = Gfx::FloatMatrix4x4::identity(), .clip_bounds = rasterization->target_surface->rect(), .allows_lcd_text = false };
     rasterization->painter = make<SkiaPainter>(*rasterization->target_surface, whole_surface_as_it_is, *rasterization->painter_resources, PainterOptions { .gain_map_headroom = 1.f });

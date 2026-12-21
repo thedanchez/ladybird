@@ -1,0 +1,5 @@
+an <app> here is an HTMLAppElement: true
+it names a surface: false
+one made by script names a surface: false
+configure() answers at once that no frame comes: false
+one in a frame names a surface: false
