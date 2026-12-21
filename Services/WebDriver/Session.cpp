@@ -758,7 +758,9 @@ ErrorOr<NonnullRefPtr<Session::ServerPromise>> Session::start(LaunchBrowserCallb
 #if defined(AK_OS_MACOS)
     m_browser_endpoint = ByteString::formatted("{}.{}", WebView::mach_server_name_for_process("WebDriver"sv, Core::System::getpid()), m_session_id);
 #else
-    m_browser_endpoint = ByteString::formatted("{}/webdriver/session_{}_{}", TRY(Core::StandardPaths::runtime_directory()), Core::System::getpid(), m_session_id);
+    // NB: The browser's command line names this endpoint, and every account on the machine can read a command line,
+    //     so the name is random rather than the session id, which is all a WebDriver client needs to drive the session.
+    m_browser_endpoint = ByteString::formatted("{}/webdriver/session_{}_{:016x}{:016x}", TRY(Core::StandardPaths::runtime_directory()), Core::System::getpid(), get_random<u64>(), get_random<u64>());
 #endif
     TRY(create_server());
 
