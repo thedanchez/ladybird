@@ -15,4 +15,8 @@ endpoint ExternalSurfaceClient
     // are Linux evdev codes, and the buttons held are a set with bit 0 primary, 1 secondary and 2 middle.
     pointer_event(u64 surface_handle, u32 kind, Gfx::FloatPoint position, Gfx::FloatSize box_size, u32 button, u32 buttons, Gfx::FloatPoint wheel_delta) =|
     key_event(u64 surface_handle, u32 keycode, bool pressed) =|
+    // The surface has ended, as a buffer or a message for it was one the Compositor cannot take: a buffer it cannot
+    // import, a commit of a buffer it does not have. Its buffers are released, and messages that still name it are
+    // ignored. The producer's other surfaces, and its connection, are left as they are.
+    surface_lost(u64 surface_handle) =|
 }

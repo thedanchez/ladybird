@@ -5,7 +5,15 @@
  */
 
 #include <AK/ByteString.h>
+#include <AK/HashTable.h>
+#include <Compositor/CompositorState.h>
+#include <Compositor/ConnectionFromExternalSurfaceProducer.h>
+#include <Compositor/ExternalSurfaceClientEndpoint.h>
 #include <Compositor/ExternalSurfaceProducerListener.h>
+#include <Compositor/ExternalSurfaceServerEndpoint.h>
+#include <LibCore/AnonymousBuffer.h>
+#include <LibIPC/ConnectionToServer.h>
+#include <Utilities/ExternalSurfaceBridge.h>
 #include <LibCore/Environment.h>
 #include <LibCore/EventLoop.h>
 #include <LibCore/Socket.h>
@@ -76,4 +84,146 @@ TEST_CASE(the_producer_is_admitted_once_and_then_nothing_can_connect)
     pump(loop, [] { return false; });
     EXPECT_EQ(producers, 1);
     MUST(Core::Environment::unset(Compositor::ExternalSurfaceProducerListener::producer_pid_environment_variable));
+}
+
+// A producer, as the adapter is one: what it hears of its surfaces.
+class Producer final : public IPC::ConnectionToServer<ExternalSurfaceClientEndpoint, ExternalSurfaceServerEndpoint> {
+    C_OBJECT_ABSTRACT(Producer)
+
+public:
+    explicit Producer(NonnullOwnPtr<IPC::Transport> transport)
+        : IPC::ConnectionToServer<ExternalSurfaceClientEndpoint, ExternalSurfaceServerEndpoint>(*this, move(transport))
+    {
+    }
+
+    HashTable<u64> lost;
+    bool died { false };
+
+private:
+    virtual void die() override { died = true; }
+    virtual void buffer_released(u64, u64) override { }
+    virtual void frame_presented(u64, u64) override { }
+    virtual void configure(u64, Gfx::IntSize, u64) override { }
+    virtual void pointer_event(u64, u32, Gfx::FloatPoint, Gfx::FloatSize, u32, u32, Gfx::FloatPoint) override { }
+    virtual void key_event(u64, u32, bool) override { }
+    virtual void surface_lost(u64 surface) override { lost.set(surface); }
+};
+
+// A Compositor without a GPU, with this process as its producer.
+struct ProducerSession {
+    Core::EventLoop loop;
+    NonnullRefPtr<Compositor::CompositorState> state { Compositor::CompositorState::create(nullptr) };
+    OwnPtr<Compositor::ExternalSurfaceProducerListener> listener;
+    RefPtr<Compositor::ConnectionFromExternalSurfaceProducer> server;
+    RefPtr<Producer> producer;
+
+    ProducerSession()
+    {
+        auto path = producer_socket_path("session"sv);
+        MUST(Core::Environment::set(Compositor::ExternalSurfaceProducerListener::producer_pid_environment_variable, ByteString::number(getpid()), Core::Environment::Overwrite::Yes));
+        listener = MUST(Compositor::ExternalSurfaceProducerListener::listen(path));
+        MUST(Core::Environment::unset(Compositor::ExternalSurfaceProducerListener::producer_pid_environment_variable));
+        listener->on_producer = [this](NonnullOwnPtr<IPC::Transport> transport) {
+            server = Compositor::ConnectionFromExternalSurfaceProducer::construct(move(transport), state, 1);
+        };
+        producer = adopt_ref(*new Producer(MUST(IPC::Transport::from_socket(MUST(Core::LocalSocket::connect(path))))));
+        pump(loop, [this] { return server; });
+        VERIFY(server);
+    }
+
+    u64 create_surface(StringView app_id)
+    {
+        producer->async_create_surface(app_id);
+        auto handle = Compositor::external_surface_handle_for_app_id(app_id);
+        pump(loop, [&] { return state->has_external_surface(*server, handle); });
+        return handle;
+    }
+
+    void add_buffer(u64 surface, u64 buffer_id, Gfx::IntSize size, u32 pitch)
+    {
+        auto pixels = MUST(Core::AnonymousBuffer::create_with_size(static_cast<size_t>(pitch) * size.height()));
+        producer->async_add_buffer(surface, buffer_id, pixels, size, pitch);
+    }
+
+    // Lets every message that was sent arrive.
+    void settle()
+    {
+        pump(loop, [] { return false; });
+    }
+};
+
+TEST_CASE(a_buffer_the_compositor_cannot_take_ends_its_surface_only)
+{
+    ProducerSession session;
+    auto bad = session.create_surface("bad"sv);
+    auto good = session.create_surface("good"sv);
+    session.add_buffer(good, 1, { 4, 4 }, 16);
+    // Rows that do not follow one another.
+    session.add_buffer(bad, 1, { 4, 4 }, 15);
+    session.settle();
+
+    EXPECT(session.producer->lost.contains(bad));
+    EXPECT(!session.producer->lost.contains(good));
+    EXPECT(!session.state->has_external_surface(*session.server, bad));
+    EXPECT(session.state->has_external_surface(*session.server, good));
+    EXPECT(session.server->is_open());
+    EXPECT(!session.producer->died);
+
+    // What the producer sent for the surface before it heard is ignored; the other surface goes on.
+    session.producer->async_commit(bad, 1, 1, {}, 0, {}, {});
+    session.producer->async_remove_buffer(bad, 1);
+    session.producer->async_commit(good, 1, 1, {}, 0, {}, {});
+    session.settle();
+    EXPECT(session.server->is_open());
+    EXPECT(session.state->has_external_surface(*session.server, good));
+
+    // The app ID may have a surface again.
+    EXPECT_EQ(session.create_surface("bad"sv), bad);
+    EXPECT(session.state->has_external_surface(*session.server, bad));
+}
+
+TEST_CASE(a_commit_of_a_buffer_the_surface_lacks_ends_the_surface_not_the_connection)
+{
+    ProducerSession session;
+    auto surface = session.create_surface("app"sv);
+    auto other = session.create_surface("other"sv);
+    session.producer->async_commit(surface, 42, 1, {}, 0, {}, {});
+    session.settle();
+    EXPECT(session.producer->lost.contains(surface));
+    EXPECT(session.state->has_external_surface(*session.server, other));
+    EXPECT(session.server->is_open());
+}
+
+TEST_CASE(the_bridge_answers_with_errors_once_the_compositor_is_gone)
+{
+    Core::EventLoop loop;
+    auto path = producer_socket_path("bridge"sv);
+    MUST(Core::Environment::set(Compositor::ExternalSurfaceProducerListener::producer_pid_environment_variable, ByteString::number(getpid()), Core::Environment::Overwrite::Yes));
+    auto listener = MUST(Compositor::ExternalSurfaceProducerListener::listen(path));
+    MUST(Core::Environment::unset(Compositor::ExternalSurfaceProducerListener::producer_pid_environment_variable));
+    bool admitted = false;
+    // The Compositor takes the connection and closes it at once, as one that ends does.
+    listener->on_producer = [&](NonnullOwnPtr<IPC::Transport>) { admitted = true; };
+
+    auto* bridge = lbes_connect(path.characters());
+    VERIFY(bridge);
+    pump(loop, [&] { return admitted; });
+    EXPECT(admitted);
+
+    char node[64] {};
+    u64 modifiers[4] {};
+    EXPECT_EQ(lbes_create_surface(bridge, "app"), 0u);
+    EXPECT_EQ(lbes_gpu_device(bridge, 0x34325241, node, sizeof(node), modifiers, 4), -1);
+    lbes_commit(bridge, 1, 1, 1, -1, 0, 0, 0);
+
+    bool disconnected = false;
+    for (int i = 0; i < 200 && !disconnected; ++i) {
+        lbes_dispatch(bridge, [](void* user_data, LbesEvent const* event) {
+            if (event->kind == LBES_EVENT_DISCONNECTED)
+                *static_cast<bool*>(user_data) = true;
+        }, &disconnected);
+        usleep(1000);
+    }
+    EXPECT(disconnected);
+    lbes_disconnect(bridge);
 }

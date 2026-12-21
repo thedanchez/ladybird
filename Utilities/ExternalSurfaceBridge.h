@@ -50,6 +50,9 @@ typedef enum {
     LBES_EVENT_KEY = 5,
     // The connection to the Compositor is gone. No event follows.
     LBES_EVENT_DISCONNECTED = 6,
+    // The Compositor ended the surface, as a buffer or commit for it was one it cannot take. Its buffers are the
+    // producer's again; the handle names nothing until lbes_create_surface() returns it again.
+    LBES_EVENT_SURFACE_LOST = 7,
 } LbesEventKind;
 
 typedef enum {
@@ -107,7 +110,8 @@ size_t lbes_dispatch(LbesBridge*, LbesEventCallback, void* user_data);
 // of the format.
 int lbes_gpu_device(LbesBridge*, uint32_t drm_format, char* render_node_path, size_t render_node_path_size, uint64_t* modifiers, size_t max_modifiers);
 
-// A surface that <app app-id="app_id"> elements draw. Returns its handle, or 0 if the app ID already has a surface.
+// A surface that <app app-id="app_id"> elements draw. Returns its handle, or 0 if the app ID already has a surface or
+// the Compositor is gone. No call aborts once the Compositor is gone: those that answer answer 0 or -1.
 uint64_t lbes_create_surface(LbesBridge*, char const* app_id);
 void lbes_destroy_surface(LbesBridge*, uint64_t surface);
 

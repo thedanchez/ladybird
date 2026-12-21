@@ -75,6 +75,11 @@ private:
     virtual void configure(u64, Gfx::IntSize, u64) override { }
     virtual void pointer_event(u64, u32, Gfx::FloatPoint, Gfx::FloatSize, u32, u32, Gfx::FloatPoint) override { }
     virtual void key_event(u64, u32, bool) override { }
+    virtual void surface_lost(u64) override
+    {
+        warnln("external-surface-producer: The Compositor ended the surface");
+        Core::EventLoop::current().quit(1);
+    }
 };
 
 static ErrorOr<NonnullOwnPtr<IPC::Transport>> connect_to_compositor(StringView endpoint)

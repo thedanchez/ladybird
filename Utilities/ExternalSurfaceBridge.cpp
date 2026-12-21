@@ -147,6 +147,14 @@ private:
         m_bridge.push(event);
     }
 
+    virtual void surface_lost(u64 surface) override
+    {
+        LbesEvent event {};
+        event.kind = LBES_EVENT_SURFACE_LOST;
+        event.surface = surface;
+        m_bridge.push(event);
+    }
+
     virtual void key_event(u64 surface, u32 keycode, bool pressed) override
     {
         LbesEvent event {};
@@ -265,7 +273,10 @@ LBES_EXPORT int lbes_gpu_device(LbesBridge* bridge, uint32_t drm_format, char* p
 {
     int result = -1;
     bridge->run_and_wait([&] {
-        auto response = bridge->connection->gpu_device(drm_format);
+        auto answer = bridge->connection->send_sync_but_allow_failure<Messages::ExternalSurfaceServer::GpuDevice>(drm_format);
+        if (!answer)
+            return;
+        auto& response = *answer;
         auto node = response.render_node();
         if (!node.has_value() || response.modifiers().is_empty())
             return;
@@ -288,7 +299,8 @@ LBES_EXPORT uint64_t lbes_create_surface(LbesBridge* bridge, char const* app_id)
     if (app_id_string.is_error())
         return 0;
     bridge->run_and_wait([&] {
-        handle = bridge->connection->create_surface(app_id_string.value());
+        if (auto answer = bridge->connection->send_sync_but_allow_failure<Messages::ExternalSurfaceServer::CreateSurface>(app_id_string.value()))
+            handle = answer->surface_handle();
     });
     return handle;
 }

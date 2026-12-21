@@ -7,6 +7,7 @@
 #pragma once
 
 #include <AK/Function.h>
+#include <AK/HashTable.h>
 #include <Compositor/CompositorState.h>
 #include <Compositor/ExternalSurfaceClientEndpoint.h>
 #include <Compositor/ExternalSurfaceServerEndpoint.h>
@@ -38,7 +39,15 @@ private:
     virtual void remove_buffer(u64 surface_handle, u64 buffer_id) override;
     virtual void commit(u64 surface_handle, u64 buffer_id, u64 commit_id, Optional<IPC::File> acquire_fence, u64 configure_id, Gfx::IntSize size, Gfx::IntRect crop) override;
 
+    // Whether the message names a surface the producer has. One that ended, which the producer may name until it hears
+    // of that, or that it never had, takes nothing.
+    bool names_a_surface(u64 surface_handle, StringView message);
+    // Ends the surface, for a buffer or message for it that the Compositor cannot take, and tells the producer. The
+    // connection and the producer's other surfaces go on.
+    void end_surface(u64 surface_handle, StringView reason);
+
     NonnullRefPtr<CompositorState> m_compositor_state;
+    HashTable<u64> m_ended_surfaces;
     Function<void()> m_on_death;
 };
 

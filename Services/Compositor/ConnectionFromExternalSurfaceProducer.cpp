@@ -43,57 +43,81 @@ Messages::ExternalSurfaceServer::GpuDeviceResponse ConnectionFromExternalSurface
     return { Optional<Gfx::DrmRenderNode> {}, Vector<u64> {} };
 }
 
+bool ConnectionFromExternalSurfaceProducer::names_a_surface(u64 surface_handle, StringView message)
+{
+    if (m_compositor_state->has_external_surface(*this, surface_handle))
+        return true;
+    if (!m_ended_surfaces.contains(surface_handle))
+        dbgln("Compositor: Ignored {} for an external surface the producer does not have", message);
+    return false;
+}
+
+void ConnectionFromExternalSurfaceProducer::end_surface(u64 surface_handle, StringView reason)
+{
+    dbgln("Compositor: Ended an external surface: {}", reason);
+    (void)m_compositor_state->destroy_external_surface(*this, surface_handle);
+    m_ended_surfaces.set(surface_handle);
+    async_surface_lost(surface_handle);
+}
+
 Messages::ExternalSurfaceServer::CreateSurfaceResponse ConnectionFromExternalSurfaceProducer::create_surface(String app_id)
 {
-    return { m_compositor_state->create_external_surface(*this, app_id) };
+    auto handle = m_compositor_state->create_external_surface(*this, app_id);
+    if (handle)
+        m_ended_surfaces.remove(handle);
+    return { handle };
 }
 
 void ConnectionFromExternalSurfaceProducer::destroy_surface(u64 surface_handle)
 {
-    if (!m_compositor_state->destroy_external_surface(*this, surface_handle))
-        did_misbehave("destroy_surface: The producer has no such surface");
+    if (m_ended_surfaces.remove(surface_handle) || !names_a_surface(surface_handle, "destroy_surface"sv))
+        return;
+    (void)m_compositor_state->destroy_external_surface(*this, surface_handle);
 }
 
 void ConnectionFromExternalSurfaceProducer::add_buffer(u64 surface_handle, u64 buffer_id, Core::AnonymousBuffer pixels, Gfx::IntSize size, u32 pitch)
 {
-    if (size.is_empty() || pitch != Gfx::Bitmap::minimum_pitch(size.width(), Gfx::BitmapFormat::BGRA8888)) {
-        did_misbehave("add_buffer: A buffer holds rows of BGRA pixels that follow one another");
+    if (!names_a_surface(surface_handle, "add_buffer"sv))
         return;
-    }
+    if (size.is_empty() || pitch != Gfx::Bitmap::minimum_pitch(size.width(), Gfx::BitmapFormat::BGRA8888))
+        return end_surface(surface_handle, "add_buffer: A buffer holds rows of BGRA pixels that follow one another"sv);
     auto bitmap = Gfx::Bitmap::create_with_anonymous_buffer(Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, move(pixels), size);
-    if (bitmap.is_error()) {
-        did_misbehave("add_buffer: The buffer does not hold its pixels");
-        return;
-    }
+    if (bitmap.is_error())
+        return end_surface(surface_handle, "add_buffer: The buffer does not hold its pixels"sv);
     if (!m_compositor_state->add_external_surface_buffer(*this, surface_handle, buffer_id, bitmap.release_value()))
-        did_misbehave("add_buffer: The producer has no such surface, or the surface already has the buffer");
+        end_surface(surface_handle, "add_buffer: The surface already has the buffer"sv);
 }
 
 void ConnectionFromExternalSurfaceProducer::add_dmabuf_buffer(u64 surface_handle, u64 buffer_id, Gfx::LinuxDmaBufHandle dmabuf, bool has_alpha)
 {
+    if (!names_a_surface(surface_handle, "add_dmabuf_buffer"sv))
+        return;
     auto added = m_compositor_state->add_external_surface_dmabuf(*this, surface_handle, buffer_id, move(dmabuf), has_alpha);
     if (added.is_error()) {
         dbgln("Compositor: Could not import an external surface: {}", added.error());
-        did_misbehave("add_dmabuf_buffer: Cannot import the dma-buf");
+        end_surface(surface_handle, "add_dmabuf_buffer: Cannot import the dma-buf"sv);
     } else if (!added.value()) {
-        did_misbehave("add_dmabuf_buffer: The producer has no such surface, or the surface already has the buffer");
+        end_surface(surface_handle, "add_dmabuf_buffer: The surface already has the buffer"sv);
     }
 }
 
 void ConnectionFromExternalSurfaceProducer::remove_buffer(u64 surface_handle, u64 buffer_id)
 {
-    if (!m_compositor_state->remove_external_surface_buffer(*this, surface_handle, buffer_id))
-        did_misbehave("remove_buffer: The producer has no such surface or buffer");
+    // NB: A buffer that was never added, as its import was refused before it got here, has nothing to remove.
+    if (names_a_surface(surface_handle, "remove_buffer"sv))
+        (void)m_compositor_state->remove_external_surface_buffer(*this, surface_handle, buffer_id);
 }
 
 void ConnectionFromExternalSurfaceProducer::commit(u64 surface_handle, u64 buffer_id, u64 commit_id, Optional<IPC::File> acquire_fence, u64 configure_id, Gfx::IntSize size, Gfx::IntRect crop)
 {
+    if (!names_a_surface(surface_handle, "commit"sv))
+        return;
     auto committed = m_compositor_state->commit_external_surface(*this, surface_handle, buffer_id, commit_id, move(acquire_fence), configure_id, size, crop);
     if (committed.is_error()) {
         dbgln("Compositor: Could not acquire an external surface: {}", committed.error());
-        did_misbehave("commit: Cannot wait for the acquire fence");
+        end_surface(surface_handle, "commit: Cannot wait for the acquire fence"sv);
     } else if (!committed.value()) {
-        did_misbehave("commit: The producer has no such surface or buffer");
+        end_surface(surface_handle, "commit: The surface has no such buffer"sv);
     }
 }
 
