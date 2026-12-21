@@ -118,6 +118,26 @@ int lbes_gpu_device(LbesBridge*, uint32_t drm_format, char* render_node_path, si
 uint64_t lbes_create_surface(LbesBridge*, char const* app_id);
 void lbes_destroy_surface(LbesBridge*, uint64_t surface);
 
+// A surface that no <app> names, which another surface draws as one of its children (a Wayland subsurface). Returns its
+// handle, or 0 if the Compositor refuses it or is gone.
+uint64_t lbes_create_child_surface(LbesBridge*);
+
+// One child of a surface: where, in pixels from the top left of the surface's picture (its crop, or its whole buffer),
+// and whether drawn over the surface (above nonzero) or under it.
+typedef struct {
+    uint64_t surface;
+    int32_t x;
+    int32_t y;
+    int32_t width;
+    int32_t height;
+    int32_t above;
+} LbesChild;
+
+// The surface's children, bottom to top, from its next commit on. At most 16; children are surfaces made by
+// lbes_create_child_surface() and are the children of one surface at a time, nested at most 4 deep. A list the
+// Compositor cannot take ends the surface (LBES_EVENT_SURFACE_LOST). Returns -1 for more than 16 children.
+int lbes_set_children(LbesBridge*, uint64_t surface, LbesChild const* children, uint32_t count);
+
 // Shared memory of `size` bytes holding BGRA pixels with premultiplied alpha, rows `pitch` bytes apart, at offset 0.
 // The fd stays the caller's; the bridge duplicates it, and seals it against shrinking (a memfd made without
 // MFD_ALLOW_SEALING is refused). Returns 0 on success.

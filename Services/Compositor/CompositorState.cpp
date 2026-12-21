@@ -70,6 +70,36 @@ bool external_surface_crop_lies_in(Gfx::IntRect crop, Gfx::IntSize buffer_size)
     return crop.x() >= 0 && crop.y() >= 0 && crop.x() <= buffer_size.width() - crop.width() && crop.y() <= buffer_size.height() - crop.height();
 }
 
+bool is_valid_external_surface_child_place(Gfx::IntRect place)
+{
+    return is_valid_external_surface_size(place.size()) && place.x() >= -maximum_external_surface_side && place.x() <= maximum_external_surface_side
+        && place.y() >= -maximum_external_surface_side && place.y() <= maximum_external_surface_side;
+}
+
+Vector<ExternalSurfacePlacedLayer> place_external_surface_layers(u64 root, Gfx::IntRect picture, Function<ReadonlySpan<ExternalSurfaceChild>(u64)> const& children_of)
+{
+    Vector<ExternalSurfacePlacedLayer> layers;
+    HashTable<u64> met;
+    met.set(root);
+    auto place = [&](auto& self, u64 handle, Gfx::IntRect at, size_t depth) -> void {
+        auto children = depth < maximum_external_surface_nesting ? children_of(handle) : ReadonlySpan<ExternalSurfaceChild> {};
+        auto child_layers = [&](bool above) {
+            for (auto const& child : children) {
+                if (child.above != above || !is_valid_external_surface_child_place(child.place) || met.set(child.handle) != HashSetResult::InsertedNewEntry)
+                    continue;
+                // NB: Places and offsets are at most 16384 a side, and so are sums of 5 of them.
+                self(self, child.handle, child.place.translated(at.location()), depth + 1);
+            }
+        };
+        child_layers(false);
+        if (at.intersects(picture))
+            layers.append({ handle, at });
+        child_layers(true);
+    };
+    place(place, root, picture, 0);
+    return layers;
+}
+
 u64 external_surface_handle_for_app_id(StringView app_id)
 {
     u64 hash = 0xcbf29ce484222325;
@@ -762,9 +792,95 @@ u64 CompositorState::create_external_surface(ConnectionFromExternalSurfaceProduc
     return handle;
 }
 
+u64 CompositorState::create_external_child_surface(ConnectionFromExternalSurfaceProducer& producer)
+{
+    // NB: A child's handle is never an app ID's, which has its top bit clear here, and never comes back.
+    u64 handle = 0;
+    do {
+        handle = (1ull << 63) | m_next_external_child_surface_handle++;
+    } while (m_external_surfaces.contains(handle));
+    ExternalSurface surface;
+    surface.producer = &producer;
+    surface.is_child = true;
+    m_external_surfaces.set(handle, move(surface));
+    return handle;
+}
+
+ErrorOr<void> CompositorState::set_external_surface_children(ConnectionFromExternalSurfaceProducer& producer, u64 handle, Vector<ExternalSurfaceChild> children)
+{
+    auto* surface = external_surface_of(producer, handle);
+    VERIFY(surface);
+    if (children.size() > maximum_external_surface_children)
+        return Error::from_string_literal("More children than a surface may have");
+    // How deep the surface is nested, and how deep a child's own children go.
+    size_t depth = 0;
+    for (auto at = handle; depth <= maximum_external_surface_nesting;) {
+        auto found = m_external_surfaces.find(at);
+        if (found == m_external_surfaces.end() || !found->value.parent.has_value())
+            break;
+        at = *found->value.parent;
+        ++depth;
+    }
+    auto nesting_under = [&](auto& self, u64 of, size_t level) -> size_t {
+        auto found = m_external_surfaces.find(of);
+        if (found == m_external_surfaces.end() || level > maximum_external_surface_nesting)
+            return 0;
+        size_t deepest = 0;
+        for (auto const& child : found->value.next_children)
+            deepest = max(deepest, 1 + self(self, child.handle, level + 1));
+        return deepest;
+    };
+    HashTable<u64> listed;
+    for (auto const& child : children) {
+        if (!is_valid_external_surface_child_place(child.place))
+            return Error::from_string_literal("A child's place is not a size, or lies too far away");
+        if (child.handle == handle)
+            return Error::from_string_literal("A surface cannot be its own child");
+        auto* child_surface = external_surface_of(producer, child.handle);
+        if (!child_surface)
+            return Error::from_string_literal("A child is not a surface of the producer");
+        if (!child_surface->is_child)
+            return Error::from_string_literal("A child is a surface that an <app> draws");
+        if (child_surface->parent.has_value() && *child_surface->parent != handle)
+            return Error::from_string_literal("A child is the child of another surface");
+        if (listed.set(child.handle) != HashSetResult::InsertedNewEntry)
+            return Error::from_string_literal("A child is listed twice");
+        // NB: The surface is a child of the child, or of one of its children, if it lies under the child.
+        for (auto at = handle;;) {
+            auto found = m_external_surfaces.find(at);
+            if (found == m_external_surfaces.end() || !found->value.parent.has_value())
+                break;
+            if (*found->value.parent == child.handle)
+                return Error::from_string_literal("A child holds the surface");
+            at = *found->value.parent;
+        }
+        if (depth + 1 + nesting_under(nesting_under, child.handle, 0) > maximum_external_surface_nesting)
+            return Error::from_string_literal("Children nest deeper than they may");
+    }
+    for (auto const& old_child : surface->next_children) {
+        if (auto found = m_external_surfaces.find(old_child.handle); found != m_external_surfaces.end() && found->value.parent == handle)
+            found->value.parent = {};
+    }
+    for (auto const& child : children)
+        m_external_surfaces.find(child.handle)->value.parent = handle;
+    surface->next_children = move(children);
+    return {};
+}
+
 void CompositorState::remove_external_surface(u64 handle)
 {
+    auto root = external_surface_root(handle);
+    if (auto removed = m_external_surfaces.find(handle); removed != m_external_surfaces.end() && removed->value.parent.has_value()) {
+        if (auto parent = m_external_surfaces.find(*removed->value.parent); parent != m_external_surfaces.end())
+            parent->value.next_children.remove_all_matching([handle](auto const& child) { return child.handle == handle; });
+    }
+    for (auto& [other_handle, other] : m_external_surfaces) {
+        if (other.parent == handle)
+            other.parent = {};
+    }
     m_external_surfaces.remove(handle);
+    if (root != handle)
+        present_contexts_drawing_external_surface(root);
     // NB: Whatever a frame drew of the surface is of no one's concern once it is gone, and a later surface may get its
     //     handle.
     m_external_surfaces_drawn_since_submit.remove(handle);
@@ -873,7 +989,7 @@ ErrorOr<bool> CompositorState::commit_external_surface(ConnectionFromExternalSur
     // NB: Commits become current in order, each once the GPU work that wrote its buffer is done.
     if (size.is_empty())
         size = buffer_size;
-    PendingExternalSurfaceCommit pending { .buffer_id = buffer_id, .commit_id = commit_id, .fence = move(fence), .notifier = {}, .configure_id = configure_id, .size = size, .crop = crop };
+    PendingExternalSurfaceCommit pending { .buffer_id = buffer_id, .commit_id = commit_id, .fence = move(fence), .notifier = {}, .configure_id = configure_id, .size = size, .crop = crop, .children = surface->next_children };
     if (pending.fence.has_value() && !external_surface_fence_is_signaled(pending.fence->fd())) {
         pending.notifier = Core::Notifier::construct(pending.fence->fd(), Core::Notifier::Type::Read);
         pending.notifier->on_activation = [self = NonnullRefPtr { *this }, handle, notifier = pending.notifier.ptr()] {
@@ -904,7 +1020,7 @@ void CompositorState::apply_ready_external_surface_commits(u64 handle)
             // NB: The commit it replaces stays shown where a page still draws the surface at its size, until a commit
             //     of yet another size, or a frame that shows this one at its own size.
             if (surface.current_buffer_id.has_value() && surface.current_size != pending.size && surface.current_buffer_id != pending.buffer_id)
-                surface.held = ExternalSurfaceShownCommit { .buffer_id = *surface.current_buffer_id, .size = surface.current_size, .generation = surface.generation, .commit_id = surface.commit_id, .crop = surface.current_crop };
+                surface.held = ExternalSurfaceShownCommit { .buffer_id = *surface.current_buffer_id, .size = surface.current_size, .generation = surface.generation, .commit_id = surface.commit_id, .crop = surface.current_crop, .children = surface.current_children };
             else if (surface.held.has_value() && (surface.held->size == pending.size || surface.held->buffer_id == pending.buffer_id))
                 surface.held = {};
             surface.current_buffer_id = pending.buffer_id;
@@ -912,6 +1028,7 @@ void CompositorState::apply_ready_external_surface_commits(u64 handle)
             surface.commit_id = pending.commit_id;
             surface.current_size = pending.size;
             surface.current_crop = pending.crop;
+            surface.current_children = move(pending.children);
             changed = true;
         }
         surface.pending_commits.take_first();
@@ -919,6 +1036,9 @@ void CompositorState::apply_ready_external_surface_commits(u64 handle)
     if (!changed)
         return;
     present_contexts_drawing_external_surface(handle);
+    // NB: A child is drawn by the <app> of the surface it is nested in.
+    if (auto root = external_surface_root(handle); root != handle)
+        present_contexts_drawing_external_surface(root);
     // NB: The buffer that this commit replaces goes back to the producer at once unless a frame draws it.
     release_external_surface_buffers_out_of_use(handle, surface);
     answer_external_surface_configure_requests(handle);
@@ -932,10 +1052,20 @@ Optional<CompositorState::ExternalSurfaceShownCommit> CompositorState::external_
     auto const& held = surface->value.held;
     if (surface->value.current_size != drawn_size && held.has_value() && held->size == drawn_size)
         return held;
-    return ExternalSurfaceShownCommit { .buffer_id = *surface->value.current_buffer_id, .size = surface->value.current_size, .generation = surface->value.generation, .commit_id = surface->value.commit_id, .crop = surface->value.current_crop };
+    return ExternalSurfaceShownCommit { .buffer_id = *surface->value.current_buffer_id, .size = surface->value.current_size, .generation = surface->value.generation, .commit_id = surface->value.commit_id, .crop = surface->value.current_crop, .children = surface->value.current_children };
 }
 
 Optional<ExternalSurfaceContent> CompositorState::external_surface_content(u64 handle, Gfx::IntSize drawn_size)
+{
+    return external_surface_content_with_children(handle, drawn_size, false);
+}
+
+Optional<ExternalSurfaceContent> CompositorState::external_surface_content_for_frame(u64 handle, Gfx::IntSize drawn_size)
+{
+    return external_surface_content_with_children(handle, drawn_size, true);
+}
+
+Optional<ExternalSurfaceContent> CompositorState::external_surface_own_content(u64 handle, Gfx::IntSize drawn_size, bool for_frame)
 {
     note_external_surface_drawn_size(handle, drawn_size);
     auto shown = external_surface_commit_shown_at(handle, drawn_size);
@@ -944,20 +1074,14 @@ Optional<ExternalSurfaceContent> CompositorState::external_surface_content(u64 h
     auto const& buffers = m_external_surfaces.find(handle)->value.buffers;
     auto buffer = buffers.find(shown->buffer_id);
     VERIFY(buffer != buffers.end());
-    return ExternalSurfaceContent { .bitmap = buffer->value.bitmap, .image = buffer->value.image, .generation = shown->generation, .crop = shown->crop };
-}
-
-Optional<ExternalSurfaceContent> CompositorState::external_surface_content_for_frame(u64 handle, Gfx::IntSize drawn_size)
-{
-    auto content = external_surface_content(handle, drawn_size);
-    if (!content.has_value())
-        return {};
-    auto shown = *external_surface_commit_shown_at(handle, drawn_size);
-    m_external_surfaces_drawn_since_submit.set(handle, ExternalSurfaceDraw { .handle = handle, .buffer_id = shown.buffer_id, .bitmap = content->bitmap, .image = content->image, .generation = content->generation, .commit_id = shown.commit_id });
+    auto content = ExternalSurfaceContent { .bitmap = buffer->value.bitmap, .image = buffer->value.image, .generation = shown->generation, .crop = shown->crop, .layers = {} };
+    if (!for_frame)
+        return content;
+    m_external_surfaces_drawn_since_submit.set(handle, ExternalSurfaceDraw { .handle = handle, .buffer_id = shown->buffer_id, .bitmap = content.bitmap, .image = content.image, .generation = content.generation, .commit_id = shown->commit_id });
     // NB: Once a frame shows the current commit at its own size, nothing waits on the held one any more. It goes back
     //     to the producer after the painting, once no frame reads it.
     auto& surface = m_external_surfaces.find(handle)->value;
-    if (surface.held.has_value() && shown.generation == surface.generation && drawn_size == surface.current_size) {
+    if (surface.held.has_value() && shown->generation == surface.generation && drawn_size == surface.current_size) {
         Core::deferred_invoke([self = NonnullRefPtr { *this }, handle, held_generation = surface.held->generation] {
             auto surface = self->m_external_surfaces.find(handle);
             if (surface == self->m_external_surfaces.end() || !surface->value.held.has_value() || surface->value.held->generation != held_generation)
@@ -967,6 +1091,48 @@ Optional<ExternalSurfaceContent> CompositorState::external_surface_content_for_f
         });
     }
     return content;
+}
+
+Optional<ExternalSurfaceContent> CompositorState::external_surface_content_with_children(u64 handle, Gfx::IntSize drawn_size, bool for_frame)
+{
+    auto content = external_surface_own_content(handle, drawn_size, for_frame);
+    if (!content.has_value())
+        return {};
+    auto shown = *external_surface_commit_shown_at(handle, drawn_size);
+    if (shown.children.is_empty())
+        return content;
+    // NB: The children of a child are those of the commit it shows now.
+    auto children_of = [&](u64 of) -> ReadonlySpan<ExternalSurfaceChild> {
+        if (of == handle)
+            return shown.children.span();
+        auto surface = m_external_surfaces.find(of);
+        return surface == m_external_surfaces.end() ? ReadonlySpan<ExternalSurfaceChild> {} : surface->value.current_children.span();
+    };
+    auto buffer_size = content->bitmap ? content->bitmap->size() : m_external_surfaces.find(handle)->value.buffers.find(shown.buffer_id)->value.dmabuf->size;
+    Gfx::IntRect picture { {}, content->crop.is_empty() ? buffer_size : content->crop.size() };
+    for (auto const& layer : place_external_surface_layers(handle, picture, move(children_of))) {
+        if (layer.handle == handle) {
+            content->layers.append(ExternalSurfaceLayer { .bitmap = content->bitmap, .image = content->image, .handle = handle, .generation = content->generation, .crop = content->crop, .place = layer.place });
+            continue;
+        }
+        // NB: A child is drawn at its place's size, which is the size its producer is asked for.
+        auto child = external_surface_own_content(layer.handle, layer.place.size(), for_frame);
+        if (!child.has_value())
+            continue;
+        content->layers.append(ExternalSurfaceLayer { .bitmap = child->bitmap, .image = child->image, .handle = layer.handle, .generation = child->generation, .crop = child->crop, .place = layer.place });
+    }
+    return content;
+}
+
+u64 CompositorState::external_surface_root(u64 handle) const
+{
+    for (size_t depth = 0; depth <= maximum_external_surface_nesting; ++depth) {
+        auto surface = m_external_surfaces.find(handle);
+        if (surface == m_external_surfaces.end() || !surface->value.parent.has_value())
+            return handle;
+        handle = *surface->value.parent;
+    }
+    return handle;
 }
 
 void CompositorState::note_external_surface_drawn_size(u64 handle, Gfx::IntSize size)
@@ -1063,7 +1229,20 @@ u64 CompositorState::external_surface_generation(u64 handle) const
     auto surface = m_external_surfaces.find(handle);
     if (surface == m_external_surfaces.end() || !surface->value.current_buffer_id.has_value())
         return 0;
-    return surface->value.generation;
+    if (surface->value.current_children.is_empty())
+        return surface->value.generation;
+    // NB: Generations only grow, so a commit of any surface the surface draws makes this one newer.
+    u64 newest = 0;
+    auto children_of = [&](u64 of) -> ReadonlySpan<ExternalSurfaceChild> {
+        auto found = m_external_surfaces.find(of);
+        return found == m_external_surfaces.end() ? ReadonlySpan<ExternalSurfaceChild> {} : found->value.current_children.span();
+    };
+    Gfx::IntRect everywhere { -maximum_external_surface_side * 8, -maximum_external_surface_side * 8, maximum_external_surface_side * 16, maximum_external_surface_side * 16 };
+    for (auto const& layer : place_external_surface_layers(handle, everywhere, move(children_of))) {
+        if (auto found = m_external_surfaces.find(layer.handle); found != m_external_surfaces.end())
+            newest = max(newest, found->value.generation);
+    }
+    return newest;
 }
 
 bool CompositorState::external_surface_buffer_is_drawn(u64 handle, u64 buffer_id) const

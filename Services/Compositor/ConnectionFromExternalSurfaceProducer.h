@@ -40,6 +40,8 @@ private:
 
     virtual Messages::ExternalSurfaceServer::GpuDeviceResponse gpu_device(u32 drm_format) override;
     virtual Messages::ExternalSurfaceServer::CreateSurfaceResponse create_surface(String app_id) override;
+    virtual Messages::ExternalSurfaceServer::CreateChildSurfaceResponse create_child_surface() override;
+    virtual void set_children(u64 surface_handle, Vector<u64> children, Vector<Gfx::IntRect> places, u32 above) override;
     virtual void destroy_surface(u64 surface_handle) override;
     virtual void add_buffer(u64 surface_handle, u64 buffer_id, Core::AnonymousBuffer pixels, Gfx::IntSize size, u32 pitch) override;
     virtual void add_dmabuf_buffer(u64 surface_handle, u64 buffer_id, Gfx::LinuxDmaBufHandle dmabuf, bool has_alpha) override;

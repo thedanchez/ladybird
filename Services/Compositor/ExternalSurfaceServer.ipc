@@ -13,6 +13,13 @@ endpoint ExternalSurfaceServer
     gpu_device(u32 drm_format) => (Optional<Gfx::DrmRenderNode> render_node, Vector<u64> modifiers)
     // A handle of 0 refuses the surface, whose app ID already has one.
     create_surface(String app_id) => (u64 surface_handle)
+    // A surface that no <app> names, which another surface of the producer draws as one of its children (a Wayland
+    // subsurface). A handle of 0 refuses it.
+    create_child_surface() => (u64 surface_handle)
+    // The surface's children from its next commit on, bottom to top: each child's handle, its place in pixels from the
+    // top left of the surface's picture (its crop, or else its whole buffer), and in `above` a bit per child, set for
+    // a child drawn over the surface and clear for one under it. A list the Compositor cannot take ends the surface.
+    set_children(u64 surface_handle, Vector<u64> children, Vector<Gfx::IntRect> places, u32 above) =|
     destroy_surface(u64 surface_handle) =|
     add_buffer(u64 surface_handle, u64 buffer_id, Core::AnonymousBuffer pixels, Gfx::IntSize size, u32 pitch) =|
     add_dmabuf_buffer(u64 surface_handle, u64 buffer_id, Gfx::LinuxDmaBufHandle dmabuf, bool has_alpha) =|

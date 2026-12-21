@@ -143,9 +143,40 @@ sk_sp<SkImage> DisplayListPainterResources::image_of_current_external_surface(u6
     if (!content.has_value())
         return nullptr;
     crop = content->crop;
-    if (content->image)
-        return content->image->sk_image();
-    return m_raster_cache.image_for_external_surface(handle, content->generation, content->bitmap.release_nonnull());
+    auto image_of = [&](u64 of, u64 generation, RefPtr<Gfx::Bitmap const> bitmap, RefPtr<ExternalSurfaceImage> const& image) -> sk_sp<SkImage> {
+        if (image)
+            return image->sk_image();
+        return m_raster_cache.image_for_external_surface(of, generation, bitmap.release_nonnull());
+    };
+    if (content->layers.is_empty())
+        return image_of(handle, content->generation, content->bitmap, content->image);
+
+    // A surface with children (Wayland subsurfaces): the picture is the surface's own, with each child drawn into it at
+    // its place, under or over it, and nothing of a child outside it.
+    auto picture_size = content->layers.first_matching([&](auto const& layer) { return layer.handle == handle; }).map([](auto const& layer) { return layer.place.size(); }).value_or(Gfx::IntSize {});
+    if (picture_size.is_empty())
+        return nullptr;
+    auto info = SkImageInfo::MakeN32Premul(picture_size.width(), picture_size.height());
+    auto picture = m_skia_backend_context ? SkSurfaces::RenderTarget(m_skia_backend_context->sk_context(), skgpu::Budgeted::kYes, info) : SkSurfaces::Raster(info);
+    if (!picture)
+        return nullptr;
+    auto& canvas = *picture->getCanvas();
+    canvas.clear(SK_ColorTRANSPARENT);
+    for (auto const& layer : content->layers) {
+        auto image = image_of(layer.handle, layer.generation, layer.bitmap, layer.image);
+        if (!image)
+            continue;
+        Gfx::IntRect whole { 0, 0, image->width(), image->height() };
+        auto source = layer.crop.is_empty() ? whole : layer.crop.intersected(whole);
+        if (source.is_empty())
+            continue;
+        SkPaint paint;
+        canvas.drawImageRect(image, SkRect::Make(SkIRect::MakeXYWH(source.x(), source.y(), source.width(), source.height())),
+            SkRect::Make(SkIRect::MakeXYWH(layer.place.x(), layer.place.y(), layer.place.width(), layer.place.height())),
+            SkSamplingOptions(SkFilterMode::kLinear), &paint, SkCanvas::kStrict_SrcRectConstraint);
+    }
+    crop = {};
+    return picture->makeImageSnapshot();
 }
 
 SkiaPainter::SkiaPainter(Gfx::PaintingSurface& surface, RustFFI::CanvasAtStart const& canvas_at_start, PainterResources const& resources, PainterOptions options)

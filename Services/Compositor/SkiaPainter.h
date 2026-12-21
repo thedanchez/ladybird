@@ -39,6 +39,17 @@ namespace Compositor {
 // take — as a Skia runtime effect. Exposed so a benchmark can time the shipped effect, rather than a copy of it.
 sk_sp<SkColorFilter> force_dark_image_color_filter();
 
+// One surface of those an external surface draws with its children: its buffer, and where in the picture.
+struct ExternalSurfaceLayer {
+    RefPtr<Gfx::Bitmap const> bitmap;
+    RefPtr<ExternalSurfaceImage> image;
+    u64 handle { 0 };
+    u64 generation { 0 };
+    // The part of the buffer to show, or empty for all of it, and where it goes in the picture.
+    Gfx::IntRect crop;
+    Gfx::IntRect place;
+};
+
 // What an external surface shows: the buffer that its producer committed last, and the generation of that commit.
 struct ExternalSurfaceContent {
     // Shared memory, or else a dma-buf.
@@ -47,6 +58,8 @@ struct ExternalSurfaceContent {
     u64 generation { 0 };
     // The part of the buffer to show, or empty for all of it.
     Gfx::IntRect crop;
+    // With children, every surface drawn, the surface itself included, bottom to top, which the picture is made of.
+    Vector<ExternalSurfaceLayer> layers;
 };
 
 // What a painting draws with, and the caches of what the painter makes of it. A draw of what is missing draws nothing.

@@ -55,6 +55,30 @@ bool is_valid_external_surface_size(Gfx::IntSize);
 // Whether the crop is a part of a buffer of the size: positive sides, and every pixel in the buffer.
 bool external_surface_crop_lies_in(Gfx::IntRect crop, Gfx::IntSize buffer_size);
 
+// A surface that another draws with it (a Wayland subsurface): where, in pixels from the top left of the other's
+// picture, and whether over or under it.
+struct ExternalSurfaceChild {
+    u64 handle { 0 };
+    Gfx::IntRect place;
+    bool above { false };
+};
+// At most this many children per surface, nested at most this deep under a surface that an <app> draws.
+static constexpr size_t maximum_external_surface_children = 16;
+static constexpr size_t maximum_external_surface_nesting = 4;
+// Whether a child's place is one: a size, and an offset no further than a side may be long.
+bool is_valid_external_surface_child_place(Gfx::IntRect);
+
+// A surface that the surface `root` draws, where in `root`'s picture.
+struct ExternalSurfacePlacedLayer {
+    u64 handle { 0 };
+    Gfx::IntRect place;
+    bool operator==(ExternalSurfacePlacedLayer const&) const = default;
+};
+// What drawing the surface `root` with its picture at `picture` draws, bottom to top: each surface's children under it,
+// then the surface, then its children over it, each at its place moved by its parent's. A layer wholly outside the
+// picture is left out, as is anything nested deeper than maximum_external_surface_nesting or met a second time.
+Vector<ExternalSurfacePlacedLayer> place_external_surface_layers(u64 root, Gfx::IntRect picture, Function<ReadonlySpan<ExternalSurfaceChild>(u64)> const& children_of);
+
 class CompositorState final : public RefCounted<CompositorState> {
 public:
     static NonnullRefPtr<CompositorState> create(RefPtr<Gfx::SkiaBackendContext>, bool scrollbars_always_shown = false);
@@ -147,6 +171,9 @@ public:
     // already where it is added.
     [[nodiscard]] bool destroy_external_surface(ConnectionFromExternalSurfaceProducer&, u64 handle);
     bool has_external_surface(ConnectionFromExternalSurfaceProducer& producer, u64 handle) { return external_surface_of(producer, handle); }
+    u64 create_external_child_surface(ConnectionFromExternalSurfaceProducer&);
+    // Takes the surface's children for its next commits, or says why not.
+    ErrorOr<void> set_external_surface_children(ConnectionFromExternalSurfaceProducer&, u64 handle, Vector<ExternalSurfaceChild>);
     size_t external_surface_count_of(ConnectionFromExternalSurfaceProducer&) const;
     // How many buffers the producer's surface has, and how many of its commits wait on their acquire fences.
     size_t external_surface_buffer_count(ConnectionFromExternalSurfaceProducer&, u64 handle);
@@ -365,6 +392,7 @@ private:
         u64 configure_id { 0 };
         Gfx::IntSize size;
         Gfx::IntRect crop;
+        Vector<ExternalSurfaceChild> children;
     };
     // A commit that a surface can show: its buffer, the size it is drawn for, and its generation and ID.
     struct ExternalSurfaceShownCommit {
@@ -374,6 +402,7 @@ private:
         u64 commit_id { 0 };
         // The part of the buffer to show, or empty for all of it.
         Gfx::IntRect crop;
+        Vector<ExternalSurfaceChild> children;
     };
     struct ExternalSurface {
         ConnectionFromExternalSurfaceProducer* producer { nullptr };
@@ -387,6 +416,13 @@ private:
         // The size the current commit is drawn for, and the part of its buffer it shows.
         Gfx::IntSize current_size;
         Gfx::IntRect current_crop;
+        // The children the current commit draws, and those the producer set for its next commits.
+        Vector<ExternalSurfaceChild> current_children;
+        Vector<ExternalSurfaceChild> next_children;
+        // A surface made by create_child_surface(), which only another surface draws, and the one whose children it
+        // is now.
+        bool is_child { false };
+        Optional<u64> parent;
         // The last commit of another size than the current one. A page that still draws the surface at that size, as
         // during a resize that it waits on with configure_external_surface(), shows it rather than a stretched frame.
         Optional<ExternalSurfaceShownCommit> held;
@@ -418,6 +454,12 @@ private:
     // is of the size.
     Optional<ExternalSurfaceShownCommit> external_surface_commit_shown_at(u64 handle, Gfx::IntSize drawn_size) const;
     Optional<ExternalSurfaceContent> external_surface_content(u64 handle, Gfx::IntSize drawn_size);
+    // The surface's own buffer drawn at the size, and with `for_frame` the note that the next frame draws it. Its
+    // children, if it has any, become layers of the content.
+    Optional<ExternalSurfaceContent> external_surface_own_content(u64 handle, Gfx::IntSize drawn_size, bool for_frame);
+    Optional<ExternalSurfaceContent> external_surface_content_with_children(u64 handle, Gfx::IntSize drawn_size, bool for_frame);
+    // The surface whose <app> draws the surface, through its parents.
+    u64 external_surface_root(u64 handle) const;
     // The content that a painting of a frame draws, which the frame that is submitted next is the one to present.
     Optional<ExternalSurfaceContent> external_surface_content_for_frame(u64 handle, Gfx::IntSize drawn_size);
     // A page draws the surface at the size: the producer is asked for frames of it if that is new.
@@ -432,6 +474,7 @@ private:
     void apply_ready_external_surface_commits(u64 handle);
     HashMap<u64, ExternalSurface> m_external_surfaces;
     u64 m_next_external_surface_generation { 1 };
+    u64 m_next_external_child_surface_handle { 1 };
     // The size each surface is drawn at, by handle, also before a producer creates it.
     HashMap<u64, Gfx::IntSize> m_external_surface_drawn_sizes;
     Vector<ExternalSurfaceConfigureRequest> m_external_surface_configure_requests;

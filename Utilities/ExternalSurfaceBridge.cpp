@@ -305,6 +305,35 @@ LBES_EXPORT uint64_t lbes_create_surface(LbesBridge* bridge, char const* app_id)
     return handle;
 }
 
+LBES_EXPORT uint64_t lbes_create_child_surface(LbesBridge* bridge)
+{
+    u64 handle = 0;
+    bridge->run_and_wait([&] {
+        if (auto answer = bridge->connection->send_sync_but_allow_failure<Messages::ExternalSurfaceServer::CreateChildSurface>())
+            handle = answer->surface_handle();
+    });
+    return handle;
+}
+
+LBES_EXPORT int lbes_set_children(LbesBridge* bridge, uint64_t surface, LbesChild const* children, uint32_t count)
+{
+    if (count > 16)
+        return -1;
+    Vector<u64> handles;
+    Vector<Gfx::IntRect> places;
+    u32 above = 0;
+    for (u32 i = 0; i < count; ++i) {
+        handles.append(children[i].surface);
+        places.append({ children[i].x, children[i].y, children[i].width, children[i].height });
+        if (children[i].above)
+            above |= 1u << i;
+    }
+    bridge->run([bridge, surface, handles = move(handles), places = move(places), above]() mutable {
+        bridge->connection->async_set_children(surface, move(handles), move(places), above);
+    });
+    return 0;
+}
+
 LBES_EXPORT void lbes_destroy_surface(LbesBridge* bridge, uint64_t surface)
 {
     bridge->run([bridge, surface] { bridge->connection->async_destroy_surface(surface); });

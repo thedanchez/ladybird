@@ -72,6 +72,33 @@ Messages::ExternalSurfaceServer::CreateSurfaceResponse ConnectionFromExternalSur
     return { handle };
 }
 
+Messages::ExternalSurfaceServer::CreateChildSurfaceResponse ConnectionFromExternalSurfaceProducer::create_child_surface()
+{
+    if (m_compositor_state->external_surface_count_of(*this) >= maximum_surfaces) {
+        dbgln("Compositor: Refused an external child surface: The producer has {} surfaces already", maximum_surfaces);
+        return { 0 };
+    }
+    return { m_compositor_state->create_external_child_surface(*this) };
+}
+
+void ConnectionFromExternalSurfaceProducer::set_children(u64 surface_handle, Vector<u64> children, Vector<Gfx::IntRect> places, u32 above)
+{
+    if (!names_a_surface(surface_handle, "set_children"sv))
+        return;
+    if (children.size() != places.size())
+        return end_surface(surface_handle, "set_children: Not a place for each child"sv);
+    if (children.size() > maximum_external_surface_children)
+        return end_surface(surface_handle, "set_children: More children than a surface may have"sv);
+    Vector<ExternalSurfaceChild> list;
+    list.ensure_capacity(children.size());
+    for (size_t i = 0; i < children.size(); ++i)
+        list.unchecked_append({ .handle = children[i], .place = places[i], .above = ((above >> i) & 1) != 0 });
+    if (auto taken = m_compositor_state->set_external_surface_children(*this, surface_handle, move(list)); taken.is_error()) {
+        dbgln("Compositor: Refused the children of an external surface: {}", taken.error());
+        end_surface(surface_handle, "set_children: The Compositor cannot take the list"sv);
+    }
+}
+
 void ConnectionFromExternalSurfaceProducer::destroy_surface(u64 surface_handle)
 {
     if (m_ended_surfaces.remove(surface_handle) || !names_a_surface(surface_handle, "destroy_surface"sv))
