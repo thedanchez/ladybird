@@ -24,7 +24,7 @@ endif()
 
 # The producer of external surfaces, which only Linux takes over a socket.
 if (LINUX)
-    list(APPEND TEST_SOURCES TestExternalSurfaceProducer.cpp)
+    list(APPEND TEST_SOURCES TestExternalSurfaceProducer.cpp TestExternalSurfaceDmaBufLayout.cpp)
 endif()
 
 # Draws what a hardware decoder decodes onto surfaces.

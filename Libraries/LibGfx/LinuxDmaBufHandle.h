@@ -40,6 +40,12 @@ struct LinuxDmaBufHandle {
     LinuxDmaBufFormat format() const { return { drm_format, modifier }; }
 };
 
+// Whether an image of `size`, whose pixels have `bytes_per_pixel`, laid out in `planes` of one dma-buf object of
+// `object_size` bytes, lies within that object and is no larger than `maximum_size`: the first plane holds every row of
+// pixels at its pitch, and every other plane starts in the object. A dma-buf comes from another process, which says how
+// its pixels lie, so nothing may be read past its end.
+ErrorOr<void> check_linux_dmabuf_layout(IntSize size, ReadonlySpan<LinuxDmaBufPlane> planes, u32 bytes_per_pixel, u64 object_size, IntSize maximum_size);
+
 }
 
 namespace AK {

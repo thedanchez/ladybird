@@ -109,7 +109,7 @@ int VulkanImage::get_dma_buf_fd() const
 
 static constexpr VkImageUsageFlags shared_image_usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
 
-static bool supports_dmabuf_image(VkPhysicalDevice physical_device, VkFormat format, uint64_t modifier, VkImageUsageFlags usage, VkExternalMemoryFeatureFlags required_features)
+static bool supports_dmabuf_image(VkPhysicalDevice physical_device, VkFormat format, uint64_t modifier, VkImageUsageFlags usage, VkExternalMemoryFeatureFlags required_features, VkExtent3D* maximum_extent = nullptr)
 {
     VkPhysicalDeviceImageDrmFormatModifierInfoEXT modifier_info = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT,
@@ -145,6 +145,8 @@ static bool supports_dmabuf_image(VkPhysicalDevice physical_device, VkFormat for
     };
     if (vkGetPhysicalDeviceImageFormatProperties2(physical_device, &image_format_info, &image_format_properties) != VK_SUCCESS)
         return false;
+    if (maximum_extent)
+        *maximum_extent = image_format_properties.imageFormatProperties.maxExtent;
     return (external_image_properties.externalMemoryProperties.externalMemoryFeatures & required_features) == required_features;
 }
 
@@ -401,10 +403,20 @@ ErrorOr<ImportedDmaBufImage> import_linux_dmabuf_image(VkPhysicalDevice physical
         if (plane.object_index != 0)
             return Error::from_string_literal("dma-buf is not an image in a single object");
     }
-    if (!can_import_dmabuf_image(physical_device, format, dmabuf.modifier, usage))
+    VkExtent3D maximum_extent {};
+    if (!supports_dmabuf_image(physical_device, format, dmabuf.modifier, usage, VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT, &maximum_extent))
         return Error::from_string_literal("The device cannot import the dma-buf's layout");
     if (drm_format_modifier_plane_count(physical_device, format, dmabuf.modifier) != dmabuf.planes.size())
         return Error::from_string_literal("dma-buf has not as many planes as its modifier lays out");
+    // NB: The size of a dma-buf is where its end is.
+    auto object_fd = dmabuf.objects.first().fd();
+    auto object_size = lseek(object_fd, 0, SEEK_END);
+    if (object_size < 0)
+        return Error::from_errno(errno);
+    (void)lseek(object_fd, 0, SEEK_SET);
+    // NB: Every format imported here has 32 bits a pixel.
+    IntSize maximum_size { static_cast<int>(min<u32>(maximum_extent.width, NumericLimits<int>::max())), static_cast<int>(min<u32>(maximum_extent.height, NumericLimits<int>::max())) };
+    TRY(check_linux_dmabuf_layout(dmabuf.size, dmabuf.planes, 4, static_cast<u64>(object_size), maximum_size));
 
     ImportedDmaBufImage imported;
     ArmedScopeGuard destroy_on_failure = [&] {
@@ -459,6 +471,9 @@ ErrorOr<ImportedDmaBufImage> import_linux_dmabuf_image(VkPhysicalDevice physical
 
     VkMemoryRequirements memory_requirements;
     vkGetImageMemoryRequirements(device, imported.image, &memory_requirements);
+    // NB: The driver knows how much memory the image in this layout takes, planes it may not say how to bound included.
+    if (memory_requirements.size > static_cast<u64>(object_size))
+        return Error::from_string_literal("dma-buf is smaller than its image");
     VkMemoryFdPropertiesKHR memory_fd_properties = {
         .sType = VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR,
         .pNext = nullptr,

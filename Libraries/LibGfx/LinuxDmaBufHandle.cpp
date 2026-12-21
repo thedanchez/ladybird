@@ -6,6 +6,7 @@
 
 #include <AK/AllOf.h>
 #include <AK/CharacterTypes.h>
+#include <AK/Checked.h>
 #include <AK/StringBuilder.h>
 #include <LibGfx/LinuxDmaBufHandle.h>
 #include <LibIPC/Decoder.h>
@@ -14,6 +15,35 @@
 #ifdef USE_VULKAN_DMABUF_IMAGES
 #    include <libdrm/drm_fourcc.h>
 #endif
+
+namespace Gfx {
+
+ErrorOr<void> check_linux_dmabuf_layout(IntSize size, ReadonlySpan<LinuxDmaBufPlane> planes, u32 bytes_per_pixel, u64 object_size, IntSize maximum_size)
+{
+    if (size.width() <= 0 || size.height() <= 0)
+        return Error::from_string_literal("dma-buf image has no pixels");
+    if (size.width() > maximum_size.width() || size.height() > maximum_size.height())
+        return Error::from_string_literal("dma-buf image is larger than the device's images");
+    if (planes.is_empty() || planes.size() > LinuxDmaBufHandle::MAXIMUM_PLANE_COUNT)
+        return Error::from_string_literal("dma-buf image has no planes, or too many");
+    auto const& pixels = planes.first();
+    Checked<u64> row = static_cast<u64>(size.width());
+    row *= bytes_per_pixel;
+    if (row.has_overflow() || pixels.pitch < row.value())
+        return Error::from_string_literal("dma-buf rows are shorter than a row of pixels");
+    Checked<u64> end = static_cast<u64>(pixels.pitch);
+    end *= static_cast<u64>(size.height());
+    end += static_cast<u64>(pixels.offset);
+    if (end.has_overflow() || end.value() > object_size)
+        return Error::from_string_literal("dma-buf pixels run past the end of the object");
+    for (auto const& plane : planes) {
+        if (plane.offset >= object_size)
+            return Error::from_string_literal("dma-buf plane starts past the end of the object");
+    }
+    return {};
+}
+
+}
 
 namespace AK {
 
