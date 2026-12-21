@@ -75,7 +75,7 @@ if (LINUX AND NOT ANDROID)
         TestSystemAppearance.cpp
     )
     find_package(PkgConfig REQUIRED)
-    pkg_check_modules(WAYLAND_TEST IMPORTED_TARGET wayland-client wayland-scanner wayland-server)
+    pkg_check_modules(WAYLAND_TEST IMPORTED_TARGET wayland-client wayland-server)
     if (WAYLAND_TEST_FOUND)
         ladybird_test("TestWaylandOutputScale.cpp" UI/Qt LIBS LibThreading ladybird_impl PkgConfig::WAYLAND_TEST)
         set_tests_properties(TestWaylandOutputScale PROPERTIES TIMEOUT 30)
