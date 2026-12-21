@@ -30,6 +30,8 @@ enum class AppPointerEventKind : u32 {
     Release = 2,
     Leave = 3,
     Wheel = 4,
+    // A locked pointer moved: no position, only how far, in CSS pixels, where the wheel delta goes.
+    Relative = 5,
 };
 
 // The position is where the event is in the viewport, which is mapped into the element's content box through every

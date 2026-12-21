@@ -61,6 +61,9 @@ typedef enum {
     LBES_POINTER_BUTTON_UP = 2,
     LBES_POINTER_LEAVE = 3,
     LBES_POINTER_WHEEL = 4,
+    // The page holds a pointer lock on the <app>: no position, only how far the pointer moved, in CSS pixels, in
+    // wheel_x and wheel_y.
+    LBES_POINTER_RELATIVE = 5,
 } LbesPointerKind;
 
 typedef struct {

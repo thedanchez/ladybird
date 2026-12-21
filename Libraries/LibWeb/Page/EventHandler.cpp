@@ -4326,7 +4326,14 @@ void EventHandler::forward_pointer_event_to_app_surface(Layout::BegunRead const&
                 kind = HTML::AppPointerEventKind::Press;
             else if (type == PointerEventType::PointerUp)
                 kind = HTML::AppPointerEventKind::Release;
-            handle = HTML::forward_pointer_event_to_app_element(*app, *layout_node, kind, visual_viewport_position, button, buttons);
+            // NB: While the page holds a pointer lock on the element, a move has no position, only the movement of the
+            //     locked pointer (movementX/Y), which the client hears as relative motion.
+            CSSPixelPoint movement;
+            if (type == PointerEventType::PointerMove && pointer_lock_target().ptr() == app) {
+                kind = HTML::AppPointerEventKind::Relative;
+                movement = m_navigable->page().locked_pointer_movement();
+            }
+            handle = HTML::forward_pointer_event_to_app_element(*app, *layout_node, kind, visual_viewport_position, button, buttons, movement);
         }
     }
     if (m_app_surface_under_pointer && m_app_surface_under_pointer != handle)
