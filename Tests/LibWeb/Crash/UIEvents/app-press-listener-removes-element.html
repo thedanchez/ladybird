@@ -1,0 +1,12 @@
+<!doctype html>
+<div id="removed" style="height: 40px">removed by the listener</div>
+<app id="app" app-id="test" style="display: block; width: 200px; height: 100px"></app>
+<script>
+    const app = document.getElementById("app");
+    app.addEventListener("pointerdown", () => {
+        document.getElementById("removed").remove();
+    });
+    const rect = app.getBoundingClientRect();
+    internals.mouseDown(rect.left + 20, rect.top + 20);
+    internals.mouseUp(rect.left + 20, rect.top + 20);
+</script>

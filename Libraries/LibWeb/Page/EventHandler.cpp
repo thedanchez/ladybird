@@ -4299,15 +4299,19 @@ void EventHandler::forward_pointer_event_to_app_surface(Layout::BegunRead const&
 {
     u64 handle = 0;
     auto* app = target ? as_if<HTML::HTMLAppElement>(*target) : nullptr;
-    auto* layout_node = app ? app->layout_node(read) : nullptr;
     // NB: An event that the page cancelled stays the page's, as a cancelled event takes no default action.
-    if (layout_node && type != PointerEventType::PointerCancel && result == PointerEventDispatchResult::RunDefaultActions) {
-        auto kind = HTML::AppPointerEventKind::Motion;
-        if (type == PointerEventType::PointerDown)
-            kind = HTML::AppPointerEventKind::Press;
-        else if (type == PointerEventType::PointerUp)
-            kind = HTML::AppPointerEventKind::Release;
-        handle = HTML::forward_pointer_event_to_app_element(*app, *layout_node, kind, visual_viewport_position, button, buttons);
+    if (app && type != PointerEventType::PointerCancel && result == PointerEventDispatchResult::RunDefaultActions) {
+        // NB: The page's listeners have run by now and may have changed the page, so the box the client's pointer is
+        //     placed in has to come from a layout brought up to date.
+        app->document().update_layout(DOM::UpdateLayoutReason::EventHandlerHandleMouseMove);
+        if (auto* layout_node = app->layout_node(read)) {
+            auto kind = HTML::AppPointerEventKind::Motion;
+            if (type == PointerEventType::PointerDown)
+                kind = HTML::AppPointerEventKind::Press;
+            else if (type == PointerEventType::PointerUp)
+                kind = HTML::AppPointerEventKind::Release;
+            handle = HTML::forward_pointer_event_to_app_element(*app, *layout_node, kind, visual_viewport_position, button, buttons);
+        }
     }
     if (m_app_surface_under_pointer && m_app_surface_under_pointer != handle)
         HTML::forward_pointer_leave_to_app_surface(m_navigable->page(), m_app_surface_under_pointer);
