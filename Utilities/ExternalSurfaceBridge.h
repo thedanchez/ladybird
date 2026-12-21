@@ -121,6 +121,9 @@ void lbes_remove_buffer(LbesBridge*, uint64_t surface, uint64_t buffer_id);
 // sync_file fd or -1, which the bridge duplicates. configure_id names the last configure that the client had acked
 // (0 for none), and width/height are the size the frame is drawn for (0 for the buffer's own size).
 void lbes_commit(LbesBridge*, uint64_t surface, uint64_t buffer_id, uint64_t commit_id, int acquire_fence, uint64_t configure_id, int32_t width, int32_t height);
+// The same, showing only the crop: the part of the buffer that is the picture, in buffer pixels, as a client's window
+// geometry leaves out its shadow (all 0 for the whole buffer).
+void lbes_commit_cropped(LbesBridge*, uint64_t surface, uint64_t buffer_id, uint64_t commit_id, int acquire_fence, uint64_t configure_id, int32_t width, int32_t height, int32_t crop_x, int32_t crop_y, int32_t crop_width, int32_t crop_height);
 
 #ifdef __cplusplus
 }

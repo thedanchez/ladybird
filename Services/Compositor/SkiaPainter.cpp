@@ -84,7 +84,7 @@ sk_sp<SkImage> PainterResources::image_of_held_video_frame(Media::VideoSinkHandl
     return nullptr;
 }
 
-sk_sp<SkImage> PainterResources::image_of_current_external_surface(u64, Gfx::IntSize) const
+sk_sp<SkImage> PainterResources::image_of_current_external_surface(u64, Gfx::IntSize, Gfx::IntRect&) const
 {
     return nullptr;
 }
@@ -137,11 +137,12 @@ sk_sp<SkImage> DisplayListPainterResources::image_of_current_video_frame(Media::
     return m_raster_cache.image_for_video_sink(handle, frame.value(), m_skia_backend_context, visible_size);
 }
 
-sk_sp<SkImage> DisplayListPainterResources::image_of_current_external_surface(u64 handle, Gfx::IntSize drawn_size) const
+sk_sp<SkImage> DisplayListPainterResources::image_of_current_external_surface(u64 handle, Gfx::IntSize drawn_size, Gfx::IntRect& crop) const
 {
     auto content = m_current_external_surface ? m_current_external_surface(handle, drawn_size) : Optional<ExternalSurfaceContent> {};
     if (!content.has_value())
         return nullptr;
+    crop = content->crop;
     if (content->image)
         return content->image->sk_image();
     return m_raster_cache.image_for_external_surface(handle, content->generation, content->bitmap.release_nonnull());
@@ -186,6 +187,7 @@ struct SkiaPainter::FoundImage {
     sk_sp<SkImage> image {};
     RegisteredImageFrame const* registered_frame { nullptr };
     Gfx::IntSize visible_size_of_video {};
+    Gfx::IntRect crop_of_external_surface {};
 };
 
 // The C++ ends of the raster painter the Rust replay drives.
@@ -382,7 +384,7 @@ void SkiaPainter::with_image(RustFFI::FfiImageSource const& source, ImageUse ima
         image = static_cast<Gfx::PaintingSurface*>(source.surface)->sk_image_snapshot<sk_sp<SkImage>>();
         break;
     case RustFFI::ImageSourceKind::ExternalSurface:
-        image = m_resources.image_of_current_external_surface(source.external_surface_handle, { source.external_surface_width, source.external_surface_height });
+        image = m_resources.image_of_current_external_surface(source.external_surface_handle, { source.external_surface_width, source.external_surface_height }, found_image.crop_of_external_surface);
         break;
     }
     if (image)
@@ -391,12 +393,18 @@ void SkiaPainter::with_image(RustFFI::FfiImageSource const& source, ImageUse ima
 
 void SkiaPainter::draw_image(FoundImage const& found_image, RustFFI::ImageDraw const& draw)
 {
-    auto const& [source, image, registered_frame, visible_size_of_video] = found_image;
+    auto const& [source, image, registered_frame, visible_size_of_video, crop_of_external_surface] = found_image;
     auto is_video = source.kind == RustFFI::ImageSourceKind::VideoSink || source.kind == RustFFI::ImageSourceKind::HeldVideoFrame;
     Gfx::IntSize whole_picture_size { image->width(), image->height() };
     if (is_video)
         whole_picture_size = { min(visible_size_of_video.width(), image->width()), min(visible_size_of_video.height(), image->height()) };
     auto src_rect = draw.src_rect.value_or(Gfx::FloatRect { {}, whole_picture_size.to_type<float>() });
+    // NB: An external surface's producer names the part of its buffer that is the picture, which it is not trusted to
+    //     keep within the buffer.
+    if (!draw.src_rect.has_value() && !crop_of_external_surface.is_empty()) {
+        if (auto crop = crop_of_external_surface.intersected({ {}, whole_picture_size }); !crop.is_empty())
+            src_rect = crop.to_type<float>();
+    }
     auto drawn_dst_rect = draw.dst_rect;
     if (is_video && draw.src_rect.has_value()) {
         // https://html.spec.whatwg.org/multipage/canvas.html#drawing-images

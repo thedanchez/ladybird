@@ -465,7 +465,7 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
         commit_times.set(commit_id, MonotonicTime::now());
         awaited_commit_id = commit_id;
         // NB: This producer draws at its own size, whatever the page asks for.
-        connection->async_commit(surface_handle, buffer.id, commit_id, drawn_fence, 0, {});
+        connection->async_commit(surface_handle, buffer.id, commit_id, drawn_fence, 0, {}, {});
         drawn_fence.clear();
         if (fallback_timer)
             fallback_timer->restart();

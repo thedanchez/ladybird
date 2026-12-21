@@ -86,9 +86,9 @@ void ConnectionFromExternalSurfaceProducer::remove_buffer(u64 surface_handle, u6
         did_misbehave("remove_buffer: The producer has no such surface or buffer");
 }
 
-void ConnectionFromExternalSurfaceProducer::commit(u64 surface_handle, u64 buffer_id, u64 commit_id, Optional<IPC::File> acquire_fence, u64 configure_id, Gfx::IntSize size)
+void ConnectionFromExternalSurfaceProducer::commit(u64 surface_handle, u64 buffer_id, u64 commit_id, Optional<IPC::File> acquire_fence, u64 configure_id, Gfx::IntSize size, Gfx::IntRect crop)
 {
-    auto committed = m_compositor_state->commit_external_surface(*this, surface_handle, buffer_id, commit_id, move(acquire_fence), configure_id, size);
+    auto committed = m_compositor_state->commit_external_surface(*this, surface_handle, buffer_id, commit_id, move(acquire_fence), configure_id, size, crop);
     if (committed.is_error()) {
         dbgln("Compositor: Could not acquire an external surface: {}", committed.error());
         did_misbehave("commit: Cannot wait for the acquire fence");

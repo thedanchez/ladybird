@@ -351,14 +351,20 @@ LBES_EXPORT void lbes_remove_buffer(LbesBridge* bridge, uint64_t surface, uint64
 
 LBES_EXPORT void lbes_commit(LbesBridge* bridge, uint64_t surface, uint64_t buffer_id, uint64_t commit_id, int acquire_fence, uint64_t configure_id, int32_t width, int32_t height)
 {
+    lbes_commit_cropped(bridge, surface, buffer_id, commit_id, acquire_fence, configure_id, width, height, 0, 0, 0, 0);
+}
+
+LBES_EXPORT void lbes_commit_cropped(LbesBridge* bridge, uint64_t surface, uint64_t buffer_id, uint64_t commit_id, int acquire_fence, uint64_t configure_id, int32_t width, int32_t height, int32_t crop_x, int32_t crop_y, int32_t crop_width, int32_t crop_height)
+{
     Optional<IPC::File> fence;
     if (acquire_fence >= 0) {
         auto file = IPC::File::clone_fd(acquire_fence);
         if (!file.is_error())
             fence = file.release_value();
     }
-    bridge->run([bridge, surface, buffer_id, commit_id, fence = move(fence), configure_id, width, height]() mutable {
-        bridge->connection->async_commit(surface, buffer_id, commit_id, move(fence), configure_id, { width, height });
+    Gfx::IntRect crop { crop_x, crop_y, crop_width, crop_height };
+    bridge->run([bridge, surface, buffer_id, commit_id, fence = move(fence), configure_id, width, height, crop]() mutable {
+        bridge->connection->async_commit(surface, buffer_id, commit_id, move(fence), configure_id, { width, height }, crop);
     });
 }
 }

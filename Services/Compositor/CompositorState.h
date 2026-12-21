@@ -142,7 +142,7 @@ public:
     [[nodiscard]] bool add_external_surface_buffer(ConnectionFromExternalSurfaceProducer&, u64 handle, u64 buffer_id, NonnullRefPtr<Gfx::Bitmap>);
     [[nodiscard]] ErrorOr<bool> add_external_surface_dmabuf(ConnectionFromExternalSurfaceProducer&, u64 handle, u64 buffer_id, Gfx::LinuxDmaBufHandle, bool has_alpha);
     [[nodiscard]] bool remove_external_surface_buffer(ConnectionFromExternalSurfaceProducer&, u64 handle, u64 buffer_id);
-    [[nodiscard]] ErrorOr<bool> commit_external_surface(ConnectionFromExternalSurfaceProducer&, u64 handle, u64 buffer_id, u64 commit_id, Optional<IPC::File>, u64 configure_id, Gfx::IntSize size);
+    [[nodiscard]] ErrorOr<bool> commit_external_surface(ConnectionFromExternalSurfaceProducer&, u64 handle, u64 buffer_id, u64 commit_id, Optional<IPC::File>, u64 configure_id, Gfx::IntSize size, Gfx::IntRect crop);
     // Input that a page left to an <app>, which goes to the producer of its surface, as configure() and pointer_event()
     // in ExternalSurfaceClient.ipc have it.
     void forward_pointer_event_to_external_surface(u64 handle, u32 kind, Gfx::FloatPoint position, Gfx::FloatSize box_size, u32 button, u32 buttons, Gfx::FloatPoint wheel_delta);
@@ -352,6 +352,7 @@ private:
         RefPtr<Core::Notifier> notifier;
         u64 configure_id { 0 };
         Gfx::IntSize size;
+        Gfx::IntRect crop;
     };
     // A commit that a surface can show: its buffer, the size it is drawn for, and its generation and ID.
     struct ExternalSurfaceShownCommit {
@@ -359,6 +360,8 @@ private:
         Gfx::IntSize size;
         u64 generation { 0 };
         u64 commit_id { 0 };
+        // The part of the buffer to show, or empty for all of it.
+        Gfx::IntRect crop;
     };
     struct ExternalSurface {
         ConnectionFromExternalSurfaceProducer* producer { nullptr };
@@ -369,8 +372,9 @@ private:
         // of its own.
         u64 generation { 0 };
         u64 commit_id { 0 };
-        // The size the current commit is drawn for.
+        // The size the current commit is drawn for, and the part of its buffer it shows.
         Gfx::IntSize current_size;
+        Gfx::IntRect current_crop;
         // The last commit of another size than the current one. A page that still draws the surface at that size, as
         // during a resize that it waits on with configure_external_surface(), shows it rather than a stretched frame.
         Optional<ExternalSurfaceShownCommit> held;

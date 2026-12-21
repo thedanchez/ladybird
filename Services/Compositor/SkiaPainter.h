@@ -45,6 +45,8 @@ struct ExternalSurfaceContent {
     RefPtr<Gfx::Bitmap const> bitmap;
     RefPtr<ExternalSurfaceImage> image;
     u64 generation { 0 };
+    // The part of the buffer to show, or empty for all of it.
+    Gfx::IntRect crop;
 };
 
 // What a painting draws with, and the caches of what the painter makes of it. A draw of what is missing draws nothing.
@@ -60,8 +62,9 @@ public:
     // The image of the frame that the video sink shows now, which can be larger than the frame, whose size it gives.
     virtual sk_sp<SkImage> image_of_current_video_frame(Media::VideoSinkHandle, Gfx::IntSize& visible_size) const;
     virtual sk_sp<SkImage> image_of_held_video_frame(Media::VideoSinkHandle, u64 generation, Gfx::IntSize& visible_size) const;
-    // The image of the buffer that the external surface shows now where it is drawn at the size, in device pixels.
-    virtual sk_sp<SkImage> image_of_current_external_surface(u64 handle, Gfx::IntSize drawn_size) const;
+    // The image of the buffer that the external surface shows now where it is drawn at the size, in device pixels, and
+    // the part of it to show, which is empty for all of it.
+    virtual sk_sp<SkImage> image_of_current_external_surface(u64 handle, Gfx::IntSize drawn_size, Gfx::IntRect& crop) const;
     virtual DisplayListRasterCache* raster_cache() const { return nullptr; }
 
 protected:
@@ -81,7 +84,7 @@ public:
     sk_sp<SkImage> image_of_image_frame(Compositing::RegisteredImageFrame const&, Compositing::ImageFrameResourceId) const override;
     sk_sp<SkImage> image_of_canvas(Compositing::CanvasId) const override;
     sk_sp<SkImage> image_of_current_video_frame(Media::VideoSinkHandle, Gfx::IntSize& visible_size) const override;
-    sk_sp<SkImage> image_of_current_external_surface(u64 handle, Gfx::IntSize drawn_size) const override;
+    sk_sp<SkImage> image_of_current_external_surface(u64 handle, Gfx::IntSize drawn_size, Gfx::IntRect& crop) const override;
     DisplayListRasterCache* raster_cache() const override { return &m_raster_cache; }
 
 private:

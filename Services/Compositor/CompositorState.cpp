@@ -816,7 +816,7 @@ bool CompositorState::remove_external_surface_buffer(ConnectionFromExternalSurfa
     return true;
 }
 
-ErrorOr<bool> CompositorState::commit_external_surface(ConnectionFromExternalSurfaceProducer& producer, u64 handle, u64 buffer_id, u64 commit_id, Optional<IPC::File> acquire_fence, u64 configure_id, Gfx::IntSize size)
+ErrorOr<bool> CompositorState::commit_external_surface(ConnectionFromExternalSurfaceProducer& producer, u64 handle, u64 buffer_id, u64 commit_id, Optional<IPC::File> acquire_fence, u64 configure_id, Gfx::IntSize size, Gfx::IntRect crop)
 {
     auto* surface = external_surface_of(producer, handle);
     if (!surface)
@@ -829,7 +829,7 @@ ErrorOr<bool> CompositorState::commit_external_surface(ConnectionFromExternalSur
     // NB: Commits become current in order, each once the GPU work that wrote its buffer is done.
     if (size.is_empty())
         size = buffer->value.bitmap ? buffer->value.bitmap->size() : buffer->value.dmabuf->size;
-    PendingExternalSurfaceCommit pending { .buffer_id = buffer_id, .commit_id = commit_id, .fence = move(fence), .notifier = {}, .configure_id = configure_id, .size = size };
+    PendingExternalSurfaceCommit pending { .buffer_id = buffer_id, .commit_id = commit_id, .fence = move(fence), .notifier = {}, .configure_id = configure_id, .size = size, .crop = crop };
     if (pending.fence.has_value() && !external_surface_fence_is_signaled(pending.fence->fd())) {
         pending.notifier = Core::Notifier::construct(pending.fence->fd(), Core::Notifier::Type::Read);
         pending.notifier->on_activation = [self = NonnullRefPtr { *this }, handle, notifier = pending.notifier.ptr()] {
@@ -860,13 +860,14 @@ void CompositorState::apply_ready_external_surface_commits(u64 handle)
             // NB: The commit it replaces stays shown where a page still draws the surface at its size, until a commit
             //     of yet another size, or a frame that shows this one at its own size.
             if (surface.current_buffer_id.has_value() && surface.current_size != pending.size && surface.current_buffer_id != pending.buffer_id)
-                surface.held = ExternalSurfaceShownCommit { .buffer_id = *surface.current_buffer_id, .size = surface.current_size, .generation = surface.generation, .commit_id = surface.commit_id };
+                surface.held = ExternalSurfaceShownCommit { .buffer_id = *surface.current_buffer_id, .size = surface.current_size, .generation = surface.generation, .commit_id = surface.commit_id, .crop = surface.current_crop };
             else if (surface.held.has_value() && (surface.held->size == pending.size || surface.held->buffer_id == pending.buffer_id))
                 surface.held = {};
             surface.current_buffer_id = pending.buffer_id;
             surface.generation = m_next_external_surface_generation++;
             surface.commit_id = pending.commit_id;
             surface.current_size = pending.size;
+            surface.current_crop = pending.crop;
             changed = true;
         }
         surface.pending_commits.take_first();
@@ -887,7 +888,7 @@ Optional<CompositorState::ExternalSurfaceShownCommit> CompositorState::external_
     auto const& held = surface->value.held;
     if (surface->value.current_size != drawn_size && held.has_value() && held->size == drawn_size)
         return held;
-    return ExternalSurfaceShownCommit { .buffer_id = *surface->value.current_buffer_id, .size = surface->value.current_size, .generation = surface->value.generation, .commit_id = surface->value.commit_id };
+    return ExternalSurfaceShownCommit { .buffer_id = *surface->value.current_buffer_id, .size = surface->value.current_size, .generation = surface->value.generation, .commit_id = surface->value.commit_id, .crop = surface->value.current_crop };
 }
 
 Optional<ExternalSurfaceContent> CompositorState::external_surface_content(u64 handle, Gfx::IntSize drawn_size)
@@ -899,7 +900,7 @@ Optional<ExternalSurfaceContent> CompositorState::external_surface_content(u64 h
     auto const& buffers = m_external_surfaces.find(handle)->value.buffers;
     auto buffer = buffers.find(shown->buffer_id);
     VERIFY(buffer != buffers.end());
-    return ExternalSurfaceContent { .bitmap = buffer->value.bitmap, .image = buffer->value.image, .generation = shown->generation };
+    return ExternalSurfaceContent { .bitmap = buffer->value.bitmap, .image = buffer->value.image, .generation = shown->generation, .crop = shown->crop };
 }
 
 Optional<ExternalSurfaceContent> CompositorState::external_surface_content_for_frame(u64 handle, Gfx::IntSize drawn_size)

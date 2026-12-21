@@ -36,17 +36,25 @@ public:
         picture_size = video_frame_picture_size;
         return video_frame_image;
     }
+    sk_sp<SkImage> image_of_current_external_surface(u64, Gfx::IntSize, Gfx::IntRect& crop) const override
+    {
+        crop = external_surface_crop;
+        return external_surface_image;
+    }
 
     RefPtr<Gfx::SkiaBackendContext> skia_backend_context_of_canvas;
+    sk_sp<SkImage> external_surface_image;
+    Gfx::IntRect external_surface_crop;
     RefPtr<Compositing::RegisteredImageFrame> registered_image_frame;
     sk_sp<SkImage> video_frame_image;
     Gfx::IntSize video_frame_picture_size;
 };
 
-void draw_image(Compositor::SkiaPainter& painter, Compositing::RustFFI::FfiImageSource const& source, Gfx::FloatRect src_rect, Gfx::FloatRect dst_rect, Gfx::ScalingMode scaling_mode)
+void draw_image(Compositor::SkiaPainter& painter, Compositing::RustFFI::FfiImageSource const& source, Optional<Gfx::FloatRect> src_rect, Gfx::FloatRect dst_rect, Gfx::ScalingMode scaling_mode)
 {
     Compositing::RustFFI::ImageDraw draw {};
-    draw.src_rect = src_rect;
+    if (src_rect.has_value())
+        draw.src_rect = *src_rect;
     draw.dst_rect = dst_rect;
     draw.scaling_mode = scaling_mode;
     draw.compositing_and_blending_operator = Gfx::CompositingAndBlendingOperator::SourceOver;
@@ -54,6 +62,11 @@ void draw_image(Compositor::SkiaPainter& painter, Compositing::RustFFI::FfiImage
     auto raster_painter = painter.raster_painter();
     auto draw_found_image = [&](void const* image) { raster_painter.draw_image(raster_painter.context, image, &draw); };
     raster_painter.with_image(raster_painter.context, &source, [](void* context, void const* image) { (*static_cast<decltype(draw_found_image)*>(context))(image); }, &draw_found_image);
+}
+
+void draw_image(Compositor::SkiaPainter& painter, Compositing::RustFFI::FfiImageSource const& source, Gfx::FloatRect src_rect, Gfx::FloatRect dst_rect, Gfx::ScalingMode scaling_mode)
+{
+    draw_image(painter, source, Optional<Gfx::FloatRect> { src_rect }, dst_rect, scaling_mode);
 }
 
 struct CanvasPainting {
@@ -164,6 +177,45 @@ TEST_CASE(a_video_frame_is_drawn_from_its_picture_alone)
     // Nothing is drawn from beside the picture.
     EXPECT(drawn_row({ 2, 0, 2, 1 }, { 0, 0, 2, 1 }) == (Array { false, false, false, false, false, false, false, false }));
     EXPECT(drawn_row({ AK::NaN<float>, 0, 2, 1 }, { 0, 0, 2, 1 }) == (Array { false, false, false, false, false, false, false, false }));
+}
+
+TEST_CASE(an_external_surface_is_drawn_from_its_crop_alone)
+{
+    // A row of six pixels, blue at each end and red between, of which the producer's crop is the red: a Wayland client's
+    // window geometry, which leaves out the shadow around it.
+    SkBitmap pixels;
+    VERIFY(pixels.tryAllocPixels(SkImageInfo::Make(6, 1, kBGRA_8888_SkColorType, kPremul_SkAlphaType)));
+    pixels.eraseColor(SK_ColorBLUE);
+    pixels.erase(SK_ColorRED, SkIRect::MakeXYWH(1, 0, 4, 1));
+    pixels.setImmutable();
+    Resources resources;
+    resources.external_surface_image = pixels.asImage();
+    CanvasPainting painting(resources, { 4, 1 });
+
+    Compositing::RustFFI::FfiImageSource external_surface {};
+    external_surface.kind = Compositing::RustFFI::ImageSourceKind::ExternalSurface;
+    external_surface.external_surface_width = 4;
+    external_surface.external_surface_height = 1;
+    auto drawn_row = [&](Gfx::IntRect crop) {
+        resources.external_surface_crop = crop;
+        painting.surface->canvas().clear(SK_ColorTRANSPARENT);
+        draw_image(painting.painter, external_surface, OptionalNone {}, { 0, 0, 4, 1 }, Gfx::ScalingMode::NearestNeighbor);
+        auto bitmap = MUST(Gfx::Bitmap::create(Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, { 4, 1 }));
+        painting.surface->read_into_bitmap(*bitmap);
+        Array<Gfx::Color, 4> drawn;
+        for (int x = 0; x < 4; x++)
+            drawn[x] = bitmap->get_pixel(x, 0);
+        return drawn;
+    };
+
+    auto red = Gfx::Color(Gfx::Color::Red);
+    auto blue = Gfx::Color(Gfx::Color::Blue);
+    // The crop fills the box, at its own size.
+    EXPECT(drawn_row({ 1, 0, 4, 1 }) == (Array { red, red, red, red }));
+    // No crop draws the whole buffer.
+    EXPECT(drawn_row({}).first() == blue);
+    // A crop past the buffer is cut to it.
+    EXPECT(drawn_row({ 5, 0, 4, 1 }) == (Array { blue, blue, blue, blue }));
 }
 
 #ifdef AK_OS_MACOS
