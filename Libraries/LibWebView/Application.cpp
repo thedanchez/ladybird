@@ -3643,6 +3643,11 @@ ErrorOr<void> Application::launch_devtools_server()
 {
     VERIFY(!m_devtools);
 
+    // NB: A kiosk browser shows one page and nothing of the browser. A DevTools client could run script in that page with
+    //     no authentication, from any process on the machine.
+    if (m_browser_options.kiosk)
+        return Error::from_string_literal("A kiosk browser has no DevTools server");
+
     if (!m_browser_options.devtools_port.has_value())
         m_browser_options.devtools_port = WebView::default_devtools_port;
 

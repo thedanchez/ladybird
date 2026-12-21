@@ -619,6 +619,15 @@ void BrowserWindow::initialize_application_actions()
                 m_tabs_container->set_current_index(m_tabs_container->count() - 1);
         });
     }
+
+    // A kiosk window has none of the browser's shortcuts: no new tab or window, no location, no file dialog, no DevTools.
+    // Its keys are the page's. The menus that hold the same actions are never shown, so they fire nothing either.
+    if (Application::browser_options().kiosk) {
+        for (auto* action : actions())
+            action->setShortcuts({});
+        for (auto* shortcut : findChildren<QShortcut*>(Qt::FindDirectChildrenOnly))
+            shortcut->setEnabled(false);
+    }
 }
 
 void BrowserWindow::initialize_application_menu()

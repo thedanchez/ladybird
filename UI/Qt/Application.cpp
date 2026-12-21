@@ -1959,6 +1959,10 @@ void Application::update_feedback_buttons()
 
 void Application::open_file()
 {
+    // A kiosk browser shows its one page; a file dialog would show the user's files to whoever is at the screen.
+    if (browser_options().kiosk)
+        return;
+
     if (!m_active_window) {
         auto filename = QFileDialog::getOpenFileUrl(nullptr, "Open file", QDir::homePath(), "All Files (*.*)");
         if (auto url = ak_url_from_qurl(filename); url.has_value())
