@@ -612,15 +612,6 @@ static void for_each_tab_shortcut(Function<void(QKeySequence const&, Optional<in
             visit(QKeySequence(modifier | static_cast<Qt::Key>(Qt::Key_1 + i)), i);
         visit(QKeySequence(modifier | Qt::Key_9), {});
     }
-
-    // A kiosk window has none of the browser's shortcuts: no new tab or window, no location, no file dialog, no DevTools.
-    // Its keys are the page's. The menus that hold the same actions are never shown, so they fire nothing either.
-    if (Application::browser_options().kiosk) {
-        for (auto* action : actions())
-            action->setShortcuts({});
-        for (auto* shortcut : findChildren<QShortcut*>(Qt::FindDirectChildrenOnly))
-            shortcut->setEnabled(false);
-    }
 }
 
 QList<QKeySequence> BrowserWindow::window_shortcuts()
@@ -645,6 +636,15 @@ void BrowserWindow::initialize_application_actions()
                 m_tabs_container->set_current_index(min(index.value_or(last), last));
         });
     });
+
+    // A kiosk window has none of the browser's shortcuts: no new tab or window, no location, no file dialog, no DevTools.
+    // Its keys are the page's. The menus that hold the same actions are never shown, so they fire nothing either.
+    if (Application::browser_options().kiosk) {
+        for (auto* action : actions())
+            action->setShortcuts({});
+        for (auto* shortcut : findChildren<QShortcut*>(Qt::FindDirectChildrenOnly))
+            shortcut->setEnabled(false);
+    }
 }
 
 void BrowserWindow::update_extension_shortcuts()
