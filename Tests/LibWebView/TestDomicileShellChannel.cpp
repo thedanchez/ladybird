@@ -5,12 +5,15 @@
  */
 
 #include "HeadlessTest.h"
+#include <AK/JsonObject.h>
+#include <AK/JsonValue.h>
 #include <AK/LexicalPath.h>
 #include <LibCore/Directory.h>
 #include <LibCore/Environment.h>
 #include <LibCore/File.h>
 #include <LibCore/Socket.h>
 #include <LibCore/System.h>
+#include <LibCore/TCPServer.h>
 #include <LibFileSystem/FileSystem.h>
 #include <LibGfx/SystemTheme.h>
 #include <LibTest/TestCase.h>
@@ -101,13 +104,13 @@ void stage_shell(Test::HeadlessTestEnvironment const& environment, pid_t peer)
 {
     auto root = LexicalPath::join(MUST(FileSystem::real_path(environment.directory())), "shell"sv).string();
     MUST(Core::Directory::create(root, Core::Directory::CreateDirectories::Yes));
-    write_file(root, "index.html"sv, "<!DOCTYPE html><title>loading</title><script src=\"shell.js\"></script><iframe src=\"frame.html\"></iframe>"sv);
+    write_file(root, "index.html"sv, "<!DOCTYPE html><title>loading</title><script src=\"shell.js\"></script><iframe srcdoc=\"<!DOCTYPE html><title>frame</title>\"></iframe>"sv);
     write_file(root, "shell.js"sv, shell_script);
-    write_file(root, "frame.html"sv, "<!DOCTYPE html><title>frame</title>"sv);
     write_file(root, "worker.js"sv, "postMessage(typeof WorkerGlobalScope + \":\" + typeof takeDomicileShellChannel);"sv);
     write_file(root, "popup.html"sv, "<!DOCTYPE html><title>popup</title><script src=\"popup.js\"></script>"sv);
     write_file(root, "popup.js"sv, popup_script);
     write_file(root, "away.html"sv, "<!DOCTYPE html><title>away</title>"sv);
+    write_file(root, "style.css"sv, "body { --own-style: 1; }"sv);
     MUST(Core::Environment::set("LADYBIRD_DOMICILE_ROOT"sv, root, Core::Environment::Overwrite::Yes));
     MUST(Core::Environment::set(WebView::DomicileShellChannel::socket_environment_variable, socket_path(environment), Core::Environment::Overwrite::Yes));
     MUST(Core::Environment::set(WebView::DomicileShellChannel::peer_pid_environment_variable, ByteString::number(peer), Core::Environment::Overwrite::Yes));
@@ -442,8 +445,9 @@ TEST_CASE(a_lines_sent_before_the_engine_connects_wait_for_it)
     outln("PASS: the shell's hello waits for the engine to connect");
 }
 
-// (b) A same-origin frame of the shell and a worker of the shell get no pair, and a line that names the frame's document
-// ends the renderer, as only a renderer that lies sends one.
+// (b) A same-origin frame of the shell gets no pair, and a line that names the frame's document ends the renderer, as only
+// a renderer that lies sends one. The frame is the shell's own srcdoc, the one frame its policy lets in (it fetches
+// nothing); the policy refuses a worker.
 TEST_CASE(b_a_same_origin_frame_and_a_worker_get_no_pair)
 {
     Test::HeadlessTestEnvironment environment { "TestDomicileShellChannel"sv };
@@ -453,12 +457,12 @@ TEST_CASE(b_a_same_origin_frame_and_a_worker_get_no_pair)
     shell->run(R"~~~(
         const frame = document.querySelector('iframe');
         const report = () => { document.title = 'frame: ' + frame.contentWindow.location.href.split('/').pop() + ' ' + typeof frame.contentWindow.takeDomicileShellChannel; };
-        if (frame.contentWindow.location.href.endsWith('frame.html') && frame.contentDocument.readyState === 'complete')
+        if (frame.contentWindow.location.href === 'about:srcdoc' && frame.contentDocument.readyState === 'complete')
             report();
         else
             frame.addEventListener('load', report);
-    )~~~"sv, "frame: frame.html undefined"sv);
-    shell->run("const worker = new Worker('worker.js'); worker.onmessage = (event) => { document.title = 'worker: ' + event.data; }; worker.onerror = () => { document.title = 'worker: error'; };"sv, "worker: function:undefined"sv);
+    )~~~"sv, "frame: about:srcdoc undefined"sv);
+    shell->run("const worker = new Worker('worker.js'); worker.onmessage = (event) => { document.title = 'worker: ' + event.data; }; worker.onerror = () => { document.title = 'worker: error'; };"sv, "worker: error"sv);
 
     Optional<Web::HTML::CrossProcessId> frame_document_id;
     shell->view->traversable().for_each_in_inclusive_subtree([&](WebView::CanonicalNavigable const& navigable) {
@@ -478,7 +482,146 @@ TEST_CASE(b_a_same_origin_frame_and_a_worker_get_no_pair)
     VERIFY(!client.is_open());
     shell->engine->pump();
     VERIFY(!shell->engine->lines().contains_slow("from-frame"sv));
-    outln("PASS: a same-origin frame and a worker get no pair, and a line in the frame's name ends the renderer");
+    outln("PASS: a same-origin frame gets no pair, a worker does not start, and a line in the frame's name ends the renderer");
+}
+
+// A loopback HTTP server that records the request line of each connection it is sent, and answers 200.
+struct LoopbackServer {
+    AK_ALLOC_WITH_KMALLOC;
+
+    RefPtr<Core::TCPServer> server;
+    Vector<NonnullOwnPtr<Core::TCPSocket>> connections;
+    Vector<ByteString> requests;
+    u16 port { 0 };
+
+    static NonnullOwnPtr<LoopbackServer> start()
+    {
+        auto loopback = make<LoopbackServer>();
+        loopback->server = MUST(Core::TCPServer::try_create());
+        MUST(loopback->server->listen({ 127, 0, 0, 1 }, 0, Core::TCPServer::AllowAddressReuse::Yes));
+        loopback->port = loopback->server->local_port().value();
+        loopback->server->on_ready_to_accept = [loopback = loopback.ptr()] {
+            auto connection = MUST(loopback->server->accept());
+            auto* socket = connection.ptr();
+            socket->on_ready_to_read = [loopback, socket] {
+                Array<u8, 4096> buffer;
+                auto read = socket->read_some(buffer);
+                if (read.is_error() || read.value().is_empty())
+                    return;
+                auto request = StringView { read.value() };
+                loopback->requests.append(request.substring_view(0, request.find('\r').value_or(request.length())));
+                (void)socket->write_until_depleted("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"sv.bytes());
+                socket->on_ready_to_read = nullptr;
+            };
+            loopback->connections.append(move(connection));
+        };
+        return loopback;
+    }
+};
+
+// What the shell's document may reach (Libraries/LibFetch/Loader/LocalResources.cpp, the policy it is served with):
+// its own files, and pictures of its own, blob: and data:. Nothing else: no request leaves for the network, not even
+// from an inline style, and no script, worker, frame, object, form or base that is not one of its files takes effect.
+// Each attempt is one a script in the shell could make.
+TEST_CASE(k_the_shells_document_reaches_nothing_but_its_own_files)
+{
+    Test::HeadlessTestEnvironment environment { "TestDomicileShellChannel"sv };
+    Outcomes outcomes;
+    auto shell = load_shell(environment, outcomes);
+    auto loopback = LoopbackServer::start();
+
+    constexpr auto script_template = R"~~~(
+        (async () => {
+            const base = 'http://127.0.0.1:__PORT__';
+            const results = {};
+            const settle = (promise) => Promise.race([promise, new Promise(resolve => setTimeout(() => resolve('timeout'), 1500))]);
+            const attempt = async (name, run) => { try { results[name] = await settle(run()); } catch (error) { results[name] = 'threw ' + error.name; } };
+            const element = (tag, attributes, wait) => new Promise(resolve => {
+                const made = document.createElement(tag);
+                for (const [key, value] of Object.entries(attributes))
+                    made.setAttribute(key, value);
+                made.onload = () => resolve('loaded');
+                made.onerror = () => resolve('error');
+                document.body.append(made);
+                if (!wait)
+                    resolve('added');
+            });
+            await attempt('fetch', async () => 'status ' + (await fetch(base + '/fetch')).status);
+            await attempt('xhr', () => new Promise(resolve => { const request = new XMLHttpRequest(); request.onload = () => resolve('loaded'); request.onerror = () => resolve('error'); request.open('GET', base + '/xhr'); request.send(); }));
+            await attempt('eventsource', () => new Promise(resolve => { const source = new EventSource(base + '/eventsource'); source.onopen = () => resolve('open'); source.onerror = () => { source.close(); resolve('error'); }; }));
+            await attempt('websocket', () => new Promise(resolve => { const socket = new WebSocket(base.replace('http', 'ws') + '/websocket'); socket.onopen = () => resolve('open'); socket.onerror = () => resolve('error'); }));
+            await attempt('beacon', async () => navigator.sendBeacon(base + '/beacon', 'x') ? 'queued' : 'refused');
+            await attempt('image', () => new Promise(resolve => { const image = new Image(); image.onload = () => resolve('loaded'); image.onerror = () => resolve('error'); image.src = base + '/image'; }));
+            await attempt('script', () => element('script', { src: base + '/script' }, true));
+            await attempt('stylesheet', () => element('link', { rel: 'stylesheet', href: base + '/stylesheet' }, true));
+            await attempt('font', async () => { await new FontFace('x', 'url(' + base + '/font)').load(); return 'loaded'; });
+            await attempt('frame', () => element('iframe', { src: base + '/frame' }, true));
+            await attempt('object', () => element('object', { data: base + '/object' }, true));
+            await attempt('media', () => new Promise(resolve => { const audio = new Audio(); audio.oncanplay = () => resolve('loaded'); audio.onerror = () => resolve('error'); audio.src = base + '/media'; audio.load(); }));
+            await attempt('worker', () => new Promise(resolve => { const worker = new Worker('worker.js'); worker.onmessage = () => resolve('ran'); worker.onerror = () => resolve('error'); }));
+            window.inlineRan = false;
+            const inline = document.createElement('script');
+            inline.textContent = 'window.inlineRan = true;';
+            document.body.append(inline);
+            results.inline = window.inlineRan ? 'ran' : 'refused';
+            try { results.eval = eval('"ran"'); } catch (error) { results.eval = 'threw ' + error.name; }
+            try { results.function = new Function('return "ran"')(); } catch (error) { results.function = 'threw ' + error.name; }
+            const style = document.createElement('style');
+            style.textContent = 'body { --inline-style: 1; background-image: url(' + base + '/css-image); font-family: x-loaded; } @font-face { font-family: x-loaded; src: url(' + base + '/css-font); }';
+            document.head.append(style);
+            results.inlineStyle = getComputedStyle(document.body).getPropertyValue('--inline-style').trim() === '1' ? 'applied' : 'refused';
+            await document.fonts.ready;
+            await new Promise(resolve => requestAnimationFrame(() => setTimeout(resolve, 200)));
+            const baseElement = document.createElement('base');
+            baseElement.href = base + '/base/';
+            document.head.append(baseElement);
+            results.base = document.baseURI.startsWith(base) ? 'applied' : 'refused';
+            baseElement.remove();
+            // What the shells need.
+            results.ownStyle = await element('link', { rel: 'stylesheet', href: 'style.css' }, true);
+            results.ownStyleApplied = getComputedStyle(document.body).getPropertyValue('--own-style').trim() === '1' ? 'applied' : 'refused';
+            const pixel = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==';
+            results.dataImage = await settle(new Promise(resolve => { const image = new Image(); image.onload = () => resolve('loaded'); image.onerror = () => resolve('error'); image.src = 'data:image/png;base64,' + pixel; }));
+            const bytes = Uint8Array.from(atob(pixel), (character) => character.charCodeAt(0));
+            const blobUrl = URL.createObjectURL(new Blob([bytes], { type: 'image/png' }));
+            results.blobImage = await settle(new Promise(resolve => { const image = new Image(); image.onload = () => resolve('loaded'); image.onerror = () => resolve('error'); image.src = blobUrl; }));
+            document.title = 'results ' + JSON.stringify(results);
+        })();
+    )~~~"sv;
+    auto script = MUST(MUST(String::from_utf8(script_template)).replace("__PORT__"sv, String::number(loopback->port), ReplaceMode::All));
+    shell->view->run_javascript(script);
+    wait_until([&] { return shell->title.starts_with("results "sv); });
+    auto title = shell->title.to_utf8();
+    auto results = MUST(JsonValue::from_string(title.bytes_as_string_view().substring_view(8)));
+    outln("Attempts from the shell's document: {}", title);
+    outln("Requests that reached the loopback server: {}", loopback->requests);
+
+    auto const& attempts = results.as_object();
+    auto result = [&](StringView name) { return attempts.get_string(name).value_or({}); };
+    for (auto name : { "inline"sv, "base"sv })
+        EXPECT_EQ(result(name), "refused"sv);
+    // Shells make <style> elements, so a style may be inline; what it loads is held to the policy all the same.
+    EXPECT_EQ(result("inlineStyle"sv), "applied"sv);
+    for (auto name : { "eval"sv, "function"sv })
+        EXPECT(result(name).starts_with_bytes("threw"sv));
+    EXPECT_NE(result("worker"sv), "ran"sv);
+    EXPECT(loopback->requests.is_empty());
+    EXPECT_EQ(result("ownStyle"sv), "loaded"sv);
+    EXPECT_EQ(result("ownStyleApplied"sv), "applied"sv);
+    EXPECT_EQ(result("dataImage"sv), "loaded"sv);
+    EXPECT_EQ(result("blobImage"sv), "loaded"sv);
+
+    // A form's submission would navigate the shell away; the policy refuses it, and the page hears why.
+    auto form = MUST(MUST(String::from_utf8(R"~~~(
+        document.addEventListener('securitypolicyviolation', (event) => { document.title = 'violation ' + event.effectiveDirective; });
+        const form = document.createElement('form');
+        form.action = 'http://127.0.0.1:__PORT__/form';
+        document.body.append(form);
+        form.submit();
+    )~~~"sv)).replace("__PORT__"sv, String::number(loopback->port), ReplaceMode::All));
+    shell->run(form.bytes_as_string_view(), "violation form-action"sv);
+    EXPECT(loopback->requests.is_empty());
+    outln("PASS: the shell's document reaches its own files, its blob: and data: pictures, its inline styles, and nothing else");
 }
 
 // (c) A popup that the shell opens is a top-level document of the shell's origin, in a traversable that a page opened.

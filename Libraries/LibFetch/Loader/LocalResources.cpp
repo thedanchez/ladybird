@@ -118,6 +118,12 @@ static StringView domicile_content_type(StringView file_name)
     return "application/octet-stream"sv;
 }
 
+static constexpr auto domicile_shell_content_security_policy = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; "
+                                                               "style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; font-src 'self'; "
+                                                               "connect-src 'none'; frame-src 'none'; object-src 'none'; "
+                                                               "worker-src 'none'; form-action 'none'; base-uri 'none'; "
+                                                               "frame-ancestors 'none'"sv;
+
 ErrorOr<LocalResource, ByteString> load_domicile_resource(URL::URL const& url)
 {
     auto root = Core::Environment::get("LADYBIRD_DOMICILE_ROOT"sv);
@@ -161,8 +167,13 @@ ErrorOr<LocalResource, ByteString> load_domicile_resource(URL::URL const& url)
         { "Content-Length"sv, ByteString::number(data.value().size()) },
         { "Cache-Control"sv, "no-store"sv },
     });
+    // Spike (Domicile): The shell's document holds the shell's channel, so it reaches its own files and nothing else: no
+    // request leaves for the network, and no frame, object, worker, form target or base is taken. Pictures may also be
+    // the page's own blob: and data: URLs. Styles may be inline, as shells make <style> elements (ours, for its fonts and
+    // its UI kit); what a style loads is still held to img-src and font-src. A header, which nothing in the page can
+    // take away.
     if (file_name.ends_with(".html"sv, CaseSensitivity::CaseInsensitive))
-        response_headers->append({ "Content-Security-Policy"sv, "script-src 'self' 'wasm-unsafe-eval'"sv });
+        response_headers->append({ "Content-Security-Policy"sv, domicile_shell_content_security_policy });
 
     return LocalResource {
         .data = data.release_value(),
