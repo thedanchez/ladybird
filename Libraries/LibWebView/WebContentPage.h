@@ -100,6 +100,21 @@ public:
     String dump_process_tree() const;
     Optional<CanonicalNavigable&> hosted_navigable(Web::HTML::CrossProcessId) const;
     bool hosts_active_document_of(CanonicalNavigable const&) const;
+
+    // Spike (Domicile): what the Hub did with a line of the shell's channel, see did_send_shell_channel_line().
+    enum class ShellChannelOutcome : u8 {
+        Relayed,
+        // From a document that the shell's top-level traversable no longer has.
+        DroppedRetired,
+        // From a top-level traversable that a page opened, such as a popup of the shell.
+        DroppedNotOpenedByBrowser,
+        // From no document of the page, from a frame or another origin, or too long: the renderer was ended.
+        RendererEnded,
+    };
+    static Function<void(Web::HTML::CrossProcessId document_id, ShellChannelOutcome)>& shell_channel_observer_for_testing();
+    // The top-level traversable's active document was displaced, so its late lines are dropped rather than taken for
+    // misbehaving.
+    static void shell_channel_document_did_go_away(CanonicalDocument const&);
     // The navigable, if the page hosts it or populates a document for it to host.
     Optional<CanonicalNavigable&> hosted_or_populating_navigable(Web::HTML::CrossProcessId) const;
 
@@ -382,6 +397,9 @@ private:
     virtual void did_request_extension_resource(URL::URL url, ByteString method, Optional<Web::HTML::CrossProcessId> client_document_id, bool has_origin_of_url_unlike_client, Optional<URL::URL> document_url, Optional<URL::URL> url_that_redirected, ByteString web_request_type, i32 request_id) override;
     virtual void did_send_extension_api_request(Web::HTML::CrossProcessId document_id, Optional<String> content_script_extension_uuid, u64 request_id, String namespace_name, String function_name, String arguments_json) override;
     void did_send_content_script_api_request(Web::HTML::CrossProcessId document_id, String const& extension_uuid, u64 request_id, String const& namespace_name, String const& function_name, String const& arguments_json);
+    // Spike (Domicile): a line of the Domicile shell's document. The Hub relays it only from the shell's own document,
+    // and for now echoes it back.
+    virtual void did_send_shell_channel_line(Web::HTML::CrossProcessId document_id, String line) override;
     virtual void did_check_responsiveness(u64 token) override;
     virtual void did_control_extension_response_filter(Web::HTML::CrossProcessId document_id, u64 filter_id, u8 command, u64 argument, ByteBuffer data) override;
     virtual void did_reply_to_extension_event(Web::HTML::CrossProcessId document_id, Optional<String> content_script_extension_uuid, u64 token, bool has_listeners, bool has_response, Optional<String> response_json, Optional<String> error) override;

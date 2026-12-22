@@ -2354,6 +2354,11 @@ void PageClient::page_did_send_extension_api_request(Web::HTML::CrossProcessId d
     client().async_did_send_extension_api_request(m_id, document_id, move(content_script_extension_uuid), request_id, move(namespace_name), move(function_name), move(arguments_json));
 }
 
+void PageClient::page_did_send_domicile_shell_channel_line(Web::HTML::CrossProcessId document_id, String line)
+{
+    client().async_did_send_shell_channel_line(m_id, document_id, move(line));
+}
+
 void PageClient::page_did_control_extension_response_filter(Web::HTML::CrossProcessId document_id, u64 filter_id, u8 command, u64 argument, ReadonlyBytes data)
 {
     client().async_did_control_extension_response_filter(m_id, document_id, filter_id, command, argument, data);

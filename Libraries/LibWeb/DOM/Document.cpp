@@ -116,6 +116,7 @@
 #include <LibWeb/HTML/DOMStringList.h>
 #include <LibWeb/HTML/DecodedImageData.h>
 #include <LibWeb/HTML/DocumentState.h>
+#include <LibWeb/HTML/DomicileShellChannel.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/EventNames.h>
 #include <LibWeb/HTML/HTMLAnchorElement.h>
@@ -655,6 +656,9 @@ WebIDL::ExceptionOr<GC::Ref<Document>> Document::create_and_initialize(Type type
 
     // AD-HOC: A document of a WebExtension's origin gets the extension's API before any script of it runs.
     WebExtensions::document_was_created(*document);
+
+    // Spike (Domicile): the shell's own document gets its channel to the Hub before any script of it runs.
+    HTML::domicile_shell_document_was_created(*document, navigation_params.navigable->is_top_level_traversable());
 
     // AD-HOC: The document gets the content scripts of extensions that the Hub chose for it, which run once it is active.
     WebExtensions::document_has_content_scripts(*document, navigation_params.initialization.content_scripts);
@@ -5706,6 +5710,7 @@ void Document::destroy()
     // AD-HOC: The WebExtension API of the document stops working when it goes away.
     WebExtensions::document_is_going_away(*this);
     WebExtensions::document_stopped_being_active(*this);
+    HTML::domicile_shell_document_is_going_away(*this);
 
     page().active_media_session_tracker().document_became_inactive(*this);
     page().cancel_web_authentication_requests_of_document(id());

@@ -1987,8 +1987,12 @@ void CanonicalNavigable::activate_history_entry(CanonicalSessionHistoryEntry& en
 
     // 5. Make active newDocument.
     if (activates_another_document) {
-        if (displaced_document)
+        if (displaced_document) {
             ExtensionContentScripts::document_did_go_away(displaced_document->id());
+            // Spike (Domicile): a late line of the shell's displaced document is dropped, see WebContentPage.cpp.
+            if (is_top_level_traversable())
+                WebContentPage::shell_channel_document_did_go_away(*displaced_document);
+        }
         new_document->make_active();
     }
 }

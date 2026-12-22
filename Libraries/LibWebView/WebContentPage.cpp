@@ -1923,6 +1923,86 @@ static Optional<ExtensionRequestSender> extension_request_sender(WebContentPage 
     return sender;
 }
 
+// Spike (Domicile): the longest line of the shell's channel, in UTF-8 bytes, as LibWeb/HTML/DomicileShellChannel.h
+// has it. The binding sends no longer one.
+static constexpr size_t max_shell_channel_line_size = 16 * MiB;
+static constexpr StringView shell_origin = "domicile://shell"sv;
+
+// A shell document that a top-level traversable displaced, with the process that hosted it.
+struct RetiredShellDocument {
+    Web::HTML::CrossProcessId id;
+    WebContentClient const* host;
+
+    bool operator==(RetiredShellDocument const&) const = default;
+};
+
+// The shell documents that went away, newest last.
+static Vector<RetiredShellDocument>& retired_shell_documents()
+{
+    static NeverDestroyed<Vector<RetiredShellDocument>> documents;
+    return *documents;
+}
+
+Function<void(Web::HTML::CrossProcessId, WebContentPage::ShellChannelOutcome)>& WebContentPage::shell_channel_observer_for_testing()
+{
+    static NeverDestroyed<Function<void(Web::HTML::CrossProcessId, ShellChannelOutcome)>> observer;
+    return *observer;
+}
+
+void WebContentPage::shell_channel_document_did_go_away(CanonicalDocument const& document)
+{
+    if (!document.host() || document.origin().serialize() != shell_origin)
+        return;
+    auto& documents = retired_shell_documents();
+    // NB: A late line can only come from a document that went away a moment ago.
+    if (documents.size() == 64)
+        documents.remove(0);
+    documents.append({ document.id(), &document.host()->client() });
+}
+
+// The Hub's check of a line of the shell's channel, from its own record of the page's documents:
+// 1. the page hosts the document, as its active document or the one it populates;
+// 2. the document is that of a top-level traversable;
+// 3. its origin is domicile://shell;
+// 4. the traversable is one the browser opened, not one a page opened, such as a popup of the shell.
+// An honest renderer sends a line only from a document that passes 1 to 3 (DomicileShellChannel.cpp), or that the page
+// hosted a moment ago, so any other line ends the renderer. A popup on domicile://shell/ has the channel, as the
+// renderer cannot tell it from the shell, so its lines are only dropped.
+void WebContentPage::did_send_shell_channel_line(Web::HTML::CrossProcessId document_id, String line)
+{
+    auto observe = [&](ShellChannelOutcome outcome) {
+        if (auto& observer = shell_channel_observer_for_testing())
+            observer(document_id, outcome);
+    };
+    auto end_renderer = [&](StringView reason) {
+        observe(ShellChannelOutcome::RendererEnded);
+        client().did_misbehave("did_send_shell_channel_line"sv, reason);
+    };
+
+    if (line.bytes().size() > max_shell_channel_line_size)
+        return end_renderer("line is longer than the channel takes"sv);
+
+    auto sender = extension_request_sender(*this, document_id, [](CanonicalNavigable const&, CanonicalDocument const&) { return true; });
+    if (!sender.has_value()) {
+        if (retired_shell_documents().contains_slow(RetiredShellDocument { document_id, &client() })) {
+            dbgln("Spike: Dropped a late line of a shell document that went away");
+            return observe(ShellChannelOutcome::DroppedRetired);
+        }
+        return end_renderer("document is not one the page hosts"sv);
+    }
+    if (!sender->navigable.is_top_level_traversable())
+        return end_renderer("document is not a top-level one"sv);
+    if (sender->document.origin().serialize() != shell_origin)
+        return end_renderer("document is not of the shell's origin"sv);
+    if (sender->navigable.top_level_traversable().is_created_by_web_content()) {
+        dbgln("Spike: Dropped a line of a shell document in a traversable that a page opened");
+        return observe(ShellChannelOutcome::DroppedNotOpenedByBrowser);
+    }
+
+    observe(ShellChannelOutcome::Relayed);
+    async_deliver_shell_channel_line(document_id, line);
+}
+
 // A process that hosts an extension's pages may load each of its files, and any other only the web-accessible files of
 // extensions. The response does not tell a file the process may not load from one that does not exist.
 void WebContentPage::did_request_extension_resource(URL::URL url, ByteString method, Optional<Web::HTML::CrossProcessId> client_document_id, bool has_origin_of_url_unlike_client, Optional<URL::URL> document_url, Optional<URL::URL> url_that_redirected, ByteString web_request_type, i32 request_id)
