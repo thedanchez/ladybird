@@ -189,18 +189,50 @@ struct RecentFonts {
     size_t next_index { 0 };
 };
 
+RecentFonts& recent_fonts()
+{
+    static NeverDestroyed<RecentFonts> s_recent_fonts;
+    return *s_recent_fonts;
+}
+
 void keep_recent_font(NonnullRefPtr<Font const> font)
 {
-    static NeverDestroyed<RecentFonts> recent_fonts;
+    auto& recent = recent_fonts();
     RefPtr<Font const> oldest_font;
     {
-        MutexLocker locker { recent_fonts->mutex };
-        oldest_font = exchange(recent_fonts->fonts[recent_fonts->next_index], move(font));
-        recent_fonts->next_index = (recent_fonts->next_index + 1) % RecentFonts::capacity;
+        MutexLocker locker { recent.mutex };
+        oldest_font = exchange(recent.fonts[recent.next_index], move(font));
+        recent.next_index = (recent.next_index + 1) % RecentFonts::capacity;
     }
     // NB: The oldest font is released after the lock, because releasing it can destroy the font and its typeface.
 }
 
+void forget_recent_fonts_of(Typeface const& typeface)
+{
+    auto& recent = recent_fonts();
+    Vector<NonnullRefPtr<Font const>> forgotten_fonts;
+    {
+        MutexLocker locker { recent.mutex };
+        for (auto& font : recent.fonts) {
+            if (font && &font->typeface() == &typeface)
+                forgotten_fonts.append(font.release_nonnull());
+        }
+    }
+    // NB: The fonts are released after the lock, as in keep_recent_font().
+}
+
+}
+
+bool Typeface::unref() const
+{
+    // The fonts of a typeface hold it, and the recent fonts hold fonts. Once nothing else holds the typeface, the
+    // recent fonts let go of its fonts, so that it goes with the last of them that is still used.
+    // NB: The check is not exact. Where the last two other holders let go at once on two threads, or a font of the
+    //     typeface is made on another thread meanwhile, each can count a reference that is going away, and none of them
+    //     clears the recent fonts. The typeface's fonts then stay until newer fonts push them out of the recent fonts.
+    if (ref_count() == m_font_count.load(AK::MemoryOrder::memory_order_relaxed) + 1)
+        forget_recent_fonts_of(*this);
+    return AtomicRefCounted::unref();
 }
 
 NonnullRefPtr<Font> Typeface::font(float point_size, FontVariationSettings const& variations, Gfx::ShapeFeatures const& shape_features, FontSynthesis synthesis, FontMetricsOverrides const& metrics_overrides, FontPalette palette) const

@@ -52,6 +52,7 @@ Font::Font(NonnullRefPtr<Typeface const> typeface, float point_width, float poin
     , m_metrics_overrides(metrics_overrides)
     , m_palette(move(palette))
 {
+    m_typeface->m_font_count.fetch_add(1, AK::MemoryOrder::memory_order_relaxed);
     m_pixel_size = m_point_height * (DEFAULT_DPI / POINTS_PER_INCH);
     m_style = m_typeface->style_for_variations(m_font_variation_settings.to_sorted_list());
     m_harfbuzz_font = create_harfbuzz_font();
@@ -386,6 +387,7 @@ void Font::will_be_destroyed() const
 
 Font::~Font()
 {
+    m_typeface->m_font_count.fetch_sub(1, AK::MemoryOrder::memory_order_relaxed);
     if (m_harfbuzz_font)
         hb_font_destroy(m_harfbuzz_font);
 }

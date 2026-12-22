@@ -180,6 +180,10 @@ public:
 
     u64 id() const { return m_id; }
 
+    // NB: This hides AtomicRefCounted::unref(), so that a typeface that only its fonts hold is not kept alive by the
+    //     fonts that were made last.
+    bool unref() const;
+
     using DestructionObserver = void (*)(u64 typeface_id);
     static void set_destruction_observer(DestructionObserver);
 
@@ -291,6 +295,8 @@ private:
     mutable Mutex m_fonts_mutex;
     // The fonts that are alive. A font does not keep itself here, so it holds its typeface without a reference cycle.
     mutable HashMap<FontCacheKey, Font*> m_fonts;
+    // How many fonts hold this typeface, including those that are not in m_fonts.
+    mutable Atomic<u32> m_font_count { 0 };
     mutable OnceFlag m_harfbuzz_face_once;
     mutable hb_blob_t* m_harfbuzz_blob { nullptr };
     mutable hb_face_t* m_harfbuzz_face { nullptr };
