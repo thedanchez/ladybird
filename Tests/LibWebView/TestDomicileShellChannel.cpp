@@ -580,6 +580,8 @@ TEST_CASE(e_after_a_reload_the_new_document_passes_and_the_old_one_is_dropped)
     shell->run("shellChannel.send('after');"sv, "heard:after"sv);
     VERIFY(outcomes.count(new_document_id, Outcome::Relayed) == 2);
     VERIFY(shell->engine->count(FrameKind::Attached) == 2);
+    // A reload is no crash: the engine ends on Crashed.
+    VERIFY(shell->engine->count(FrameKind::Crashed) == 0);
 
     shell->stub().did_send_shell_channel_line(page_id, old_document_id, "late"_string);
     VERIFY(outcomes.count(old_document_id, Outcome::DroppedRetired) == 1);
@@ -643,8 +645,8 @@ TEST_CASE(f_a_line_from_a_document_of_another_origin_ends_the_renderer)
     outln("PASS: a line naming a top-level document of another origin ends the renderer");
 }
 
-// 2(e) After the shell's renderer crashes, the engine hears that its page is gone, and its navigate loads the shell
-// again, whose new document says hello.
+// 2(e) After the shell's renderer crashes, the engine hears Crashed, and no PageGone for the same document before or
+// after it, so that it cannot take the crash for a reload. Its navigate, if it went on, would load the shell again.
 TEST_CASE(g_navigate_loads_the_shell_again_after_its_renderer_crashed)
 {
     Test::HeadlessTestEnvironment environment { "TestDomicileShellChannel"sv };
@@ -652,8 +654,14 @@ TEST_CASE(g_navigate_loads_the_shell_again_after_its_renderer_crashed)
     auto shell = load_shell(environment, outcomes);
     auto document_before = shell->document_id();
 
+    size_t crashes = 0;
+    shell->view->on_web_content_crashed = [&](auto) { ++crashes; };
     shell->view->debug_request("crash-current-page"sv);
-    shell->engine->wait_for(FrameKind::PageGone, 1);
+    shell->engine->wait_for(FrameKind::Crashed, 1);
+    wait_until([&] { return crashes >= 1; });
+    shell->engine->pump();
+    VERIFY(shell->engine->count(FrameKind::PageGone) == 0);
+    VERIFY(shell->engine->frames.last().kind == FrameKind::Crashed);
 
     shell->title = {};
     shell->engine->send(FrameKind::Navigate);
@@ -666,7 +674,53 @@ TEST_CASE(g_navigate_loads_the_shell_again_after_its_renderer_crashed)
     VERIFY(shell->engine->lines()[1] == hello_line);
     VERIFY(shell->document_id() != document_before);
     shell->run("shellChannel.send('alive');"sv, "heard:alive"sv);
-    outln("PASS: after the shell's renderer crashed, the engine's navigate loads the shell again");
+    VERIFY(shell->engine->count(FrameKind::PageGone) == 0);
+    VERIFY(shell->engine->count(FrameKind::Crashed) == 1);
+    outln("PASS: the shell's crash is Crashed, with no PageGone before or after it, and navigate loads the shell again");
+}
+
+// A crash of another tab, or of the traversable of a popup the shell opened, sends the engine nothing: only the shell's
+// own traversable has the channel.
+TEST_CASE(g_a_crash_of_another_tab_or_a_popup_sends_no_crashed)
+{
+    Test::HeadlessTestEnvironment environment { "TestDomicileShellChannel"sv };
+    Outcomes outcomes;
+    auto shell = load_shell(environment, outcomes);
+    auto& shell_client = shell->view->page().client();
+    auto theme_path = LexicalPath::join(WebView::s_ladybird_resource_root, "themes"sv, "Default.ini"sv);
+
+    // Another tab, of another origin.
+    auto tab = WebView::HeadlessWebView::create(MUST(Gfx::load_system_theme(theme_path.string())), { 800, 600 });
+    size_t tab_loads = 0;
+    tab->on_load_finish = [&](auto const&) { ++tab_loads; };
+    wait_until([&] { return tab_loads >= 1; });
+    tab->load_from_browser_ui(URL::Parser::basic_parse("data:text/html,<title>other</title>"sv).release_value());
+    wait_until([&] { return tab_loads >= 2; });
+    VERIFY(&tab->page().client() != &shell_client);
+    size_t tab_crashes = 0;
+    tab->on_web_content_crashed = [&](auto) { ++tab_crashes; };
+    tab->debug_request("crash-current-page"sv);
+    wait_until([&] { return tab_crashes >= 1; });
+
+    // A popup of the shell. Ladybird hosts it in the shell's own process, even on another origin, so a real crash of
+    // the popup is the shell's crash too, for which Crashed is right; the Hub hears of a crash per traversable, and the
+    // popup's must not count as the shell's.
+    OwnPtr<WebView::HeadlessWebView> popup;
+    shell->view->on_new_web_view = [&](auto, auto, WebView::CanonicalTraversable& traversable) {
+        popup = WebView::HeadlessWebView::create_child(*shell->view, traversable);
+        return popup->handle();
+    };
+    shell->view->run_javascript("window.open('about:blank', '_blank', 'noopener');"_string);
+    wait_until([&] { return popup && popup->traversable().active_document().host(); });
+    VERIFY(&popup->page().client() == &shell_client);
+    WebView::DomicileShellChannel::the()->traversable_did_crash(popup->traversable());
+
+    // The shell's channel goes on, and the engine heard of neither.
+    shell->run("shellChannel.send('alive');"sv, "heard:alive"sv);
+    VERIFY(shell_client.is_open());
+    VERIFY(shell->engine->count(FrameKind::Crashed) == 0);
+    VERIFY(shell->engine->count(FrameKind::PageGone) == 0);
+    outln("PASS: a crash of another tab or of a popup's traversable sends the engine nothing");
 }
 
 // The engine's navigate loads a live shell again too, as load_shell does.
@@ -683,6 +737,7 @@ TEST_CASE(g_navigate_loads_a_live_shell_again)
     shell->engine->wait_for(FrameKind::Attached, 2);
     VERIFY(shell->document_id() != document_before);
     VERIFY(shell->view->page().client().is_open());
+    VERIFY(shell->engine->count(FrameKind::Crashed) == 0);
     outln("PASS: the engine's navigate loads a live shell again");
 }
 

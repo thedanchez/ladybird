@@ -30,7 +30,9 @@
 // the rest of it: the UTF-8 of a line, or nothing.
 // - Line: a line of the shell's document, to the engine, or a line from the engine, to the document.
 // - Attached: to the engine, before the first line of a document that the lines are of from now on.
-// - PageGone: to the engine, once the document that the lines were of went away or its renderer crashed.
+// - PageGone: to the engine, once the document that the lines were of went away, as on every reload.
+// - Crashed: to the engine, instead of PageGone, once the renderer of the document that the lines were of crashed. As
+//   Chromium's engine with Domicile does then, the engine ends, so that Domicile's supervisor starts it again.
 // - Navigate: from the engine, to load the shell's traversable again, as after load_shell, whether or not its page lives.
 // A frame that is too long, of another kind, or not UTF-8 ends the connection, as does a queue that is too long: the
 // engine then knows the Hub is gone, and the Hub sends the shell nothing more.
@@ -55,6 +57,7 @@ public:
         Attached = 1,
         PageGone = 2,
         Navigate = 3,
+        Crashed = 4,
     };
 
     // Listens if the environment names a socket. Replaces the channel of an earlier application in this process.
@@ -91,7 +94,8 @@ private:
     void end_connection(StringView reason);
 
     void retire(Web::HTML::CrossProcessId document_id, WebContentClient const* host);
-    void detach(bool tell_engine);
+    // Retires the attached document, and tells the engine with the frame, if any.
+    void detach(Optional<FrameKind> frame_for_engine);
 
     struct RetiredDocument {
         Web::HTML::CrossProcessId id;

@@ -373,14 +373,14 @@ void DomicileShellChannel::retire(Web::HTML::CrossProcessId document_id, WebCont
     m_retired.append({ document_id, host });
 }
 
-void DomicileShellChannel::detach(bool tell_engine)
+void DomicileShellChannel::detach(Optional<FrameKind> frame_for_engine)
 {
     if (!m_attachment.has_value())
         return;
     retire(m_attachment->document_id, m_attachment->host);
     m_attachment.clear();
-    if (tell_engine)
-        send(FrameKind::PageGone);
+    if (frame_for_engine.has_value())
+        send(*frame_for_engine);
 }
 
 void DomicileShellChannel::document_did_go_away(CanonicalDocument const& document)
@@ -388,17 +388,19 @@ void DomicileShellChannel::document_did_go_away(CanonicalDocument const& documen
     if (!document.host())
         return;
     if (m_attachment.has_value() && m_attachment->document_id == document.id()) {
-        detach(true);
+        detach(FrameKind::PageGone);
         return;
     }
     if (document.origin().serialize() == "domicile://shell"sv)
         retire(document.id(), &document.host()->client());
 }
 
+// NB: Only the shell's traversable: a popup of the shell or another tab is never attached. The document is retired
+//     here, so the stand-in that takes its place later sends no PageGone after the Crashed.
 void DomicileShellChannel::traversable_did_crash(CanonicalNavigable const& traversable)
 {
     if (m_attachment.has_value() && m_attachment->traversable.ptr() == &traversable)
-        detach(true);
+        detach(FrameKind::Crashed);
 }
 
 }
