@@ -155,6 +155,21 @@ Application* Application::s_the = nullptr;
 static constexpr double default_display_refresh_rate = 60.0;
 static constexpr i32 browsing_database_busy_timeout_ms = 250;
 
+// Spike (Domicile): Whether the browsing database in `directory` can be opened and read, which the checks below only
+// do. A file that is not a database, or whose schema cannot be read, would otherwise keep the browser from starting.
+static ErrorOr<void> browsing_database_is_readable(ByteString const& directory)
+{
+    auto database = TRY(Database::Database::create(directory, "Ladybird"sv));
+    TRY(database->set_busy_timeout(browsing_database_busy_timeout_ms));
+    TRY(CookieJar::migrate_schema(database, Database::MigrationMode::CheckOnly));
+    TRY(HSTSStore::migrate_schema(database, Database::MigrationMode::CheckOnly));
+    TRY(StorageJar::migrate_schema(database, Database::MigrationMode::CheckOnly));
+    TRY(DownloadStore::migrate_schema(database, Database::MigrationMode::CheckOnly));
+    TRY(IndexedDBStore::migrate_schema(database, Database::MigrationMode::CheckOnly));
+    TRY(ServiceWorkerStore::migrate_schema(database, Database::MigrationMode::CheckOnly));
+    return {};
+}
+
 #if defined(AK_OS_WINDOWS)
 // Windows raises these for Ctrl+C and Ctrl+Break in the console of the process.
 static constexpr Array signals_that_stop_a_run { SIGINT, SIGBREAK };
@@ -782,7 +797,9 @@ ErrorOr<void> Application::initialize(Main::Arguments const& arguments)
 
     // Browsers launched by WebDriver are driven directly and must never join an existing browser process. A browser
     // that logs process statistics must not join one either, since that browser would not sample them.
-    bool coordinate_browser_process = !parsed_arguments.headless_mode.has_value() && !parsed_arguments.webdriver_browser_endpoint.has_value() && !m_stats_log && should_coordinate_browser_process();
+    // Spike (Domicile): Nor does a kiosk browser, which shows the one page that its launcher gave it on a profile of its
+    // launcher's, and takes no one else's launches.
+    bool coordinate_browser_process = !parsed_arguments.headless_mode.has_value() && !parsed_arguments.webdriver_browser_endpoint.has_value() && !m_stats_log && !parsed_arguments.kiosk && should_coordinate_browser_process();
 
     // Synchronous IPC used to forward URLs to an existing browser process requires an event loop.
     if (coordinate_browser_process)
@@ -2878,6 +2895,14 @@ ErrorOr<void> Application::launch_services()
     if (!m_browser_options.headless_mode.has_value() && !m_browser_options.webdriver_browser_endpoint.has_value())
         m_tab_discarder = make<TabDiscarder>();
 
+    // Spike (Domicile): A browsing database that cannot be read is left as it is, and this run keeps nothing.
+    if (m_browser_options.disable_sql_database == DisableSQLDatabase::No) {
+        if (auto readable = browsing_database_is_readable(profile().paths().data); readable.is_error()) {
+            warnln("The browsing database in {} cannot be read ({}); it is left as it is, and nothing of this run is kept", profile().paths().data, readable.error());
+            m_browser_options.disable_sql_database = DisableSQLDatabase::Yes;
+        }
+    }
+
     if (m_browser_options.disable_sql_database == DisableSQLDatabase::No) {
         auto database_path = profile().paths().data;
         auto database = TRY(Database::Database::create(database_path, "Ladybird"sv));
@@ -2973,7 +2998,8 @@ ErrorOr<void> Application::launch_services()
             m_download_store = DownloadStore::create_disabled();
 
         // Recovery rewrites session state, so it must not run on a profile another browser may be using.
-        m_persists_sessions = !might_share_profile;
+        // Spike (Domicile): A kiosk browser has no tabs to restore, and no card offering them may cover its page.
+        m_persists_sessions = !might_share_profile && !m_browser_options.kiosk;
     } else {
         m_default_session->cookie_jar = CookieJar::create();
         m_default_session->hsts_store = HSTSStore::create();

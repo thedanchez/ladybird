@@ -785,7 +785,8 @@ ErrorOr<void> Application::connect_to_hub(Main::Arguments const& arguments)
 
     m_settings = make<WebView::Settings>(WebView::Settings::create_from_json(TRY(JsonValue::from_string(state.settings_json))));
     create_session_store(state.data_directory, state.persists_sessions);
-    create_history_store(state.data_directory, state.uses_sql_database);
+    // Spike (Domicile): A kiosk browser shows the one page its launcher gave it, and keeps no history or favicons of it.
+    create_history_store(state.data_directory, state.uses_sql_database && !state.kiosk);
     m_bookmark_store = make<BookmarkStore>(BookmarkStore::create(LexicalPath::join(state.config_directory, "Bookmarks.json"sv).string(), *m_favicon_store));
 
     m_browser_options.disable_sandbox = state.sandbox_is_disabled ? WebView::DisableSandbox::Yes : WebView::DisableSandbox::No;
