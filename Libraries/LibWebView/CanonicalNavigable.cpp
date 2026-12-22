@@ -29,6 +29,7 @@
 #include <LibWebView/CanonicalTraversable.h>
 #include <LibWebView/CanonicalWindow.h>
 #include <LibWebView/DisplayCaptureManager.h>
+#include <LibWebView/DomicileShellChannel.h>
 #include <LibWebView/ExtensionActions.h>
 #include <LibWebView/ExtensionBackgroundPage.h>
 #include <LibWebView/ExtensionContentScripts.h>
@@ -2000,9 +2001,9 @@ void CanonicalNavigable::activate_history_entry(CanonicalSessionHistoryEntry& en
     if (activates_another_document) {
         if (displaced_document) {
             ExtensionContentScripts::document_did_go_away(displaced_document->id());
-            // Spike (Domicile): a late line of the shell's displaced document is dropped, see WebContentPage.cpp.
-            if (is_top_level_traversable())
-                WebContentPage::shell_channel_document_did_go_away(*displaced_document);
+            // Spike (Domicile): the shell's engine hears that its document went away, and its late lines are dropped.
+            if (auto* channel = DomicileShellChannel::the(); channel && is_top_level_traversable())
+                channel->document_did_go_away(*displaced_document);
         }
         new_document->make_active();
     }

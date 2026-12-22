@@ -36,6 +36,7 @@
 #include <LibWebView/CrashReportOutbox.h>
 #include <LibWebView/CrashReportReview.h>
 #include <LibWebView/DisplayCaptureManager.h>
+#include <LibWebView/DomicileShellChannel.h>
 #include <LibWebView/ExtensionActions.h>
 #include <LibWebView/ExtensionIdentity.h>
 #include <LibWebView/ExtensionMenus.h>
@@ -5702,6 +5703,9 @@ void ViewImplementation::handle_web_content_process_crash(WebContentCrashReason 
         complete_webdriver_input_command(command.key, Web::WebDriver::Error::from_code(Web::WebDriver::ErrorCode::UnknownError, "WebContent crashed while executing the command"sv));
     if (auto* webdriver_bidi = WebDriverBiDi::the())
         webdriver_bidi->top_level_traversable_did_crash(traversable());
+    // Spike (Domicile): the shell's engine hears that the shell's page is gone.
+    if (auto* channel = DomicileShellChannel::the())
+        channel->traversable_did_crash(traversable());
 
     auto crashed_during_recovery = m_webdriver_navigation_observation.has_value()
         && m_webdriver_navigation_observation->completion_source == WebDriverNavigationCompletionSource::CrashRecovery;

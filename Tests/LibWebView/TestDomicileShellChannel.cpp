@@ -9,6 +9,8 @@
 #include <LibCore/Directory.h>
 #include <LibCore/Environment.h>
 #include <LibCore/File.h>
+#include <LibCore/Socket.h>
+#include <LibCore/System.h>
 #include <LibFileSystem/FileSystem.h>
 #include <LibGfx/SystemTheme.h>
 #include <LibTest/TestCase.h>
@@ -16,17 +18,23 @@
 #include <LibWebView/Application.h>
 #include <LibWebView/CanonicalDocument.h>
 #include <LibWebView/CanonicalTraversable.h>
+#include <LibWebView/DomicileShellChannel.h>
 #include <LibWebView/HeadlessWebView.h>
 #include <LibWebView/Utilities.h>
 #include <LibWebView/WebContentClient.h>
 #include <LibWebView/WebContentPage.h>
+#include <errno.h>
+#include <unistd.h>
 
-// Spike (Domicile): the Domicile shell's channel to the Hub. Only the shell's own document gets the native pair, and
-// the Hub relays a line only from a document that it finds, in its own record of the page, to be the active (or
-// populated) document of a top-level traversable of the domicile://shell origin that the browser opened. For now the
-// Hub echoes each line it relays. See LibWeb/HTML/DomicileShellChannel.h and WebContentPage::did_send_shell_channel_line().
+// Spike (Domicile): the Domicile shell's channel. Only the shell's own document gets the native pair, and the Hub relays
+// a line only from a document that it finds, in its own record of the page, to be the active (or populated) document of
+// a top-level traversable of the domicile://shell origin that the browser opened. It relays the lines to the one engine
+// connected on its socket, and the engine's lines to the shell's document. Here the test is that engine (FakeEngine).
+// See LibWeb/HTML/DomicileShellChannel.h, LibWebView/DomicileShellChannel.h and
+// WebContentPage::did_send_shell_channel_line().
 
 using Outcome = WebView::WebContentPage::ShellChannelOutcome;
+using FrameKind = WebView::DomicileShellChannel::FrameKind;
 
 namespace {
 
@@ -52,12 +60,14 @@ public:
 };
 
 // The shell's files. Its documents run only scripts of their own origin, as domicile: documents have
-// "script-src 'self'".
+// "script-src 'self'". The shell's first script takes the pair and says hello at once, as bootstrap.js does.
 constexpr StringView shell_script = R"~~~("use strict";
 const channel = typeof takeDomicileShellChannel === "function" ? takeDomicileShellChannel() : null;
 const heard = [];
-if (channel)
+if (channel) {
     channel.setHandler((line) => { heard.push(line); document.title = "heard:" + heard.join(","); });
+    channel.send(JSON.stringify({ $engine: "hello", serial: 1 }));
+}
 globalThis.shellChannel = channel;
 document.title = channel ? "ready" : "no-channel";
 )~~~"sv;
@@ -71,18 +81,27 @@ if (channel) {
 document.title = channel ? "popup-sent" : "popup-no-channel";
 )~~~"sv;
 
+constexpr StringView hello_line = R"({"$engine":"hello","serial":1})"sv;
+constexpr StringView chrome_closed_line = R"({"$engine":"chrome_closed"})"sv;
+
 void write_file(ByteString const& directory, StringView name, StringView contents)
 {
     auto file = MUST(Core::File::open(LexicalPath::join(directory, name).string(), Core::File::OpenMode::Write));
     MUST(file->write_until_depleted(contents));
 }
 
-// Writes the shell's files and serves them as domicile://shell/, for this process and the helpers it starts.
-void stage_shell(Test::HeadlessTestEnvironment const& environment)
+ByteString socket_path(Test::HeadlessTestEnvironment const& environment)
+{
+    return LexicalPath::join(MUST(FileSystem::real_path(environment.directory())), "shell.sock"sv).string();
+}
+
+// Writes the shell's files and serves them as domicile://shell/, and names the channel's socket and its peer, for the
+// application this test makes next.
+void stage_shell(Test::HeadlessTestEnvironment const& environment, pid_t peer)
 {
     auto root = LexicalPath::join(MUST(FileSystem::real_path(environment.directory())), "shell"sv).string();
     MUST(Core::Directory::create(root, Core::Directory::CreateDirectories::Yes));
-    write_file(root, "index.html"sv, "<!DOCTYPE html><title>loading</title><iframe src=\"frame.html\"></iframe><script src=\"shell.js\"></script>"sv);
+    write_file(root, "index.html"sv, "<!DOCTYPE html><title>loading</title><script src=\"shell.js\"></script><iframe src=\"frame.html\"></iframe>"sv);
     write_file(root, "shell.js"sv, shell_script);
     write_file(root, "frame.html"sv, "<!DOCTYPE html><title>frame</title>"sv);
     write_file(root, "worker.js"sv, "postMessage(typeof WorkerGlobalScope + \":\" + typeof takeDomicileShellChannel);"sv);
@@ -90,14 +109,139 @@ void stage_shell(Test::HeadlessTestEnvironment const& environment)
     write_file(root, "popup.js"sv, popup_script);
     write_file(root, "away.html"sv, "<!DOCTYPE html><title>away</title>"sv);
     MUST(Core::Environment::set("LADYBIRD_DOMICILE_ROOT"sv, root, Core::Environment::Overwrite::Yes));
+    MUST(Core::Environment::set(WebView::DomicileShellChannel::socket_environment_variable, socket_path(environment), Core::Environment::Overwrite::Yes));
+    MUST(Core::Environment::set(WebView::DomicileShellChannel::peer_pid_environment_variable, ByteString::number(peer), Core::Environment::Overwrite::Yes));
 }
+
+template<typename Predicate>
+void wait_until(Predicate predicate)
+{
+    Core::EventLoop::current().spin_until(move(predicate));
+}
+
+// The engine's end of the channel, which reads as the event loop spins.
+class FakeEngine {
+public:
+    struct Frame {
+        FrameKind kind;
+        ByteString payload;
+    };
+
+    static ErrorOr<FakeEngine> connect(ByteString const& path)
+    {
+        auto socket = TRY(Core::LocalSocket::connect(path));
+        TRY(socket->set_blocking(false));
+        return FakeEngine { move(socket) };
+    }
+
+    // Sends each line it gets back, as an engine that only echoes. The shell's hello is not sent back.
+    bool echoes { true };
+    Vector<Frame> frames;
+    bool closed { false };
+
+    void pump()
+    {
+        if (closed)
+            return;
+        flush();
+        for (;;) {
+            Array<u8, 64 * KiB> buffer;
+            auto result = m_socket->read_some(buffer);
+            if (result.is_error()) {
+                if (result.error().is_errno() && (result.error().code() == EAGAIN || result.error().code() == EWOULDBLOCK))
+                    break;
+                closed = true;
+                return;
+            }
+            if (result.value().is_empty()) {
+                closed = true;
+                return;
+            }
+            m_unread.append(result.value());
+        }
+        while (m_unread.size() >= 5) {
+            u32 length = 0;
+            __builtin_memcpy(&length, m_unread.data(), sizeof(length));
+            if (m_unread.size() - 4 < length)
+                break;
+            Frame frame { static_cast<FrameKind>(m_unread[4]), ByteString { StringView { m_unread.bytes().slice(5, length - 1) } } };
+            m_unread = MUST(m_unread.slice(4 + length, m_unread.size() - 4 - length));
+            if (echoes && frame.kind == FrameKind::Line && frame.payload != hello_line)
+                send(FrameKind::Line, frame.payload.bytes());
+            frames.append(move(frame));
+        }
+        flush();
+    }
+
+    void send(FrameKind kind, ReadonlyBytes payload = {})
+    {
+        send_raw(static_cast<u32>(payload.size() + 1), to_underlying(kind), payload);
+    }
+
+    void send_raw(u32 length, u8 kind, ReadonlyBytes payload)
+    {
+        m_unwritten.append(&length, sizeof(length));
+        m_unwritten.append(&kind, sizeof(kind));
+        m_unwritten.append(payload);
+        flush();
+    }
+
+    size_t count(FrameKind kind) const
+    {
+        size_t count = 0;
+        for (auto const& frame : frames) {
+            if (frame.kind == kind)
+                ++count;
+        }
+        return count;
+    }
+
+    Vector<ByteString> lines() const
+    {
+        Vector<ByteString> lines;
+        for (auto const& frame : frames) {
+            if (frame.kind == FrameKind::Line)
+                lines.append(frame.payload);
+        }
+        return lines;
+    }
+
+    void wait_for(FrameKind kind, size_t count)
+    {
+        wait_until([&] {
+            pump();
+            return this->count(kind) >= count || closed;
+        });
+        VERIFY(this->count(kind) >= count);
+    }
+
+private:
+    explicit FakeEngine(NonnullOwnPtr<Core::LocalSocket> socket)
+        : m_socket(move(socket))
+    {
+    }
+
+    void flush()
+    {
+        while (!m_unwritten.is_empty() && !closed) {
+            auto result = m_socket->write_some(m_unwritten);
+            if (result.is_error())
+                return;
+            m_unwritten = MUST(m_unwritten.slice(result.value(), m_unwritten.size() - result.value()));
+        }
+    }
+
+    NonnullOwnPtr<Core::LocalSocket> m_socket;
+    ByteBuffer m_unread;
+    ByteBuffer m_unwritten;
+};
 
 // What the Hub did with each line, for one test.
 struct Outcomes {
     Outcomes()
     {
         WebView::WebContentPage::shell_channel_observer_for_testing() = [this](Web::HTML::CrossProcessId document_id, Outcome outcome) {
-            lines.append({ document_id, outcome });
+            lines.append({ document_id, outcome, is_active && is_active(document_id) });
         };
     }
     ~Outcomes() { WebView::WebContentPage::shell_channel_observer_for_testing() = nullptr; }
@@ -105,8 +249,8 @@ struct Outcomes {
     size_t count(Web::HTML::CrossProcessId document_id, Outcome outcome) const
     {
         size_t count = 0;
-        for (auto const& [id, line_outcome] : lines) {
-            if (id == document_id && line_outcome == outcome)
+        for (auto const& line : lines) {
+            if (line.document_id == document_id && line.outcome == outcome)
                 ++count;
         }
         return count;
@@ -133,8 +277,11 @@ struct Outcomes {
     struct Line {
         Web::HTML::CrossProcessId document_id;
         Outcome outcome;
+        // Whether the document was its traversable's active document when the Hub took the line.
+        bool was_active;
     };
     Vector<Line> lines;
+    Function<bool(Web::HTML::CrossProcessId)> is_active;
 };
 
 struct Shell {
@@ -142,6 +289,7 @@ struct Shell {
 
     NonnullOwnPtr<TestApplication> app;
     NonnullOwnPtr<WebView::HeadlessWebView> view;
+    Optional<FakeEngine> engine;
     Utf16String title;
 
     WebContentClientStub& stub() { return static_cast<WebContentClientStub&>(view->page().client()); }
@@ -149,7 +297,11 @@ struct Shell {
 
     void wait_for_title(StringView wanted)
     {
-        Core::EventLoop::current().spin_until([&] { return title == wanted; });
+        wait_until([&] {
+            if (engine.has_value())
+                engine->pump();
+            return title == wanted;
+        });
     }
 
     // Runs the script in the shell's document, which sets the title to what the test waits for.
@@ -160,20 +312,34 @@ struct Shell {
     }
 };
 
-NonnullOwnPtr<Shell> load_shell(Test::HeadlessTestEnvironment& environment)
+enum class ConnectEngine : u8 {
+    BeforeTheShellLoads,
+    No,
+};
+
+// The application, with an engine connected first unless asked otherwise, and the shell loaded in a tab of its own.
+NonnullOwnPtr<Shell> load_shell(Test::HeadlessTestEnvironment& environment, Outcomes& outcomes, ConnectEngine connect_engine = ConnectEngine::BeforeTheShellLoads)
 {
-    stage_shell(environment);
+    stage_shell(environment, getpid());
     auto app = MUST(environment.create_application<TestApplication>());
+    VERIFY(WebView::DomicileShellChannel::the() && WebView::DomicileShellChannel::the()->is_listening());
     auto theme_path = LexicalPath::join(WebView::s_ladybird_resource_root, "themes"sv, "Default.ini"sv);
     auto theme = MUST(Gfx::load_system_theme(theme_path.string()));
     auto view = WebView::HeadlessWebView::create(theme, { 800, 600 });
     size_t loads_finished = 0;
     view->on_load_finish = [&](auto const&) { ++loads_finished; };
     // NB: Navigating before the initial about:blank load completes would drop the navigation.
-    Core::EventLoop::current().spin_until([&] { return loads_finished >= 1; });
+    wait_until([&] { return loads_finished >= 1; });
     view->on_load_finish = nullptr;
 
-    auto shell = adopt_own(*new Shell { move(app), move(view), {} });
+    auto shell = adopt_own(*new Shell { move(app), move(view), {}, {} });
+    outcomes.is_active = [view = shell->view.ptr()](Web::HTML::CrossProcessId document_id) {
+        return view->traversable().active_document().id() == document_id;
+    };
+    if (connect_engine == ConnectEngine::BeforeTheShellLoads) {
+        shell->engine = MUST(FakeEngine::connect(socket_path(environment)));
+        wait_until([] { return WebView::DomicileShellChannel::the()->has_engine(); });
+    }
     shell->view->on_title_change = [shell = shell.ptr()](auto const& title) { shell->title = title; };
     shell->view->load_from_browser_ui(URL::Parser::basic_parse("domicile://shell/"sv).release_value());
     shell->wait_for_title("ready"sv);
@@ -181,29 +347,99 @@ NonnullOwnPtr<Shell> load_shell(Test::HeadlessTestEnvironment& environment)
     return shell;
 }
 
-template<typename Predicate>
-void wait_until(Predicate predicate)
-{
-    Core::EventLoop::current().spin_until(move(predicate));
 }
 
-}
-
-// (a) The shell's top-level document takes the pair once, and each line it sends comes back, in order.
+// (a) The shell's top-level document takes the pair once, and each line it sends reaches the engine and comes back, in
+// order.
 TEST_CASE(a_the_shells_document_round_trips_lines_in_order)
 {
     Test::HeadlessTestEnvironment environment { "TestDomicileShellChannel"sv };
     Outcomes outcomes;
-    auto shell = load_shell(environment);
+    auto shell = load_shell(environment, outcomes);
     auto document_id = shell->document_id();
 
     shell->run("document.title = 'second take: ' + typeof takeDomicileShellChannel;"sv, "second take: undefined"sv);
     shell->run("for (const line of ['one', 'two', 'three', 'four', 'five']) shellChannel.send(line);"sv, "heard:one,two,three,four,five"sv);
 
-    VERIFY(outcomes.lines.size() == 5);
-    VERIFY(outcomes.count(document_id, Outcome::Relayed) == 5);
+    VERIFY(outcomes.count(document_id, Outcome::Relayed) == 6);
+    VERIFY((shell->engine->lines() == Vector<ByteString> { hello_line, "one"sv, "two"sv, "three"sv, "four"sv, "five"sv }));
+    VERIFY(shell->engine->count(FrameKind::Attached) == 1);
     VERIFY(shell->view->page().client().is_open());
-    outln("PASS: the shell's document round-trips five lines in order");
+    outln("PASS: the shell's document round-trips five lines in order through the engine");
+}
+
+// The shell's first script says hello at once, as bootstrap.js does. The line reaches the engine, after the frame that
+// attaches the document, and the renderer goes on. (The renderer tells the Hub of the commit on the same connection
+// before the script runs, so the Hub has made the document active by then.)
+TEST_CASE(a_a_line_from_the_first_script_arrives)
+{
+    Test::HeadlessTestEnvironment environment { "TestDomicileShellChannel"sv };
+    Outcomes outcomes;
+    auto shell = load_shell(environment, outcomes);
+    auto document_id = shell->document_id();
+
+    shell->engine->wait_for(FrameKind::Line, 1);
+    VERIFY(shell->engine->frames.size() >= 2);
+    VERIFY(shell->engine->frames[0].kind == FrameKind::Attached);
+    VERIFY(shell->engine->frames[1].kind == FrameKind::Line && shell->engine->frames[1].payload == hello_line);
+    VERIFY(outcomes.lines.size() >= 1);
+    VERIFY(outcomes.lines[0].document_id == document_id && outcomes.lines[0].outcome == Outcome::Relayed);
+    outln("the hello was taken while its document was {}", outcomes.lines[0].was_active ? "active"sv : "not yet active"sv);
+    VERIFY(shell->view->page().client().is_open());
+    outln("PASS: the first script's line arrives, and the renderer goes on");
+}
+
+// A line of a document that the page populates, and that the Hub has not made active yet, is relayed as the shell's,
+// and the renderer goes on. The test sends it for the renderer, at the moment the Hub has populated the document of a
+// reload and the document before it is still active.
+TEST_CASE(a_a_line_of_a_document_not_yet_active_is_relayed)
+{
+    Test::HeadlessTestEnvironment environment { "TestDomicileShellChannel"sv };
+    Outcomes outcomes;
+    auto shell = load_shell(environment, outcomes);
+    shell->engine->wait_for(FrameKind::Line, 1);
+    auto old_document_id = shell->document_id();
+    auto page_id = shell->view->page().id();
+    auto& client = shell->view->page().client();
+
+    shell->title = {};
+    shell->view->run_javascript("location.reload();"_string);
+    Optional<Web::HTML::CrossProcessId> populated_document_id;
+    wait_until([&] {
+        auto document = shell->view->traversable().document_to_commit();
+        if (document && document->id() != old_document_id && document->host() == &shell->view->page())
+            populated_document_id = document->id();
+        return populated_document_id.has_value();
+    });
+    VERIFY(shell->document_id() == old_document_id);
+    shell->stub().did_send_shell_channel_line(page_id, *populated_document_id, "early"_string);
+    VERIFY(outcomes.count(*populated_document_id, Outcome::Relayed) == 1);
+    VERIFY(!outcomes.lines.last().was_active);
+    VERIFY(client.is_open());
+    shell->engine->wait_for(FrameKind::Attached, 2);
+    wait_until([&] {
+        shell->engine->pump();
+        return shell->engine->lines().contains_slow("early"sv);
+    });
+    shell->wait_for_title("ready"sv);
+    VERIFY(shell->document_id() == *populated_document_id);
+    outln("PASS: a line of a populated document that is not active yet is relayed, and the renderer goes on");
+}
+
+// What the shell says before the engine connects waits for it.
+TEST_CASE(a_lines_sent_before_the_engine_connects_wait_for_it)
+{
+    Test::HeadlessTestEnvironment environment { "TestDomicileShellChannel"sv };
+    Outcomes outcomes;
+    auto shell = load_shell(environment, outcomes, ConnectEngine::No);
+    VERIFY(outcomes.count_of(Outcome::Relayed) == 1);
+
+    shell->engine = MUST(FakeEngine::connect(socket_path(environment)));
+    shell->engine->wait_for(FrameKind::Line, 1);
+    VERIFY(shell->engine->frames[0].kind == FrameKind::Attached);
+    VERIFY(shell->engine->lines()[0] == hello_line);
+    shell->run("shellChannel.send('after');"sv, "heard:after"sv);
+    outln("PASS: the shell's hello waits for the engine to connect");
 }
 
 // (b) A same-origin frame of the shell and a worker of the shell get no pair, and a line that names the frame's document
@@ -212,9 +448,16 @@ TEST_CASE(b_a_same_origin_frame_and_a_worker_get_no_pair)
 {
     Test::HeadlessTestEnvironment environment { "TestDomicileShellChannel"sv };
     Outcomes outcomes;
-    auto shell = load_shell(environment);
+    auto shell = load_shell(environment, outcomes);
 
-    shell->run("document.title = 'frame: ' + document.querySelector('iframe').contentWindow.location.href.split('/').pop() + ' ' + typeof document.querySelector('iframe').contentWindow.takeDomicileShellChannel;"sv, "frame: frame.html undefined"sv);
+    shell->run(R"~~~(
+        const frame = document.querySelector('iframe');
+        const report = () => { document.title = 'frame: ' + frame.contentWindow.location.href.split('/').pop() + ' ' + typeof frame.contentWindow.takeDomicileShellChannel; };
+        if (frame.contentWindow.location.href.endsWith('frame.html') && frame.contentDocument.readyState === 'complete')
+            report();
+        else
+            frame.addEventListener('load', report);
+    )~~~"sv, "frame: frame.html undefined"sv);
     shell->run("const worker = new Worker('worker.js'); worker.onmessage = (event) => { document.title = 'worker: ' + event.data; }; worker.onerror = () => { document.title = 'worker: error'; };"sv, "worker: function:undefined"sv);
 
     Optional<Web::HTML::CrossProcessId> frame_document_id;
@@ -231,8 +474,10 @@ TEST_CASE(b_a_same_origin_frame_and_a_worker_get_no_pair)
     auto& client = shell->view->page().client();
     shell->stub().did_send_shell_channel_line(page_id, *frame_document_id, "from-frame"_string);
     VERIFY(outcomes.count(*frame_document_id, Outcome::RendererEnded) == 1);
-    VERIFY(outcomes.count_of(Outcome::Relayed) == 0);
+    VERIFY(outcomes.count(*frame_document_id, Outcome::Relayed) == 0);
     VERIFY(!client.is_open());
+    shell->engine->pump();
+    VERIFY(!shell->engine->lines().contains_slow("from-frame"sv));
     outln("PASS: a same-origin frame and a worker get no pair, and a line in the frame's name ends the renderer");
 }
 
@@ -243,7 +488,7 @@ TEST_CASE(c_a_popup_of_the_shell_gets_nothing_relayed)
 {
     Test::HeadlessTestEnvironment environment { "TestDomicileShellChannel"sv };
     Outcomes outcomes;
-    auto shell = load_shell(environment);
+    auto shell = load_shell(environment, outcomes);
     auto& client = shell->view->page().client();
 
     OwnPtr<WebView::HeadlessWebView> popup;
@@ -281,18 +526,20 @@ TEST_CASE(c_a_popup_of_the_shell_gets_nothing_relayed)
     static_cast<WebContentClientStub&>(blank_popup->page().client()).did_send_shell_channel_line(blank_page_id, blank_document.id(), "from-blank"_string);
     VERIFY(outcomes.count(blank_document.id(), Outcome::DroppedNotOpenedByBrowser) == 1);
 
-    VERIFY(outcomes.count_of(Outcome::Relayed) == 0);
+    shell->engine->pump();
+    VERIFY((shell->engine->lines() == Vector<ByteString> { hello_line }));
     VERIFY(popup_title == "popup-sent"sv);
     VERIFY(client.is_open());
     outln("PASS: the Hub relays nothing from a popup of the shell, on domicile://shell/ or on about:blank");
 }
 
-// (d) After the shell navigates away, a late line of its old document is dropped, and its renderer goes on.
+// (d) After the shell navigates away, its engine hears that the page went, a late line of its old document is dropped,
+// and its renderer goes on.
 TEST_CASE(d_a_late_line_after_navigating_away_is_dropped)
 {
     Test::HeadlessTestEnvironment environment { "TestDomicileShellChannel"sv };
     Outcomes outcomes;
-    auto shell = load_shell(environment);
+    auto shell = load_shell(environment, outcomes);
     shell->run("shellChannel.send('before');"sv, "heard:before"sv);
     auto old_document_id = shell->document_id();
     auto page_id = shell->view->page().id();
@@ -302,12 +549,15 @@ TEST_CASE(d_a_late_line_after_navigating_away_is_dropped)
     shell->view->run_javascript("location.href = 'away.html';"_string);
     shell->wait_for_title("away"sv);
     wait_until([&] { return shell->document_id() != old_document_id; });
+    shell->engine->wait_for(FrameKind::PageGone, 1);
 
     stub.did_send_shell_channel_line(page_id, old_document_id, "late"_string);
     VERIFY(outcomes.count(old_document_id, Outcome::DroppedRetired) == 1);
-    VERIFY(outcomes.count(old_document_id, Outcome::Relayed) == 1);
+    VERIFY(outcomes.count(old_document_id, Outcome::Relayed) == 2);
     VERIFY(client.is_open());
-    outln("PASS: a late line of the shell's document after it navigated away is dropped, and its renderer goes on");
+    shell->engine->pump();
+    VERIFY(!shell->engine->lines().contains_slow("late"sv));
+    outln("PASS: the engine hears the shell's page went away, a late line of it is dropped, and its renderer goes on");
 }
 
 // (e) After a reload, the new document's line passes and the old document's is dropped.
@@ -315,17 +565,21 @@ TEST_CASE(e_after_a_reload_the_new_document_passes_and_the_old_one_is_dropped)
 {
     Test::HeadlessTestEnvironment environment { "TestDomicileShellChannel"sv };
     Outcomes outcomes;
-    auto shell = load_shell(environment);
+    auto shell = load_shell(environment, outcomes);
     shell->run("shellChannel.send('first');"sv, "heard:first"sv);
     auto old_document_id = shell->document_id();
     auto page_id = shell->view->page().id();
     auto& client = shell->view->page().client();
 
     shell->view->run_javascript("location.reload();"_string);
-    wait_until([&] { return shell->document_id() != old_document_id && shell->title == "ready"sv; });
+    wait_until([&] {
+        shell->engine->pump();
+        return shell->document_id() != old_document_id && shell->title == "ready"sv;
+    });
     auto new_document_id = shell->document_id();
     shell->run("shellChannel.send('after');"sv, "heard:after"sv);
-    VERIFY(outcomes.count(new_document_id, Outcome::Relayed) == 1);
+    VERIFY(outcomes.count(new_document_id, Outcome::Relayed) == 2);
+    VERIFY(shell->engine->count(FrameKind::Attached) == 2);
 
     shell->stub().did_send_shell_channel_line(page_id, old_document_id, "late"_string);
     VERIFY(outcomes.count(old_document_id, Outcome::DroppedRetired) == 1);
@@ -338,7 +592,7 @@ TEST_CASE(f_a_line_naming_a_document_the_page_does_not_host_ends_the_renderer)
 {
     Test::HeadlessTestEnvironment environment { "TestDomicileShellChannel"sv };
     Outcomes outcomes;
-    auto shell = load_shell(environment);
+    auto shell = load_shell(environment, outcomes);
     auto& client = shell->view->page().client();
 
     Web::HTML::CrossProcessId unknown_document_id { .namespace_id = 0xfeed0000, .local_id = 1 };
@@ -353,12 +607,13 @@ TEST_CASE(f_a_line_over_the_size_cap_ends_the_renderer)
 {
     Test::HeadlessTestEnvironment environment { "TestDomicileShellChannel"sv };
     Outcomes outcomes;
-    auto shell = load_shell(environment);
+    auto shell = load_shell(environment, outcomes);
     auto document_id = shell->document_id();
     auto& client = shell->view->page().client();
+    auto lines_before = outcomes.lines.size();
 
     shell->run("try { shellChannel.send('x'.repeat(16 * 1024 * 1024 + 1)); document.title = 'sent'; } catch (error) { document.title = 'refused: ' + error.name; }"sv, "refused: RangeError"sv);
-    VERIFY(outcomes.lines.is_empty());
+    VERIFY(outcomes.lines.size() == lines_before);
 
     shell->stub().did_send_shell_channel_line(shell->view->page().id(), document_id, MUST(String::repeated('x', 16 * MiB + 1)));
     VERIFY(outcomes.count(document_id, Outcome::RendererEnded) == 1);
@@ -371,7 +626,7 @@ TEST_CASE(f_a_line_from_a_document_of_another_origin_ends_the_renderer)
 {
     Test::HeadlessTestEnvironment environment { "TestDomicileShellChannel"sv };
     Outcomes outcomes;
-    stage_shell(environment);
+    stage_shell(environment, getpid());
     auto app = TRY_OR_FAIL(environment.create_application<TestApplication>());
     auto theme_path = LexicalPath::join(WebView::s_ladybird_resource_root, "themes"sv, "Default.ini"sv);
     auto view = WebView::HeadlessWebView::create(TRY_OR_FAIL(Gfx::load_system_theme(theme_path.string())), { 800, 600 });
@@ -386,4 +641,154 @@ TEST_CASE(f_a_line_from_a_document_of_another_origin_ends_the_renderer)
     VERIFY(outcomes.count(document.id(), Outcome::RendererEnded) == 1);
     VERIFY(!client.is_open());
     outln("PASS: a line naming a top-level document of another origin ends the renderer");
+}
+
+// 2(e) After the shell's renderer crashes, the engine hears that its page is gone, and its navigate loads the shell
+// again, whose new document says hello.
+TEST_CASE(g_navigate_loads_the_shell_again_after_its_renderer_crashed)
+{
+    Test::HeadlessTestEnvironment environment { "TestDomicileShellChannel"sv };
+    Outcomes outcomes;
+    auto shell = load_shell(environment, outcomes);
+    auto document_before = shell->document_id();
+
+    shell->view->debug_request("crash-current-page"sv);
+    shell->engine->wait_for(FrameKind::PageGone, 1);
+
+    shell->title = {};
+    shell->engine->send(FrameKind::Navigate);
+    shell->wait_for_title("ready"sv);
+    shell->engine->wait_for(FrameKind::Attached, 2);
+    wait_until([&] {
+        shell->engine->pump();
+        return shell->engine->lines().size() == 2;
+    });
+    VERIFY(shell->engine->lines()[1] == hello_line);
+    VERIFY(shell->document_id() != document_before);
+    shell->run("shellChannel.send('alive');"sv, "heard:alive"sv);
+    outln("PASS: after the shell's renderer crashed, the engine's navigate loads the shell again");
+}
+
+// The engine's navigate loads a live shell again too, as load_shell does.
+TEST_CASE(g_navigate_loads_a_live_shell_again)
+{
+    Test::HeadlessTestEnvironment environment { "TestDomicileShellChannel"sv };
+    Outcomes outcomes;
+    auto shell = load_shell(environment, outcomes);
+    auto document_before = shell->document_id();
+
+    shell->title = {};
+    shell->engine->send(FrameKind::Navigate);
+    shell->wait_for_title("ready"sv);
+    shell->engine->wait_for(FrameKind::Attached, 2);
+    VERIFY(shell->document_id() != document_before);
+    VERIFY(shell->view->page().client().is_open());
+    outln("PASS: the engine's navigate loads a live shell again");
+}
+
+// 2(f) A connection from a process other than the one the environment names is refused, and the Hub goes on listening.
+TEST_CASE(h_a_connection_from_another_process_is_refused)
+{
+    Test::HeadlessTestEnvironment environment { "TestDomicileShellChannel"sv };
+    stage_shell(environment, getppid());
+    auto app = MUST(environment.create_application<TestApplication>());
+
+    auto stranger = MUST(FakeEngine::connect(socket_path(environment)));
+    wait_until([&] {
+        stranger.pump();
+        return stranger.closed;
+    });
+    VERIFY(!WebView::DomicileShellChannel::the()->has_engine());
+    VERIFY(WebView::DomicileShellChannel::the()->is_listening());
+    VERIFY(FileSystem::exists(socket_path(environment)));
+    outln("PASS: a connection from a process the environment does not name is refused");
+}
+
+// 2(f), (g) The engine is admitted, the socket's path is gone after that, and no second connection can be made.
+TEST_CASE(h_one_engine_is_admitted_and_the_path_goes)
+{
+    Test::HeadlessTestEnvironment environment { "TestDomicileShellChannel"sv };
+    stage_shell(environment, getpid());
+    auto app = MUST(environment.create_application<TestApplication>());
+    auto path = socket_path(environment);
+    VERIFY(FileSystem::exists(path));
+    VERIFY((MUST(Core::System::stat(path)).st_mode & 0777) == 0600);
+
+    auto engine = MUST(FakeEngine::connect(path));
+    wait_until([] { return WebView::DomicileShellChannel::the()->has_engine(); });
+    VERIFY(!FileSystem::exists(path));
+    VERIFY(!WebView::DomicileShellChannel::the()->is_listening());
+    VERIFY(Core::LocalSocket::connect(path).is_error());
+    engine.pump();
+    VERIFY(!engine.closed);
+    outln("PASS: one engine is admitted, then the socket's path is gone and nothing else can connect");
+}
+
+// 2(h) A frame from the engine that is too long ends the connection, and the shell hears that its compositor is gone.
+TEST_CASE(i_an_over_cap_frame_from_the_engine_ends_the_connection)
+{
+    Test::HeadlessTestEnvironment environment { "TestDomicileShellChannel"sv };
+    Outcomes outcomes;
+    auto shell = load_shell(environment, outcomes);
+    shell->engine->wait_for(FrameKind::Line, 1);
+
+    shell->engine->send_raw(static_cast<u32>(WebView::DomicileShellChannel::max_line_size + 2), to_underlying(FrameKind::Line), "x"sv.bytes());
+    wait_until([&] {
+        shell->engine->pump();
+        return shell->engine->closed;
+    });
+    VERIFY(!WebView::DomicileShellChannel::the()->has_engine());
+    shell->wait_for_title(MUST(String::formatted("heard:{}", chrome_closed_line)));
+    outln("PASS: an over-cap frame from the engine ends the connection, and the shell hears its compositor is gone");
+}
+
+// A line from the engine that is not UTF-8, or a frame of a kind the engine may not send, ends the connection.
+TEST_CASE(i_a_line_from_the_engine_that_is_not_utf8_ends_the_connection)
+{
+    Test::HeadlessTestEnvironment environment { "TestDomicileShellChannel"sv };
+    Outcomes outcomes;
+    auto shell = load_shell(environment, outcomes);
+    shell->engine->wait_for(FrameKind::Line, 1);
+
+    u8 const not_utf8[] = { 'a', 0xff, 'b' };
+    shell->engine->send(FrameKind::Line, ReadonlyBytes { not_utf8, sizeof(not_utf8) });
+    wait_until([&] {
+        shell->engine->pump();
+        return shell->engine->closed;
+    });
+    VERIFY(!WebView::DomicileShellChannel::the()->has_engine());
+    shell->wait_for_title(MUST(String::formatted("heard:{}", chrome_closed_line)));
+    outln("PASS: a line from the engine that is not UTF-8 ends the connection");
+}
+
+TEST_CASE(i_a_frame_of_a_kind_the_engine_may_not_send_ends_the_connection)
+{
+    Test::HeadlessTestEnvironment environment { "TestDomicileShellChannel"sv };
+    Outcomes outcomes;
+    auto shell = load_shell(environment, outcomes);
+    shell->engine->wait_for(FrameKind::Line, 1);
+
+    shell->engine->send(FrameKind::Attached);
+    wait_until([&] {
+        shell->engine->pump();
+        return shell->engine->closed;
+    });
+    VERIFY(!WebView::DomicileShellChannel::the()->has_engine());
+    outln("PASS: a frame of a kind the engine may not send ends the connection");
+}
+
+// The Hub's queue to the engine is bounded: an engine that does not read loses its connection, and the shell hears that
+// its compositor is gone.
+TEST_CASE(j_an_engine_that_does_not_read_loses_its_connection)
+{
+    Test::HeadlessTestEnvironment environment { "TestDomicileShellChannel"sv };
+    Outcomes outcomes;
+    auto shell = load_shell(environment, outcomes);
+    shell->engine->wait_for(FrameKind::Line, 1);
+
+    // NB: The engine reads nothing from here on. Five lines of 16 MiB are more than the Hub's queue of 64 MiB holds.
+    shell->view->run_javascript("const line = 'x'.repeat(16 * 1024 * 1024 - 16); for (let i = 0; i < 5; ++i) shellChannel.send(line);"_string);
+    wait_until([&] { return !WebView::DomicileShellChannel::the()->has_engine(); });
+    wait_until([&] { return shell->title == MUST(String::formatted("heard:{}", chrome_closed_line)); });
+    outln("PASS: an engine that does not read loses its connection");
 }

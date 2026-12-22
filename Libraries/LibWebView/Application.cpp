@@ -63,6 +63,7 @@
 #include <LibWebView/CrashReport.h>
 #include <LibWebView/CrashReportOutbox.h>
 #include <LibWebView/CrashReportStore.h>
+#include <LibWebView/DomicileShellChannel.h>
 #include <LibWebView/ExtensionBackgroundPage.h>
 #include <LibWebView/ExtensionContentScripts.h>
 #include <LibWebView/ExtensionCookies.h>
@@ -330,6 +331,8 @@ OwnPtr<MediaSessionPlatformBackend> Application::create_media_session_platform_b
 
 Application::~Application()
 {
+    // Spike (Domicile): the shell's channel goes with the application whose pages it serves.
+    DomicileShellChannel::shut_down();
     close_all_extension_popups();
     close_all_extension_sidebars();
 
@@ -3036,6 +3039,8 @@ ErrorOr<void> Application::launch_services()
 
     m_image_decoder_manager = make<ImageDecoderManager>();
     TRY(launch_request_server());
+    // Spike (Domicile): the shell's channel listens before any page loads, if the environment asks for it.
+    TRY(DomicileShellChannel::listen_if_asked());
     if (prepare_platform_features() == CompositorLaunch::Now) {
         TRY(launch_compositor_process());
     } else {

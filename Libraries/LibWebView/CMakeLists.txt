@@ -34,6 +34,7 @@ set(SOURCES
     CrashReportStore.cpp
     CrashReportSubmission.cpp
     DisplayCaptureManager.cpp
+    DomicileShellChannel.cpp
     DownloadSegmentation.cpp
     DownloadStore.cpp
     Extension.cpp

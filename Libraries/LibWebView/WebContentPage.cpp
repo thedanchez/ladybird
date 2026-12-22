@@ -42,6 +42,7 @@
 #include <LibWebView/CaptureAuthorizer.h>
 #include <LibWebView/CookieJar.h>
 #include <LibWebView/DisplayCaptureManager.h>
+#include <LibWebView/DomicileShellChannel.h>
 #include <LibWebView/ExtensionActions.h>
 #include <LibWebView/ExtensionBackgroundPage.h>
 #include <LibWebView/ExtensionContentScripts.h>
@@ -1924,36 +1925,10 @@ static Optional<ExtensionRequestSender> extension_request_sender(WebContentPage 
 static constexpr size_t max_shell_channel_line_size = 16 * MiB;
 static constexpr StringView shell_origin = "domicile://shell"sv;
 
-// A shell document that a top-level traversable displaced, with the process that hosted it.
-struct RetiredShellDocument {
-    Web::HTML::CrossProcessId id;
-    WebContentClient const* host;
-
-    bool operator==(RetiredShellDocument const&) const = default;
-};
-
-// The shell documents that went away, newest last.
-static Vector<RetiredShellDocument>& retired_shell_documents()
-{
-    static NeverDestroyed<Vector<RetiredShellDocument>> documents;
-    return *documents;
-}
-
 Function<void(Web::HTML::CrossProcessId, WebContentPage::ShellChannelOutcome)>& WebContentPage::shell_channel_observer_for_testing()
 {
     static NeverDestroyed<Function<void(Web::HTML::CrossProcessId, ShellChannelOutcome)>> observer;
     return *observer;
-}
-
-void WebContentPage::shell_channel_document_did_go_away(CanonicalDocument const& document)
-{
-    if (!document.host() || document.origin().serialize() != shell_origin)
-        return;
-    auto& documents = retired_shell_documents();
-    // NB: A late line can only come from a document that went away a moment ago.
-    if (documents.size() == 64)
-        documents.remove(0);
-    documents.append({ document.id(), &document.host()->client() });
 }
 
 // The Hub's check of a line of the shell's channel, from its own record of the page's documents:
@@ -1963,7 +1938,8 @@ void WebContentPage::shell_channel_document_did_go_away(CanonicalDocument const&
 // 4. the traversable is one the browser opened, not one a page opened, such as a popup of the shell.
 // An honest renderer sends a line only from a document that passes 1 to 3 (DomicileShellChannel.cpp), or that the page
 // hosted a moment ago, so any other line ends the renderer. A popup on domicile://shell/ has the channel, as the
-// renderer cannot tell it from the shell, so its lines are only dropped.
+// renderer cannot tell it from the shell, so its lines are only dropped. So are the lines of a shell document that went
+// away or that a newer one replaced (DomicileShellChannel::is_retired()), even while its page still hosts it.
 void WebContentPage::did_send_shell_channel_line(Web::HTML::CrossProcessId document_id, String line)
 {
     auto observe = [&](ShellChannelOutcome outcome) {
@@ -1978,14 +1954,14 @@ void WebContentPage::did_send_shell_channel_line(Web::HTML::CrossProcessId docum
     if (line.bytes().size() > max_shell_channel_line_size)
         return end_renderer("line is longer than the channel takes"sv);
 
-    auto sender = extension_request_sender(*this, document_id, [](CanonicalNavigable const&, CanonicalDocument const&) { return true; });
-    if (!sender.has_value()) {
-        if (retired_shell_documents().contains_slow(RetiredShellDocument { document_id, &client() })) {
-            dbgln("Spike: Dropped a late line of a shell document that went away");
-            return observe(ShellChannelOutcome::DroppedRetired);
-        }
-        return end_renderer("document is not one the page hosts"sv);
+    auto* channel = DomicileShellChannel::the();
+    if (channel && channel->is_retired(document_id, client())) {
+        dbgln("Spike: Dropped a late line of a shell document that went away");
+        return observe(ShellChannelOutcome::DroppedRetired);
     }
+    auto sender = extension_request_sender(*this, document_id, [](CanonicalNavigable const&, CanonicalDocument const&) { return true; });
+    if (!sender.has_value())
+        return end_renderer("document is not one the page hosts"sv);
     if (!sender->navigable.is_top_level_traversable())
         return end_renderer("document is not a top-level one"sv);
     if (sender->document.origin().serialize() != shell_origin)
@@ -1996,7 +1972,8 @@ void WebContentPage::did_send_shell_channel_line(Web::HTML::CrossProcessId docum
     }
 
     observe(ShellChannelOutcome::Relayed);
-    async_deliver_shell_channel_line(document_id, line);
+    if (channel)
+        channel->relay(sender->navigable, document_id, client(), line);
 }
 
 // A process that hosts an extension's pages may load each of its files, and any other only the web-accessible files of
