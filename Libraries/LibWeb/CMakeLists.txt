@@ -220,6 +220,7 @@ set(SOURCES
     HTML/DecodedImageData.cpp
     HTML/DedicatedWorkerGlobalScope.cpp
     HTML/DocumentState.cpp
+    HTML/DomicileShellChannel.cpp
     HTML/DOMParser.cpp
     HTML/DOMStringList.cpp
     HTML/DOMStringMap.cpp

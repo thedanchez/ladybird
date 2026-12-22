@@ -196,6 +196,7 @@ if (NOT WIN32)
         TestCompositorStartup.cpp
         TestCrashOverlay.cpp
         TestCrashReportSubmission.cpp
+        TestDomicileShellChannel.cpp
         TestExtensionCommands.cpp
         TestExtensionIdentity.cpp
         TestExternalURLNavigation.cpp
