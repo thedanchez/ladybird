@@ -144,6 +144,7 @@ endif()
 
 if (APPLE OR LINUX)
     list(APPEND TEST_SOURCES
+        TestCompositorWebFonts.cpp
         TestCrashReport.cpp
         TestCrashReportReview.cpp
         TestCrashReportStore.cpp

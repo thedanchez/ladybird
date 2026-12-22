@@ -87,6 +87,8 @@ private:
 
     RefPtr<Core::Timer> m_idle_cleanup_timer;
     size_t m_lowest_cache_usage_since_pressure_flush { 0 };
+    // How many typefaces that Skia drew with were destroyed when the glyph caches were last freed.
+    u64 m_destroyed_typeface_count { 0 };
 };
 
 }

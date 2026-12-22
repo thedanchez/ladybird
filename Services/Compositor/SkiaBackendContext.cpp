@@ -9,6 +9,7 @@
 #include <AK/NonnullOwnPtr.h>
 #include <AK/RefPtr.h>
 #include <AK/Time.h>
+#include <Compositor/FontSkia.h>
 #include <Compositor/PaintingSurface.h>
 #include <LibGfx/Bitmap.h>
 #ifdef USE_DIRECTX
@@ -216,6 +217,13 @@ void SkiaBackendContext::perform_post_flush_cleanup()
     auto* context = sk_context();
     if (!context)
         return;
+
+    // The GPU glyph cache keeps the Skia typeface of each strike, and the font data with it, until it runs out of room.
+    // Only freeing the context's resources lets go of the strikes of typefaces that are gone.
+    if (auto destroyed_typeface_count = Compositor::destroyed_skia_typeface_count(); m_destroyed_typeface_count != destroyed_typeface_count) {
+        m_destroyed_typeface_count = destroyed_typeface_count;
+        context->freeGpuResources();
+    }
 
     static thread_local Optional<MonotonicTime> s_last_deferred_cleanup;
     static thread_local Optional<MonotonicTime> s_last_aggressive_cleanup;

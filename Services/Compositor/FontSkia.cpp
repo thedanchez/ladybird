@@ -19,6 +19,7 @@
 #include <core/SkFontArguments.h>
 #include <core/SkFontMgr.h>
 #include <core/SkFontTypes.h>
+#include <core/SkGraphics.h>
 #include <core/SkStream.h>
 #include <core/SkSurfaceProps.h>
 #include <core/SkTypeface.h>
@@ -73,11 +74,24 @@ static u64 encode_rendering_options(float scale, Gfx::FontRenderingOptions optio
 }
 #endif
 
+static Atomic<u64> s_destroyed_skia_typeface_count { 0 };
+
 // What the compositor keeps with each typeface.
 struct Gfx::TypefaceRasterizerData final : public Gfx::RasterizerData {
     explicit TypefaceRasterizerData(sk_sp<SkTypeface> typeface)
         : typeface(move(typeface))
     {
+    }
+
+    // Skia's glyph caches keep the Skia typeface of each strike, and the font data with it, until they run out of room.
+    // Nothing draws with a typeface that is gone, so they let go of it: the glyph cache of the CPU here, and those of
+    // the GPU contexts after their next flush.
+    ~TypefaceRasterizerData()
+    {
+        if (!typeface)
+            return;
+        SkGraphics::PurgeFontCache();
+        s_destroyed_skia_typeface_count.fetch_add(1, AK::MemoryOrder::memory_order_relaxed);
     }
 
     sk_sp<SkTypeface> typeface;
@@ -336,6 +350,11 @@ Optional<SkFont> skia_font(Gfx::Font const& font, float scale, [[maybe_unused]] 
 #endif
 
     return sk_font;
+}
+
+u64 destroyed_skia_typeface_count()
+{
+    return s_destroyed_skia_typeface_count.load(AK::MemoryOrder::memory_order_relaxed);
 }
 
 void apply_font_smoothing([[maybe_unused]] SkFont& sk_font, [[maybe_unused]] Compositing::FontSmoothing font_smoothing)

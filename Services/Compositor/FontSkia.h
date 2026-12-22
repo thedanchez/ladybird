@@ -38,6 +38,9 @@ SkSurfaceProps skia_text_surface_properties(u32 flags, bool allows_lcd_text);
 // then draws nothing.
 Optional<SkFont> skia_font(Gfx::Font const&, float scale, bool requests_lcd_text = false);
 
+// How many typefaces that Skia drew with have been destroyed. A GPU context frees its glyph caches once this changes.
+u64 destroyed_skia_typeface_count();
+
 // Gives a font the edges that the font-smoothing property of page text asks for.
 void apply_font_smoothing(SkFont&, Compositing::FontSmoothing);
 
