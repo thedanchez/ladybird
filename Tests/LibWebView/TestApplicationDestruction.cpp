@@ -7,7 +7,9 @@
 #include <LibTest/TestCase.h>
 
 #include <LibCore/EventLoop.h>
+#include <LibCore/File.h>
 #include <LibCore/StandardPaths.h>
+#include <LibCore/Directory.h>
 #include <LibCore/ThreadEventQueue.h>
 #include <LibDatabase/Database.h>
 #include <LibFileSystem/FileSystem.h>
@@ -54,9 +56,11 @@ public:
             (void)FileSystem::remove(m_test_directory, FileSystem::RecursionMode::Allowed);
     }
 
+    ByteString profile_path() const { return LexicalPath::join(m_test_directory, "profile"sv).string(); }
+
     ErrorOr<NonnullOwnPtr<TestApplication>> create_application(bool test_mode = true)
     {
-        auto profile_path = LexicalPath::join(m_test_directory, "profile"sv).string();
+        auto profile_path = this->profile_path();
         Vector<StringView> argument_strings { "ladybird"sv };
 
         if (test_mode) {
@@ -106,6 +110,29 @@ TEST_CASE(hsts_store_synchronized_on_destruction)
     auto database = TRY_OR_FAIL(Database::Database::create(database_path, "Ladybird"sv));
     auto hsts_store = TRY_OR_FAIL(WebView::HSTSStore::create(database));
     VERIFY(hsts_store->is_known_hsts_host("example.test"_string));
+}
+
+// Spike (Domicile): A browsing database that cannot be read leaves the browser to start without it, and is left as it is.
+TEST_CASE(a_browsing_database_that_cannot_be_read_does_not_keep_the_browser_from_starting)
+{
+    TestEnvironment environment;
+    auto data_directory = LexicalPath::join(environment.profile_path(), "data"sv).string();
+    TRY_OR_FAIL(Core::Directory::create(data_directory, Core::Directory::CreateDirectories::Yes, 0700));
+    auto database_path = LexicalPath::join(data_directory, "Ladybird.db"sv).string();
+    constexpr auto garbage = "this is not a database, and nothing may write over it"sv;
+    {
+        auto file = TRY_OR_FAIL(Core::File::open(database_path, Core::File::OpenMode::Write));
+        TRY_OR_FAIL(file->write_until_depleted(garbage));
+    }
+
+    {
+        auto app = TRY_OR_FAIL(environment.create_application(false));
+        auto view = WebView::HeadlessWebView::create(TRY_OR_FAIL(load_test_theme()), { 1000, 700 });
+    }
+
+    auto file = TRY_OR_FAIL(Core::File::open(database_path, Core::File::OpenMode::Read));
+    auto contents = TRY_OR_FAIL(file->read_until_eof());
+    EXPECT_EQ(StringView { contents }, garbage);
 }
 
 TEST_CASE(closing_a_page_drops_its_web_ui)

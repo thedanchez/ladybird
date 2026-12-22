@@ -8,6 +8,7 @@
 #include <LibWeb/Compositor/CompositorHost.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/HTML/LocalNavigable.h>
+#include <LibWeb/HTML/LocalTraversableNavigable.h>
 #include <LibWeb/HTML/AppElement.h>
 #include <LibWeb/HTML/HTMLAppElement.h>
 #include <LibWeb/Page/Page.h>
@@ -19,6 +20,11 @@ bool app_element_may_draw_in(DOM::Document const& document)
 {
     auto navigable = document.navigable();
     if (!navigable || !navigable->is_top_level_traversable())
+        return false;
+    // A top-level traversable that a page opened, with or without an opener, is a popup, not the shell's tab.
+    // NB: This is the renderer's rule: the Compositor does not check it.
+    auto const* traversable = as_if<LocalTraversableNavigable>(*navigable);
+    if (!traversable || traversable->is_created_by_web_content())
         return false;
     return document.origin().serialize() == "domicile://shell"sv;
 }

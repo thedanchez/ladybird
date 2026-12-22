@@ -533,6 +533,42 @@ TEST_CASE(c_a_popup_of_the_shell_gets_nothing_relayed)
     outln("PASS: the Hub relays nothing from a popup of the shell, on domicile://shell/ or on about:blank");
 }
 
+// An <app> draws only in the shell's own tab: in a popup the shell opens on its own origin, with or without an opener, it
+// names no surface (security/findings-fork.md FK7).
+TEST_CASE(c_an_app_in_a_popup_of_the_shell_names_no_surface)
+{
+    Test::HeadlessTestEnvironment environment { "TestDomicileShellChannel"sv };
+    Outcomes outcomes;
+    auto shell = load_shell(environment, outcomes);
+    constexpr auto add_app = "try { const app = document.createElement('app'); app.setAttribute('app-id', 'app-1'); document.documentElement.append(app); "
+                             "document.title = 'app names a surface: ' + internals.appElementNamesASurface(app); } "
+                             "catch (error) { document.title = 'app names a surface: ' + error; }"sv;
+    shell->view->run_javascript(MUST(String::from_utf8(add_app)));
+    wait_until([&] { return shell->title.starts_with("app names a surface"sv); });
+    if (shell->title != "app names a surface: true"sv)
+        FAIL(MUST(String::formatted("in the shell: {}", shell->title)));
+
+    for (auto open : { "window.open('away.html');"sv, "window.open('away.html', '_blank', 'noopener');"sv }) {
+        OwnPtr<WebView::HeadlessWebView> popup;
+        WebView::CanonicalTraversable* popup_traversable = nullptr;
+        Utf16String popup_title;
+        shell->view->on_new_web_view = [&](auto, auto, WebView::CanonicalTraversable& traversable) {
+            popup_traversable = &traversable;
+            popup = WebView::HeadlessWebView::create_child(*shell->view, traversable);
+            popup->on_title_change = [&](auto const& title) { popup_title = title; };
+            return popup->handle();
+        };
+        shell->view->run_javascript(MUST(String::from_utf8(open)));
+        wait_until([&] { return popup_title == "away"sv; });
+        VERIFY(popup_traversable->active_document().origin().serialize() == "domicile://shell"sv);
+        popup->run_javascript(MUST(String::from_utf8(add_app)));
+        wait_until([&] { return popup_title.starts_with("app names a surface"sv); });
+        if (popup_title != "app names a surface: false"sv)
+            FAIL(MUST(String::formatted("in a popup ({}): {}", open, popup_title)));
+    }
+    outln("PASS: an <app> in a popup of the shell, with or without an opener, names no surface");
+}
+
 // (d) After the shell navigates away, its engine hears that the page went, a late line of its old document is dropped,
 // and its renderer goes on.
 TEST_CASE(d_a_late_line_after_navigating_away_is_dropped)
